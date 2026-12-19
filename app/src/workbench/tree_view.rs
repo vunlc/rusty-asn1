@@ -107,10 +107,11 @@ impl DocTab {
         let tree = doc.tree();
         let before = self.expanded.len();
         reveal(tree, &mut self.expanded, id);
+        let path = tree.path_of(id);
         if self.expanded.len() != before {
-            self.rows_cache = None;
+            self.invalidate_rows();
         }
-        self.selected = Some(tree.path_of(id));
+        self.selected = Some(path);
         self.scroll_to_selected = true;
     }
 
@@ -122,7 +123,7 @@ impl DocTab {
         } else {
             self.expanded.remove(&path);
         }
-        self.rows_cache = None;
+        self.invalidate_rows();
     }
 
     fn is_expanded(&self, id: NodeId) -> bool {
@@ -181,7 +182,7 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
                 tab.run_search(ctx);
                 out.selection_changed |= !tab.search_hits.is_empty();
             } else {
-                tab.search_hits.clear();
+                tab.clear_search_results();
             }
         }
         if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -206,7 +207,7 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
             let collapse = Button::image_and_text(icon(icons::ui(&egui_ctx, "collapse-all"), 16.0), "Collapse all");
             if ui.add(collapse).clicked() {
                 tab.expanded.clear();
-                tab.rows_cache = None;
+                tab.invalidate_rows();
             }
             let expand = Button::image_and_text(icon(icons::ui(&egui_ctx, "expand-all"), 16.0), "Expand all");
             let response = ui.add_enabled(!big, expand);
@@ -214,7 +215,7 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
                 && let Some(doc) = &tab.doc
             {
                 tab.expanded = expand_all(doc.tree());
-                tab.rows_cache = None;
+                tab.invalidate_rows();
             }
             if let Some(labels) = &tab.labels {
                 let accent = ui.visuals().selection.bg_fill;

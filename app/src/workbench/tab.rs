@@ -40,11 +40,15 @@ pub struct DocTab {
     pub(crate) scroll_to_selected: bool,
     /// The query `search_hits` was computed for.
     pub(crate) search_for: String,
+    /// Bumped by `doc_changed`; part of the rows cache key.
+    pub doc_generation: u64,
+    /// Bumped whenever `expanded` changes; part of the rows cache key.
+    pub(crate) expansion_generation: u64,
 }
 
 /// The visible rows plus what they were computed from.
 pub(crate) struct RowsCache {
-    key: (usize, usize, usize),
+    key: (u64, u64),
     rows: Vec<NodeId>,
 }
 
@@ -72,18 +76,44 @@ impl DocTab {
             pending_scroll: None,
             scroll_to_selected: false,
             search_for: String::new(),
+            doc_generation: 0,
+            expansion_generation: 0,
         }
     }
 
-    /// Drop the cached visible rows; call after changing `expanded` or the document in place.
+    /// Call after changing `expanded` directly; rebuilds the visible rows.
     pub fn invalidate_rows(&mut self) {
+        self.expansion_generation += 1;
         self.rows_cache = None;
+    }
+
+    /// The document was edited, undone, redone or re-parsed: drop everything derived from the old tree
+    /// (rows, search hits, a selection that no longer resolves). Every edit, undo, redo and re-parse must call this.
+    pub fn doc_changed(&mut self) {
+        self.doc_generation += 1;
+        self.rows_cache = None;
+        self.clear_search_results();
+        let gone = match (&self.doc, &self.selected) {
+            (Some(doc), Some(path)) => doc.tree().by_path(path).is_none(),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if gone {
+            self.selected = None;
+        }
+    }
+
+    /// Forget the hits so the next Enter searches again.
+    pub(crate) fn clear_search_results(&mut self) {
+        self.search_hits.clear();
+        self.search_for.clear();
+        self.search_index = 0;
     }
 
     /// The rows the tree view shows, in order. Cached until the expansion or the document changes.
     pub fn visible_rows(&mut self) -> &[NodeId] {
         let Some(doc) = &self.doc else { return &[] };
-        let key = (doc.tree().count(), doc.bytes().len(), self.expanded.len());
+        let key = (self.doc_generation, self.expansion_generation);
         if self.rows_cache.as_ref().is_none_or(|c| c.key != key) {
             let rows = super::tree_view::visible_rows(doc.tree(), &self.expanded);
             self.rows_cache = Some(RowsCache { key, rows });

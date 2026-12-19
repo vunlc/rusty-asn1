@@ -448,3 +448,69 @@ fn tree_certificate_snapshot() {
     h.run();
     h.snapshot("tree_certificate");
 }
+
+#[test]
+fn backspace_to_previous_query_searches_again() {
+    let mut h = harness();
+    h.run();
+    open_sample(&mut h, "X509_CRL.crl");
+    assert!(h.state().tabs[0].doc.as_ref().unwrap().tree().count() > 20_000);
+    let field = h.get_by_role(egui::Role::TextInput);
+    field.click();
+    field.type_text("integer");
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    let hits = h.state().tabs[0].search_hits.len();
+    assert!(hits > 0);
+    h.get_by_role(egui::Role::TextInput).type_text("x");
+    h.run();
+    assert!(h.state().tabs[0].search_hits.is_empty());
+    h.key_press(egui::Key::Backspace);
+    h.run();
+    assert_eq!(h.state().tabs[0].search, "integer");
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(h.state().tabs[0].search_hits.len(), hits);
+    assert!(h.query_by_label("No matches").is_none());
+}
+
+#[test]
+fn doc_changed_clears_stale_search() {
+    let mut h = harness();
+    h.run();
+    open_sample(&mut h, "X509.cer");
+    type_search(&mut h, "sequence");
+    assert!(h.state().tabs[0].search_hits.len() > 3);
+    {
+        let tab = &mut h.state_mut().tabs[0];
+        tab.select(*tab.search_hits.last().unwrap());
+        tab.doc = Some(asn1_core::document::Document::from_bytes(vec![0x30, 0x03, 0x02, 0x01, 0x01]).unwrap());
+        tab.doc_changed();
+        assert!(tab.search_hits.is_empty());
+        assert_eq!(tab.selected, None);
+    }
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.search_hits, vec![0]);
+}
+
+#[test]
+fn same_size_edit_refreshes_rows() {
+    let mut h = harness();
+    h.run();
+    open_sample(&mut h, "X509.cer");
+    let tab = &mut h.state_mut().tabs[0];
+    let before = tab.visible_rows().len();
+    let key = tab.doc_generation;
+    // Same node count and byte length, different shape: a sequence of two integers becomes one nested.
+    tab.expanded.clear();
+    tab.doc = Some(asn1_core::document::Document::from_bytes(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]).unwrap());
+    tab.doc_changed();
+    assert_ne!(tab.doc_generation, key);
+    let rows = tab.visible_rows().to_vec();
+    assert_ne!(rows.len(), before);
+    assert_eq!(rows, vec![0]);
+}
