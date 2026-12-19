@@ -1332,3 +1332,114 @@ fn paste_text_from_the_tools_screen_shows_the_workbench() {
     assert_eq!(h.state().screen, Screen::Workbench);
     assert_eq!(h.state().tabs.len(), 1);
 }
+
+/// Ask the window to close, as the title bar's close button does; returns the viewport commands the app sent
+/// over the next few frames.
+fn request_quit(h: &mut egui_kittest::Harness<'static, RustyApp>) -> Vec<egui::ViewportCommand> {
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    step_commands(h)
+}
+
+/// Run a few frames, collecting the viewport commands the app sent.
+fn step_commands(h: &mut egui_kittest::Harness<'static, RustyApp>) -> Vec<egui::ViewportCommand> {
+    let mut commands = Vec::new();
+    for _ in 0..4 {
+        h.step();
+        if let Some(out) = h.output().viewport_output.get(&egui::ViewportId::ROOT) {
+            commands.extend(out.commands.iter().cloned());
+        }
+    }
+    commands
+}
+
+fn open_private_key(h: &mut egui_kittest::Harness<'static, RustyApp>, edited: bool) {
+    h.run();
+    let pem = std::fs::read("../assets/samples/PKCS8_EC_PRIVATE.pem").unwrap();
+    let dir = tempfile::tempdir().unwrap().keep();
+    let path = dir.join("key.pem");
+    std::fs::write(&path, pem).unwrap();
+    h.state_mut().open_path(&path);
+    h.state_mut().tabs[0].dirty_outside_history = edited;
+    h.run();
+    assert!(h.state().tabs[0].holds_private_key());
+}
+
+#[test]
+fn quitting_with_an_unsaved_private_key_asks_first() {
+    let mut h = harness();
+    open_private_key(&mut h, true);
+    let commands = request_quit(&mut h);
+    assert!(
+        commands.contains(&egui::ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+    assert!(!commands.contains(&egui::ViewportCommand::Close));
+    h.get_by_label_contains("Save changes to key.pem");
+    assert_eq!(h.state().tabs.len(), 1);
+    modal_button(&h, "Don't save").click();
+    let commands = step_commands(&mut h);
+    assert!(
+        commands.contains(&egui::ViewportCommand::Close),
+        "{commands:?}"
+    );
+    assert!(h.state().tabs.is_empty());
+}
+
+#[test]
+fn cancelling_the_quit_prompt_keeps_the_app_open() {
+    let mut h = harness();
+    open_private_key(&mut h, true);
+    request_quit(&mut h);
+    modal_button(&h, "Cancel").click();
+    let commands = step_commands(&mut h);
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Close),
+        "{commands:?}"
+    );
+    assert!(h.query_by_label_contains("Save changes to").is_none());
+    assert_eq!(h.state().tabs.len(), 1);
+    // Asking again asks again.
+    request_quit(&mut h);
+    h.get_by_label_contains("Save changes to key.pem");
+}
+
+#[test]
+fn quitting_with_a_saved_private_key_or_other_unsaved_work_does_not_ask() {
+    let mut h = harness();
+    open_private_key(&mut h, false);
+    h.state_mut()
+        .open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.state_mut().tabs[1].dirty_outside_history = true;
+    h.run();
+    let commands = request_quit(&mut h);
+    assert!(
+        !commands.contains(&egui::ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+    assert!(h.query_by_label_contains("Save changes to").is_none());
+}
+
+#[test]
+fn saving_from_the_quit_prompt_writes_the_key_then_quits() {
+    let mut h = harness();
+    open_private_key(&mut h, true);
+    let path = h.state().tabs[0].path.clone().unwrap();
+    std::fs::write(&path, "stale").unwrap();
+    request_quit(&mut h);
+    modal_button(&h, "Save").click();
+    let commands = step_commands(&mut h);
+    assert!(
+        commands.contains(&egui::ViewportCommand::Close),
+        "{commands:?}"
+    );
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        written.starts_with("-----BEGIN PRIVATE KEY-----"),
+        "{written}"
+    );
+}

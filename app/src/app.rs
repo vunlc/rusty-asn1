@@ -88,9 +88,26 @@ pub struct RustyApp {
     /// The tab (by `DocTab::uid`) whose close is waiting for "Save changes?".
     pub close_prompt: Option<u64>,
     pub(crate) untitled_counter: usize,
+    /// A quit waiting on "Save changes?" for each unsaved private-key tab.
+    quit: Option<QuitState>,
+    /// The quit was agreed: the next close request goes through.
+    quit_approved: bool,
     session_pending: bool,
     session_since: Option<f64>,
     last_save_error: Option<std::time::Instant>,
+}
+
+/// A quit in progress: the tab (by `DocTab::uid`) whose "Save changes?" prompt was shown last.
+#[derive(Debug, Default)]
+struct QuitState {
+    prompted: Option<u64>,
+}
+
+/// Unsaved private-key content, which the session never keeps: quitting would lose it without asking.
+fn lost_on_quit(tab: &DocTab) -> bool {
+    tab.holds_private_key()
+        && tab.restore_failed.is_none()
+        && (tab.is_dirty() || (tab.path.is_none() && tab.doc.is_some()))
 }
 
 enum ReadFailure {
@@ -192,6 +209,8 @@ impl RustyApp {
             save_dialog: None,
             close_prompt: None,
             untitled_counter: 0,
+            quit: None,
+            quit_approved: false,
             session_pending: false,
             session_since: None,
             last_save_error: None,
@@ -479,10 +498,61 @@ impl RustyApp {
     }
 }
 
+impl RustyApp {
+    /// The window was asked to close. Unsaved private keys are never kept in the session, so each one is
+    /// offered for saving first; everything else is recovered from the session.
+    fn close_requested(&mut self, ctx: &egui::Context) {
+        if self.quit_approved {
+            return;
+        }
+        self.apply_pending_input();
+        if !self.tabs.iter().any(lost_on_quit) {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.palette = None;
+        self.screen = Screen::Workbench;
+        self.quit.get_or_insert_with(QuitState::default);
+    }
+
+    /// Ask about the next unsaved private-key tab, or close the window once none is left. A tab still there
+    /// after its prompt (Cancel, or a save that didn't happen) stops the quit.
+    fn continue_quit(&mut self, ctx: &egui::Context) {
+        if self.quit.is_none() || self.modal_open() {
+            return;
+        }
+        let next = self.tabs.iter().find(|t| lost_on_quit(t)).map(|t| t.uid);
+        let Some(quit) = self.quit.as_mut() else {
+            return;
+        };
+        match next {
+            None => {
+                self.quit = None;
+                self.quit_approved = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(uid) if quit.prompted == Some(uid) => self.quit = None,
+            Some(uid) => {
+                quit.prompted = Some(uid);
+                if let Some(index) = self.tabs.iter().position(|t| t.uid == uid) {
+                    self.active = Some(index);
+                }
+                self.close_prompt = Some(uid);
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
 impl eframe::App for RustyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        shell::show(self, ui);
         let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.close_requested(&ctx);
+        }
+        self.continue_quit(&ctx);
+        shell::show(self, ui);
+        self.continue_quit(&ctx);
         self.autosave(&ctx);
     }
 
