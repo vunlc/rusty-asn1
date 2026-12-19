@@ -1,0 +1,166 @@
+//! Input decoding: turns file bytes or pasted text into raw DER bytes.
+
+use base64ct::{Base64, Encoding};
+use thiserror::Error;
+
+pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputFormat {
+    Der,
+    Pem,
+    Base64,
+    Hex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decoded {
+    pub bytes: Vec<u8>,
+    pub format: InputFormat,
+    pub pem_labels: Vec<String>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum InputError {
+    #[error("This file is {:.1} MB. Rusty ASN.1 opens files up to 16 MiB.", *.0 as f64 / (1024.0 * 1024.0))]
+    TooLarge(usize),
+    #[error("There is nothing to decode.")]
+    Empty,
+    #[error("This doesn't look like DER, PEM, Base64 or hex.")]
+    NotRecognised,
+}
+
+// Temporary stub, replaced in Task 3.
+fn looks_like_der(_: &[u8]) -> bool {
+    false
+}
+
+/// Decodes file bytes: DER as-is, otherwise as text (PEM, hex, Base64).
+pub fn decode_input(raw: &[u8]) -> Result<Decoded, InputError> {
+    if raw.len() > MAX_INPUT_BYTES {
+        return Err(InputError::TooLarge(raw.len()));
+    }
+    if raw.is_empty() {
+        return Err(InputError::Empty);
+    }
+    if looks_like_der(raw) {
+        return Ok(Decoded { bytes: raw.to_vec(), format: InputFormat::Der, pem_labels: Vec::new() });
+    }
+    match std::str::from_utf8(raw) {
+        Ok(text) => decode_text(text),
+        Err(_) => Err(InputError::NotRecognised),
+    }
+}
+
+/// Decodes pasted text (PEM, hex or Base64); never treats input as DER.
+pub fn decode_text(text: &str) -> Result<Decoded, InputError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(InputError::TooLarge(text.len()));
+    }
+    if text.trim().is_empty() {
+        return Err(InputError::Empty);
+    }
+    if text.contains("-----BEGIN ") {
+        return decode_pem(text);
+    }
+    if let Some(bytes) = decode_hex(text) {
+        return Ok(Decoded { bytes, format: InputFormat::Hex, pem_labels: Vec::new() });
+    }
+    if let Some(bytes) = decode_base64(text) {
+        return Ok(Decoded { bytes, format: InputFormat::Base64, pem_labels: Vec::new() });
+    }
+    Err(InputError::NotRecognised)
+}
+
+fn decode_pem(text: &str) -> Result<Decoded, InputError> {
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "-----END ";
+    const DASHES: &str = "-----";
+    let mut bytes = Vec::new();
+    let mut labels = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(BEGIN) {
+        let after = &rest[start + BEGIN.len()..];
+        let label_end = after.find(DASHES).ok_or(InputError::NotRecognised)?;
+        let label = after[..label_end].trim().to_string();
+        let body_start = &after[label_end + DASHES.len()..];
+        let body_end = body_start.find(END).ok_or(InputError::NotRecognised)?;
+        let body = &body_start[..body_end];
+        bytes.extend(decode_base64(body).ok_or(InputError::NotRecognised)?);
+        labels.push(label);
+        let tail = &body_start[body_end + END.len()..];
+        rest = tail.find(DASHES).map_or("", |i| &tail[i + DASHES.len()..]);
+    }
+    if labels.is_empty() {
+        return Err(InputError::NotRecognised);
+    }
+    Ok(Decoded { bytes, format: InputFormat::Pem, pem_labels: labels })
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let mut cleaned = String::with_capacity(text.len());
+    // Split on separators so `0x` prefixes can be dropped per token.
+    for token in text.split(|c: char| c.is_whitespace() || c == ':' || c == ',') {
+        let token = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        cleaned.push_str(token);
+    }
+    if cleaned.is_empty() || cleaned.len() % 2 != 0 {
+        return None;
+    }
+    hex::decode(&cleaned).ok()
+}
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Base64::decode_vec(&cleaned).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test] fn decode_text_hex_with_whitespace() {
+        assert_eq!(decode_text("30 03\r\n02\t01 01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+    }
+    #[test] fn decode_text_hex_with_colons_and_prefixes() {
+        assert_eq!(decode_text("30:03:02:01:01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+        assert_eq!(decode_text("0x30, 0x03, 0x02, 0x01, 0x01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+    }
+    #[test] fn decode_text_bare_base64() {
+        let d = decode_text("MAMCAQE=").unwrap();
+        assert_eq!(d.bytes, vec![0x30, 3, 2, 1, 1]);
+        assert!(matches!(d.format, InputFormat::Base64));
+    }
+    #[test] fn decode_text_pem_crlf() {
+        let d = decode_text("-----BEGIN CERTIFICATE-----\r\nMAMCAQE=\r\n-----END CERTIFICATE-----\r\n").unwrap();
+        assert_eq!(d.bytes, vec![0x30, 3, 2, 1, 1]);
+        assert_eq!(d.pem_labels, vec!["CERTIFICATE".to_string()]);
+    }
+    #[test] fn decode_text_multiple_pem_blocks_concatenate() {
+        let t = "-----BEGIN A-----\nMAMCAQE=\n-----END A-----\n-----BEGIN B-----\nMAMCAQI=\n-----END B-----\n";
+        let d = decode_text(t).unwrap();
+        assert_eq!(d.bytes, vec![0x30, 3, 2, 1, 1, 0x30, 3, 2, 1, 2]);
+        assert_eq!(d.pem_labels, vec!["A".to_string(), "B".to_string()]);
+    }
+    #[test] fn decode_text_rejects_invalid() {
+        for bad in ["0Z", "123", "%%invalid%%", "   "] { assert!(decode_text(bad).is_err(), "{bad}"); }
+    }
+    #[test] fn decode_input_rejects_oversize() {
+        let big = vec![0u8; MAX_INPUT_BYTES + 1];
+        assert!(matches!(decode_input(&big), Err(InputError::TooLarge(_))));
+    }
+    #[test] fn too_large_message() {
+        let e = InputError::TooLarge(20 * 1024 * 1024);
+        assert_eq!(e.to_string(), "This file is 20.0 MB. Rusty ASN.1 opens files up to 16 MiB.");
+    }
+    #[test] fn decode_input_falls_back_to_text() {
+        assert_eq!(decode_input(b"30 03 02 01 01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+        assert_eq!(decode_input(&[0xff, 0xfe]), Err(InputError::NotRecognised));
+    }
+}
