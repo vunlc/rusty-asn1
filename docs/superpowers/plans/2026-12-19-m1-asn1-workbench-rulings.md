@@ -99,3 +99,13 @@ Every ruling the controller made while executing [the M1 plan](2026-12-19-m1-asn
 - Ruling: park key-like unparseable text (no "PRIVATE KEY" marker) reaching session.json — I4 asked to keep unparsed work; a stricter heuristic risks dropping real work — if wrong, a mistyped Base64 key can land in session.json (0600)
 - Ruling: park Save-as onto a path open in another tab, and per-row path strings with Show path on — reported by the fixer, Minor — if wrong, duplicate tabs on one file and slow scroll on very deep files with Show path on
 - Ruling: accept fixer's I2/I3/M1 judgement calls (one-label multi-element PEM prompts on Save; quit prompt covers untitled unedited key tabs; ellipsis only on dialog-opening buttons) — re-reviewer found them sound — if wrong, an extra Save-as prompt or quit prompt
+
+## M1 follow-ups (branch m1-followups)
+
+- Ruling: F6 resolved toward "ask before closing" an untitled never-parsed tab (non-blank) — matches the I4 rule — cost: one extra prompt.
+- Ruling: F4 path display capped to the last 32 parts after "…" — uncapped can't be linear — cost: very deep paths are shortened.
+- Ruling: F3 toast uses straight quotes — matches existing copy — cost: none.
+- Ruling: F7 restores ⌘M/⌘H through the shortcut layer since the default macOS menu is off; ⌥⌘H skipped — cost: no Hide others.
+- Ruling: park quitting from the Dock / ⌘Tab-Q / logout skipping the quit prompt (winit terminate path; no close request) — needs an NSApplicationDelegate hook winit owns — cost: those routes still drop unsaved private keys.
+- Ruling: park review Minors 5 (over-cap typed text fails the whole restored tab), 6 (untitled >16 MiB text lost on quit), 8 (test gaps), 9 (⌘H matches ⌥⌘H/⌘⇧H) — low impact.
+- Ruling: F8 stores the bytes of an untitled tab that never parsed as Base64 (`unparsed_b64`) so it survives a restart byte-identical; private-key tabs are still never stored — cost: none.
