@@ -53,7 +53,7 @@ pub struct RustyApp {
 
 impl RustyApp {
     pub fn new(cc: &eframe::CreationContext, args: Args) -> Self {
-        let config_dir = directories::ProjectDirs::from("", "", "rusty-asn1")
+        let config_dir = directories::ProjectDirs::from("dev", "rusty-asn1", "Rusty ASN.1")
             .map(|d| d.config_dir().to_path_buf())
             .unwrap_or_default();
         let mut app = Self::new_for_test(&cc.egui_ctx, config_dir);

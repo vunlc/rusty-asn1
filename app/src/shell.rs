@@ -59,7 +59,7 @@ fn sidebar(app: &mut RustyApp, ui: &mut Ui) {
             ];
             for (icon_name, label, target) in items {
                 let selected = std::mem::discriminant(&app.screen) == std::mem::discriminant(&target);
-                if nav_item(ui, icons::ui(&ctx, icon_name), label, selected).clicked() && !selected {
+                if nav_item(ui, icon_name, label, selected).clicked() && !selected {
                     app.screen = target;
                 }
             }
@@ -72,14 +72,19 @@ fn sidebar(app: &mut RustyApp, ui: &mut Ui) {
                 } else {
                     ("theme-dark", "Dark mode", ThemePref::Dark)
                 };
-                if nav_item(ui, icons::ui(&ctx, icon_name), label, false).clicked() {
+                if nav_item(ui, icon_name, label, false).clicked() {
                     app.set_theme(&ctx, next);
                 }
             });
         });
 }
 
-fn nav_item(ui: &mut Ui, source: egui::ImageSource<'_>, label: &str, selected: bool) -> egui::Response {
+fn nav_item(ui: &mut Ui, icon_name: &str, label: &str, selected: bool) -> egui::Response {
+    let source = if selected {
+        icons::ui_colored(icon_name, ui.visuals().selection.stroke.color)
+    } else {
+        icons::ui(ui.ctx(), icon_name)
+    };
     let button = Button::new((icon(source, 18.0), label, Atom::grow()))
         .selected(selected)
         .frame_when_inactive(selected)
@@ -100,7 +105,12 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
             if tab.is_dirty() {
                 text.push_str(" ●");
             }
-            let button = Button::new((icon(icons::entity(&ctx, "asn1-document"), 16.0), text))
+            let doc_icon = if selected {
+                icons::entity_colored("asn1-document", ui.visuals().selection.stroke.color)
+            } else {
+                icons::entity(&ctx, "asn1-document")
+            };
+            let button = Button::new((icon(doc_icon, 16.0), text))
                 .selected(selected)
                 .frame_when_inactive(selected);
             if ui.add(button).clicked() {

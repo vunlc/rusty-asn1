@@ -157,11 +157,15 @@ type Cache = Mutex<HashMap<(String, String, String), Arc<[u8]>>>;
 
 /// A `currentColor` icon with the theme foreground substituted in, cached per colour.
 fn themed(ctx: &egui::Context, set: &'static str, name: &str) -> ImageSource<'static> {
+    themed_with(set, name, crate::theme::fg(ctx))
+}
+
+fn themed_with(set: &'static str, name: &str, color: egui::Color32) -> ImageSource<'static> {
     let Some(raw) = lookup(set, name) else {
         debug_assert!(false, "unknown {set} icon: {name}");
         return ImageSource::Bytes { uri: Cow::Borrowed("bytes://icon/missing.svg"), bytes: Bytes::Static(b"") };
     };
-    let rgb = rgb_hex(crate::theme::fg(ctx));
+    let rgb = rgb_hex(color);
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let key = (set.to_owned(), name.to_owned(), rgb.clone());
@@ -199,6 +203,16 @@ pub fn ui(ctx: &egui::Context, name: &str) -> ImageSource<'static> {
     themed(ctx, "ui", name)
 }
 
+/// Like [`ui`] but with an explicit colour, for icons on filled backgrounds.
+pub fn ui_colored(name: &str, color: egui::Color32) -> ImageSource<'static> {
+    themed_with("ui", name, color)
+}
+
+/// Like [`entity`] but with an explicit colour, for icons on filled backgrounds.
+pub fn entity_colored(name: &str, color: egui::Color32) -> ImageSource<'static> {
+    themed_with("entity", name, color)
+}
+
 pub fn entity(ctx: &egui::Context, name: &str) -> ImageSource<'static> {
     themed(ctx, "entity", name)
 }
@@ -233,6 +247,18 @@ mod tests {
         assert!(uri.contains(&hex), "{uri} should contain {hex}");
         let Bytes::Shared(b) = bytes else { panic!("expected shared bytes") };
         assert!(!String::from_utf8_lossy(&b).contains("currentColor"));
+    }
+
+    #[test]
+    fn ui_colored_uris_differ_by_colour() {
+        let uri = |c| match ui_colored("close", c) {
+            ImageSource::Bytes { uri, .. } => uri.into_owned(),
+            _ => panic!("expected bytes"),
+        };
+        let a = uri(egui::Color32::from_rgb(0x11, 0x22, 0x33));
+        let b = uri(egui::Color32::from_rgb(0xAA, 0xBB, 0xCC));
+        assert_ne!(a, b);
+        assert!(a.contains("112233") && b.contains("aabbcc"));
     }
 
     #[test]
