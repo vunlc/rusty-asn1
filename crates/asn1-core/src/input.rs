@@ -99,7 +99,7 @@ pub fn decode_text(text: &str) -> Result<Decoded, InputError> {
     Err(InputError::NotRecognised)
 }
 
-fn decode_pem(text: &str) -> Result<Decoded, InputError> {
+pub(crate) fn decode_pem(text: &str) -> Result<Decoded, InputError> {
     const BEGIN: &str = "-----BEGIN ";
     const END: &str = "-----END ";
     const DASHES: &str = "-----";
@@ -124,7 +124,7 @@ fn decode_pem(text: &str) -> Result<Decoded, InputError> {
     Ok(Decoded { bytes, format: InputFormat::Pem, pem_labels: labels })
 }
 
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
     let mut cleaned = String::with_capacity(text.len());
     // Split on separators so `0x` prefixes can be dropped per token.
     for token in text.split(|c: char| c.is_whitespace() || c == ':' || c == ',') {
@@ -140,7 +140,7 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
     hex::decode(&cleaned).ok()
 }
 
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     if cleaned.is_empty() {
         return None;
