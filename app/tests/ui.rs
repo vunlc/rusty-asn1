@@ -1617,3 +1617,29 @@ fn show_path_on_a_very_deep_file_draws_quickly() {
     let elapsed = started.elapsed();
     assert!(elapsed.as_secs_f64() < 1.0, "took {elapsed:?}");
 }
+
+#[test]
+fn an_untitled_tab_whose_text_never_parsed_asks_before_closing_before_and_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    // Bytes that aren't ASN.1, from Parse as ASN.1 say: the tab's text is all there is of them.
+    h.state_mut()
+        .open_bytes("blob".into(), b"not ASN.1 at all".to_vec(), None);
+    h.run();
+    assert!(h.state().tabs[0].doc.is_none());
+    h.get_by_label("Close blob").click();
+    h.run();
+    h.get_by_label_contains("Save changes to blob");
+    modal_button(&h, "Cancel").click();
+    h.run();
+    h.state_mut().save_session_now();
+    drop(h);
+    // The restored copy asks too.
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    assert_eq!(h.state().tabs[0].input_text, "not ASN.1 at all");
+    h.get_by_label("Close blob").click();
+    h.run();
+    h.get_by_label_contains("Save changes to blob");
+}

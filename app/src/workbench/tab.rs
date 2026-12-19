@@ -480,9 +480,16 @@ impl DocTab {
                 .is_some_and(|l| TYPES.contains(&l.type_name.as_str()))
     }
 
-    /// Unsaved changes: in the document, or text typed in the input view that doesn't parse.
+    /// Unsaved changes: in the document, text typed in the input view that doesn't parse, or the text of an
+    /// untitled tab that has never parsed.
     pub fn is_dirty(&self) -> bool {
-        self.doc_is_dirty() || self.has_unapplied_input()
+        self.doc_is_dirty() || self.has_unapplied_input() || self.holds_only_text()
+    }
+
+    /// An untitled tab with text that has never parsed: the text is all there is of it, so, like typed text, it
+    /// is unsaved work (the session keeps it, and the restored tab asks before closing too). Blank text isn't.
+    fn holds_only_text(&self) -> bool {
+        self.path.is_none() && self.doc.is_none() && !self.input_text.trim().is_empty()
     }
 
     /// The document holds changes that are not in its file.
