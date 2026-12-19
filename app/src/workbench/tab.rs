@@ -1,7 +1,7 @@
 //! An open document in the workbench.
 
 use asn1_core::document::Document;
-use asn1_core::input::{InputFormat, decode_input};
+use asn1_core::input::{InputError, InputFormat, decode_input};
 use asn1_core::schema::{Labels, SchemaSet};
 use asn1_core::tree::{NodeId, NodePath};
 use std::collections::HashSet;
@@ -63,10 +63,27 @@ pub(crate) struct RowsCache {
     rows: Vec<NodeId>,
 }
 
-/// The banner shown when text or bytes can't be read as ASN.1.
-pub(crate) fn not_asn1_message(detail: &str) -> String {
-    let detail = detail.trim_end_matches('.');
-    format!("This doesn't look like ASN.1: {detail}. Check the input format, or paste the data as hex.")
+/// Why text or bytes could not become a document.
+pub(crate) enum LoadFailure {
+    /// The input could not be decoded to bytes.
+    Decode(InputError),
+    /// The bytes decoded but are not valid ASN.1.
+    Parse(String),
+}
+
+impl LoadFailure {
+    /// The banner shown for this failure.
+    pub(crate) fn message(&self) -> String {
+        const ADVICE: &str = "Check the input format, or paste the data as hex.";
+        match self {
+            Self::Decode(InputError::NotRecognised) => format!("{} {ADVICE}", InputError::NotRecognised),
+            Self::Decode(e) => e.to_string(),
+            Self::Parse(detail) => {
+                let detail = detail.trim_end_matches('.');
+                format!("This doesn't look like ASN.1: {detail}. {ADVICE}")
+            }
+        }
+    }
 }
 
 impl DocTab {
@@ -162,14 +179,14 @@ impl DocTab {
                         tab.view = TabView::Tree;
                         None
                     }
-                    Err(e) => Some(e.message),
+                    Err(e) => Some(LoadFailure::Parse(e.message)),
                 }
             }
-            Err(e) => Some(e.to_string()),
+            Err(e) => Some(LoadFailure::Decode(e)),
         };
-        if let Some(detail) = failure {
+        if let Some(failure) = failure {
             tab.input_text = String::from_utf8_lossy(&bytes).into_owned();
-            tab.input_error = Some(not_asn1_message(&detail));
+            tab.input_error = Some(failure.message());
         }
         tab
     }

@@ -129,7 +129,7 @@ fn garbage_bytes_open_as_input_with_banner() {
     let tab = &h.state().tabs[0];
     assert_eq!(tab.view, rusty_asn1::workbench::TabView::Input);
     assert!(tab.doc.is_none());
-    assert!(tab.input_error.as_deref().unwrap().starts_with("This doesn't look like ASN.1"));
+    assert!(tab.input_error.as_deref().unwrap().starts_with("This doesn't look like DER, PEM, Base64 or hex. Check"));
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn garbage_input_shows_error_banner() {
     h.run();
     h.state_mut().open_bytes("pic.png".into(), b"\x89PNG\r\n\x1a\n....".to_vec(), None);
     h.run();
-    h.get_by_label_contains("This doesn't look like ASN.1");
+    h.get_by_label_contains("This doesn't look like DER, PEM, Base64 or hex.");
 }
 
 fn selected_id(h: &egui_kittest::Harness<'static, RustyApp>) -> Option<usize> {

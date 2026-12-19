@@ -1,6 +1,6 @@
 //! The input-text view: edit PEM, Base64 or hex and watch the structure follow.
 
-use super::tab::not_asn1_message;
+use super::tab::LoadFailure;
 use super::{DocTab, TabView, tree_view};
 use asn1_core::convert::{BinaryFormat, encode_as};
 use asn1_core::document::Document;
@@ -28,14 +28,14 @@ pub fn apply_input(tab: &mut DocTab) -> bool {
         tab.input_error = None;
         return false;
     }
-    let parsed = decode_text(&tab.input_text).map_err(|e| e.to_string()).and_then(|decoded| {
-        let doc = Document::from_bytes(decoded.bytes).map_err(|e| e.message)?;
+    let parsed = decode_text(&tab.input_text).map_err(LoadFailure::Decode).and_then(|decoded| {
+        let doc = Document::from_bytes(decoded.bytes).map_err(|e| LoadFailure::Parse(e.message))?;
         Ok((doc, decoded.format, decoded.pem_labels))
     });
     let (doc, format, pem_labels) = match parsed {
         Ok(ok) => ok,
-        Err(detail) => {
-            tab.input_error = Some(not_asn1_message(&detail));
+        Err(failure) => {
+            tab.input_error = Some(failure.message());
             return false;
         }
     };
@@ -186,8 +186,28 @@ mod tests {
         assert_eq!(tab.doc.as_ref().unwrap().bytes(), &GOOD);
         tab.input_text = "%%".into();
         apply_input(&mut tab);
-        assert!(tab.input_error.as_ref().unwrap().starts_with("This doesn't look like ASN.1"));
+        assert_eq!(
+            tab.input_error.as_deref(),
+            Some("This doesn't look like DER, PEM, Base64 or hex. Check the input format, or paste the data as hex.")
+        );
         assert_eq!(tab.doc.as_ref().unwrap().bytes(), &GOOD);
+    }
+
+    #[test]
+    fn parse_failure_after_decode_keeps_the_asn1_prefix() {
+        let tab = parsed("1F");
+        let msg = tab.input_error.unwrap();
+        assert!(msg.starts_with("This doesn't look like ASN.1: "), "{msg}");
+        assert!(msg.ends_with(". Check the input format, or paste the data as hex."), "{msg}");
+    }
+
+    #[test]
+    fn decode_failures_use_the_core_message() {
+        use asn1_core::input::InputError;
+        assert_eq!(LoadFailure::Decode(InputError::Empty).message(), "There is nothing to decode.");
+        let large = LoadFailure::Decode(InputError::TooLarge(20 << 20)).message();
+        assert_eq!(large, InputError::TooLarge(20 << 20).to_string());
+        assert!(!large.contains("paste the data"));
     }
 
     #[test]
