@@ -77,6 +77,10 @@ pub struct RustyApp {
     pub tool_input_seq: u64,
     /// What the tools remember between frames.
     pub tools: crate::tools::ToolsState,
+    /// The open command palette.
+    pub palette: Option<crate::commands::PaletteState>,
+    /// The egui context, for commands that need it (theme).
+    pub(crate) ctx: egui::Context,
     /// The open Save As dialog.
     pub(crate) save_dialog: Option<crate::workbench::actions::SaveDialog>,
     /// The tab (by `DocTab::uid`) whose close is waiting for "Save changes?".
@@ -161,6 +165,8 @@ impl RustyApp {
             tool_input: None,
             tool_input_seq: 0,
             tools: Default::default(),
+            palette: None,
+            ctx: ctx.clone(),
             save_dialog: None,
             close_prompt: None,
             untitled_counter: 0,
@@ -283,7 +289,7 @@ impl RustyApp {
 
     /// Whether a modal dialog is open; the document behind it then ignores the keyboard.
     pub fn modal_open(&self) -> bool {
-        self.close_prompt.is_some() || self.save_dialog.is_some()
+        self.close_prompt.is_some() || self.save_dialog.is_some() || self.palette.is_some()
     }
 
     /// Open decoded-or-not bytes as a new tab and activate it.

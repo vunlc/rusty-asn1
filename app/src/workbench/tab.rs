@@ -39,6 +39,8 @@ pub struct DocTab {
     pub(crate) input_generation: Option<u64>,
     /// Focus the input editor on the next frame.
     pub(crate) focus_input: bool,
+    /// Focus the tree's search field on the next frame (the Find command).
+    pub(crate) focus_search: bool,
     /// The stored session entry this tab could not be restored from; re-saved unchanged.
     pub restore_failed: Option<crate::state::SessionTab>,
     /// Visible rows of the tree view, rebuilt when the expansion or the document changes.
@@ -118,6 +120,7 @@ impl DocTab {
             input_edited_at: None,
             input_generation: None,
             focus_input: false,
+            focus_search: false,
             restore_failed: None,
             rows_cache: None,
             pending_scroll: None,

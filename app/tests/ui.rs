@@ -942,3 +942,136 @@ fn save_is_disabled_for_a_clean_file() {
     h.run();
     assert!(!h.get_by_label("Save").accesskit_node().is_disabled());
 }
+
+fn open_palette(h: &mut egui_kittest::Harness<'static, RustyApp>) {
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    h.run();
+    h.run();
+}
+
+#[test]
+fn palette_opens_with_shortcut() {
+    let mut h = harness();
+    open_palette(&mut h);
+    h.get_by_label("Type a command");
+}
+
+#[test]
+fn escape_closes_the_palette() {
+    let mut h = harness();
+    open_palette(&mut h);
+    assert!(h.state().modal_open());
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.query_by_label("Type a command").is_none());
+    assert!(h.state().palette.is_none());
+}
+
+#[test]
+fn palette_runs_the_highlighted_command_on_enter() {
+    let mut h = harness();
+    open_palette(&mut h);
+    h.get_by_label("Type a command").type_text("about");
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(h.state().screen, Screen::About);
+    assert!(h.state().palette.is_none());
+}
+
+#[test]
+fn enter_on_a_disabled_command_does_nothing() {
+    let mut h = harness();
+    open_palette(&mut h);
+    h.get_by_label("Type a command").type_text("save as");
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(!h.state().modal_open());
+    assert!(h.state().tabs.is_empty());
+}
+
+#[test]
+fn shortcuts_do_not_run_behind_the_palette() {
+    let mut h = harness();
+    open_palette(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::N);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::V);
+    h.run();
+    assert!(h.state().tabs.is_empty());
+    assert!(h.state().toasts.is_empty());
+}
+
+#[test]
+fn command_s_saves_a_dirty_tab_once() {
+    let mut h = harness();
+    h.run();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.der");
+    std::fs::write(&path, [0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
+    h.state_mut().open_path(&path);
+    h.run();
+    h.get_by_label("INTEGER").click();
+    h.run();
+    retype(&mut h, "Value", "2");
+    h.get_by_label("Apply").click();
+    h.run();
+    assert!(h.state().tabs[0].is_dirty());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run();
+    h.run();
+    assert_eq!(std::fs::read(&path).unwrap(), vec![0x30, 0x03, 0x02, 0x01, 0x02]);
+    assert_eq!(h.state().toasts.iter().filter(|t| t.text.starts_with("Saved")).count(), 1);
+}
+
+#[test]
+fn settings_theme_change_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    h.get_by_label("Settings").click();
+    h.run();
+    h.get_by_label("Dark").click();
+    h.run();
+    assert_eq!(h.state().settings.theme, ThemePref::Dark);
+    let saved = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+    assert!(saved.contains("Dark"), "{saved}");
+    h.get_by_label("Show path").click();
+    h.run();
+    let saved = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+    assert!(saved.contains("\"show_path\": true"), "{saved}");
+}
+
+#[test]
+fn about_shows_the_version() {
+    let mut h = harness();
+    h.run();
+    h.state_mut().screen = Screen::About;
+    h.run();
+    h.get_by_label(&format!("Version {}", env!("CARGO_PKG_VERSION")));
+    h.get_by_label("An ASN.1 workbench written in Rust.");
+    h.get_by_label("Third-party notices");
+}
+
+#[test]
+fn command_palette_snapshot() {
+    let mut h = harness();
+    ensure_dark(&mut h, false);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    h.run();
+    h.run();
+    h.get_by_label("Type a command").type_text("s");
+    h.run();
+    h.snapshot("command_palette");
+}
+
+#[test]
+fn about_snapshot() {
+    let mut h = harness();
+    ensure_dark(&mut h, false);
+    h.state_mut().screen = Screen::About;
+    h.run();
+    h.run();
+    h.snapshot("about");
+}

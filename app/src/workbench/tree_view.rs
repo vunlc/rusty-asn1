@@ -1,6 +1,6 @@
 //! The tree view: expansion helpers, row rendering, keyboard handling and the toolbar.
 
-use super::actions::{self, NodeAction};
+use super::actions::NodeAction;
 use super::details;
 use super::tab::DocTab;
 use crate::icons;
@@ -206,6 +206,9 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
         let field = ui
             .add(TextEdit::singleline(&mut tab.search).hint_text("Search").desired_width((ui.available_width() - 230.0).clamp(90.0, 220.0)))
             .accessible_name("Search");
+        if std::mem::take(&mut tab.focus_search) {
+            field.request_focus();
+        }
         let live = tab.doc.as_ref().is_some_and(|d| d.tree().count() <= LIVE_SEARCH_LIMIT);
         if field.changed() {
             if live || tab.search.is_empty() {
@@ -286,7 +289,6 @@ fn view_menu(ui: &mut Ui, ctx: &ViewCtx, out: &mut TreeOutput) {
 }
 
 fn handle_keys(ui: &mut Ui, tab: &mut DocTab, out: &mut TreeOutput) {
-    actions::shortcuts(ui, &mut out.actions);
     if ui.ctx().egui_wants_keyboard_input() {
         return;
     }

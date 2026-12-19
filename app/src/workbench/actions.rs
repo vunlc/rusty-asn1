@@ -584,29 +584,6 @@ pub fn complete_save(app: &mut RustyApp, target: SaveTarget, path: &Path, format
     }
 }
 
-/// Keyboard shortcuts of the tree view: save always, undo and redo only while no text field has focus
-/// (so a text field keeps its own undo).
-pub fn shortcuts(ui: &egui::Ui, actions: &mut Vec<NodeAction>) {
-    use egui::Modifiers;
-    let save_as = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S));
-    let save = !save_as && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
-    if save_as {
-        actions.push(NodeAction::SaveAs);
-    } else if save {
-        actions.push(NodeAction::Save);
-    }
-    if ui.ctx().egui_wants_keyboard_input() {
-        return;
-    }
-    let redo = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z));
-    let undo = !redo && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
-    if redo {
-        actions.push(NodeAction::Redo);
-    } else if undo {
-        actions.push(NodeAction::Undo);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

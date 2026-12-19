@@ -1,8 +1,11 @@
 //! Rusty ASN.1 desktop app.
 
+pub mod about;
 pub mod app;
+pub mod commands;
 pub mod fonts;
 pub mod icons;
+pub mod settings_view;
 pub mod shell;
 pub mod state;
 pub mod theme;

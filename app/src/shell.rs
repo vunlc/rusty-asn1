@@ -12,6 +12,7 @@ const SIDEBAR_WIDTH: f32 = 200.0;
 
 pub fn show(app: &mut RustyApp, ui: &mut Ui) {
     open::handle_dropped(app, ui.ctx());
+    crate::commands::handle_shortcuts(app, ui.ctx());
     crate::tools::sync_input(app);
     sidebar(app, ui);
     egui::Panel::bottom("status_bar").show(ui, |ui| status_bar(app, ui));
@@ -26,10 +27,11 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
             }
         }
         Screen::Tool(kind) => crate::tools::show_tool(ui, app, kind),
-        Screen::Settings => heading(ui, "Settings"),
-        Screen::About => heading(ui, "About"),
+        Screen::Settings => crate::settings_view::show(app, ui),
+        Screen::About => crate::about::show(ui),
     });
     actions::show_dialogs(app, ui.ctx());
+    crate::commands::show_palette(app, ui.ctx());
     toasts(app, ui.ctx());
 }
 

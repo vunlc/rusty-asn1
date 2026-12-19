@@ -1,0 +1,322 @@
+//! The command layer: the command registry, every global keyboard shortcut and the command palette.
+
+use crate::app::{RustyApp, Screen, ToolKind};
+use crate::icons;
+use crate::theme::ThemePref;
+use crate::workbench::actions::{self, NodeAction};
+use crate::workbench::tree_view::{self, EXPAND_ALL_LIMIT};
+use crate::workbench::{TabView, input_panel, open};
+use egui::{Atom, Button, Image, Key, KeyboardShortcut, Modifiers, vec2};
+
+const PALETTE_WIDTH: f32 = 560.0;
+const MAX_RESULTS: usize = 8;
+
+#[derive(Debug)]
+pub struct Command {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Name of a UI icon.
+    pub icon: &'static str,
+    pub shortcut: Option<KeyboardShortcut>,
+}
+
+const fn cmd(id: &'static str, label: &'static str, icon: &'static str, shortcut: Option<KeyboardShortcut>) -> Command {
+    Command { id, label, icon, shortcut }
+}
+
+const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> {
+    Some(KeyboardShortcut::new(modifiers, key))
+}
+
+const CMD: Modifiers = Modifiers::COMMAND;
+const CMD_SHIFT: Modifiers = Modifiers { command: true, shift: true, ..Modifiers::NONE };
+
+static COMMANDS: [Command; 20] = [
+    cmd("open", "Open file", "open", key(CMD, Key::O)),
+    cmd("save", "Save", "save", key(CMD, Key::S)),
+    cmd("save-as", "Save as", "save-as", key(CMD_SHIFT, Key::S)),
+    cmd("close-tab", "Close tab", "close", key(CMD, Key::W)),
+    cmd("undo", "Undo", "undo", key(CMD, Key::Z)),
+    cmd("redo", "Redo", "redo", key(CMD_SHIFT, Key::Z)),
+    cmd("find", "Find", "search", key(CMD, Key::F)),
+    cmd("palette", "Command palette", "command", key(CMD, Key::K)),
+    cmd("paste-text", "Paste text as new document", "paste", key(CMD_SHIFT, Key::V)),
+    cmd("toggle-theme", "Toggle theme", "theme-dark", None),
+    cmd("expand-all", "Expand all", "expand-all", None),
+    cmd("collapse-all", "Collapse all", "collapse-all", None),
+    cmd("tool-dump", "Text dump", "text-dump", None),
+    cmd("tool-converter", "Converter", "convert", None),
+    cmd("tool-hashes", "Hashes", "hash", None),
+    cmd("tool-oids", "OID dictionary", "oid-dictionary", None),
+    cmd("tool-modules", "Modules", "schema-modules", None),
+    cmd("tool-compare", "Compare", "compare", None),
+    cmd("settings", "Settings", "settings", None),
+    cmd("about", "About", "info", None),
+];
+
+/// Every command, in registry order.
+pub fn all() -> &'static [Command] {
+    &COMMANDS
+}
+
+/// 0 for a label that starts with the query, 1 when a word does, 2 for any other subsequence match.
+fn rank(label: &str, query: &str) -> Option<u8> {
+    let label = label.to_lowercase();
+    let query: Vec<char> = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let squashed: String = label.chars().filter(|c| !c.is_whitespace()).collect();
+    let q: String = query.iter().collect();
+    if squashed.starts_with(&q) {
+        return Some(0);
+    }
+    if label.split_whitespace().any(|w| w.starts_with(&q)) {
+        return Some(1);
+    }
+    let mut chars = query.iter().peekable();
+    for c in label.chars() {
+        if chars.peek() == Some(&&c) {
+            chars.next();
+        }
+    }
+    chars.peek().is_none().then_some(2)
+}
+
+/// Commands whose label contains the query as a case-insensitive subsequence, best matches first.
+pub fn filter(query: &str) -> Vec<&'static Command> {
+    let mut hits: Vec<(u8, &'static Command)> =
+        COMMANDS.iter().filter_map(|c| rank(c.label, query).map(|r| (r, c))).collect();
+    hits.sort_by_key(|(r, _)| *r); // stable: ties keep registry order
+    hits.into_iter().map(|(_, c)| c).collect()
+}
+
+fn active_tab(app: &RustyApp) -> Option<&crate::workbench::DocTab> {
+    app.active.and_then(|i| app.tabs.get(i))
+}
+
+/// Whether the command can run now; a disabled command does nothing.
+pub fn enabled(app: &RustyApp, id: &str) -> bool {
+    let tab = active_tab(app);
+    let doc = tab.and_then(|t| t.doc.as_ref());
+    match id {
+        "save" | "save-as" | "close-tab" => tab.is_some(),
+        "undo" => doc.is_some_and(|d| d.can_undo()),
+        "redo" => doc.is_some_and(|d| d.can_redo()),
+        "find" | "collapse-all" => doc.is_some(),
+        "expand-all" => doc.is_some_and(|d| d.tree().count() <= EXPAND_ALL_LIMIT),
+        _ => all().iter().any(|c| c.id == id),
+    }
+}
+
+/// Commands that act on the open document, so a shortcut only runs them while the workbench shows.
+fn acts_on_document(id: &str) -> bool {
+    matches!(id, "save" | "save-as" | "close-tab" | "undo" | "redo" | "find" | "expand-all" | "collapse-all")
+}
+
+/// Run a command; does nothing when it is disabled or unknown.
+pub fn run(app: &mut RustyApp, id: &str) {
+    if !enabled(app, id) {
+        return;
+    }
+    let ctx = app.ctx.clone();
+    let index = app.active.unwrap_or(0);
+    match id {
+        "open" => open::open_dialog(app),
+        "save" => actions::handle(app, index, NodeAction::Save, &ctx),
+        "save-as" => actions::handle(app, index, NodeAction::SaveAs, &ctx),
+        "close-tab" => actions::request_close(app, index),
+        "undo" => actions::handle(app, index, NodeAction::Undo, &ctx),
+        "redo" => actions::handle(app, index, NodeAction::Redo, &ctx),
+        "find" => {
+            app.screen = Screen::Workbench;
+            if let Some(tab) = app.tabs.get_mut(index) {
+                tab.view = TabView::Tree;
+                tab.focus_search = true;
+            }
+        }
+        "palette" => app.palette = Some(PaletteState::default()),
+        "paste-text" => paste_text(app),
+        "toggle-theme" => {
+            let next = if ctx.global_style().visuals.dark_mode { ThemePref::Light } else { ThemePref::Dark };
+            app.set_theme(&ctx, next);
+        }
+        "expand-all" | "collapse-all" => {
+            if let Some(tab) = app.tabs.get_mut(index) {
+                match (&tab.doc, id) {
+                    (Some(doc), "expand-all") => tab.expanded = tree_view::expand_all(doc.tree()),
+                    _ => tab.expanded.clear(),
+                }
+                tab.invalidate_rows();
+            }
+        }
+        "tool-dump" => app.screen = Screen::Tool(ToolKind::Dump),
+        "tool-converter" => app.screen = Screen::Tool(ToolKind::Converter),
+        "tool-hashes" => app.screen = Screen::Tool(ToolKind::Hashes),
+        "tool-oids" => app.screen = Screen::Tool(ToolKind::OidDictionary),
+        "tool-modules" => app.screen = Screen::Tool(ToolKind::Modules),
+        "tool-compare" => app.screen = Screen::Tool(ToolKind::Compare),
+        "settings" => app.screen = Screen::Settings,
+        "about" => app.screen = Screen::About,
+        _ => {}
+    }
+}
+
+fn paste_text(app: &mut RustyApp) {
+    let Some(text) = actions::system_clipboard_text() else {
+        app.toast("The clipboard has no text to paste.");
+        return;
+    };
+    app.new_pasted_tab();
+    if let Some(tab) = app.active.and_then(|i| app.tabs.get_mut(i)) {
+        tab.input_text = text;
+        input_panel::apply_input(tab);
+    }
+    app.mark_session_changed();
+}
+
+/// Handle every global keyboard shortcut once per frame. Nothing but Esc runs while a dialog or the palette is open.
+pub fn handle_shortcuts(app: &mut RustyApp, ctx: &egui::Context) {
+    if app.palette.is_some() {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            app.palette = None;
+        }
+        return;
+    }
+    if app.modal_open() {
+        return;
+    }
+    // Shortcuts with Shift first: a plain shortcut would also match them.
+    let mut order: Vec<&Command> = all().iter().filter(|c| c.shortcut.is_some()).collect();
+    order.sort_by_key(|c| !c.shortcut.is_some_and(|s| s.modifiers.shift));
+    for command in order {
+        let Some(shortcut) = command.shortcut else { continue };
+        if !ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            continue;
+        }
+        // A focused text field keeps its own undo and redo.
+        let text_undo = matches!(command.id, "undo" | "redo") && ctx.egui_wants_keyboard_input();
+        let hidden = acts_on_document(command.id) && app.screen != Screen::Workbench;
+        if !text_undo && !hidden {
+            run(app, command.id);
+        }
+        return;
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PaletteState {
+    query: String,
+    selected: usize,
+}
+
+/// Draw the command palette while it is open.
+pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
+    let Some(mut state) = app.palette.take() else { return };
+    let down = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+    let up = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+    let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    let mut results = filter(&state.query);
+    results.truncate(MAX_RESULTS);
+    if down && !results.is_empty() {
+        state.selected = (state.selected + 1) % results.len();
+    }
+    if up && !results.is_empty() {
+        state.selected = (state.selected + results.len() - 1) % results.len();
+    }
+    state.selected = state.selected.min(results.len().saturating_sub(1));
+
+    let mut chosen = None;
+    if enter && let Some(c) = results.get(state.selected) {
+        chosen = Some(c.id);
+    }
+    let top = (ctx.content_rect().height() * 0.18).max(48.0);
+    let area = egui::Area::new(egui::Id::NULL.with("command_palette"))
+        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, top))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(PALETTE_WIDTH);
+                let before = state.query.clone();
+                let field = ui
+                    .add_sized(vec2(PALETTE_WIDTH, 28.0), egui::TextEdit::singleline(&mut state.query).hint_text("Type a command"))
+                    .accessible_name("Type a command");
+                if !ui.memory(|m| m.has_focus(field.id)) {
+                    field.request_focus();
+                }
+                if state.query != before {
+                    state.selected = 0;
+                }
+                ui.add_space(4.0);
+                let shown = filter(&state.query);
+                if shown.is_empty() {
+                    ui.weak("No matching commands.");
+                }
+                for (i, command) in shown.into_iter().take(MAX_RESULTS).enumerate() {
+                    let on = enabled(app, command.id);
+                    let icon = Image::new(icons::ui(ui.ctx(), command.icon)).fit_to_exact_size(vec2(16.0, 16.0));
+                    let mut button = Button::new((icon, command.label, Atom::grow()))
+                        .selected(i == state.selected)
+                        .frame_when_inactive(i == state.selected)
+                        .min_size(vec2(PALETTE_WIDTH, 28.0));
+                    if let Some(shortcut) = &command.shortcut {
+                        button = button.shortcut_text(ui.ctx().format_shortcut(shortcut));
+                    }
+                    if ui.add_enabled(on, button).clicked() {
+                        chosen = Some(command.id);
+                    }
+                }
+            });
+        });
+    let outside = ctx.input(|i| i.pointer.primary_pressed())
+        && ctx.pointer_interact_pos().is_some_and(|p| !area.response.rect.contains(p));
+    if !outside {
+        app.palette = Some(state);
+    }
+    if let Some(id) = chosen {
+        app.palette = None;
+        run(app, id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_ranks_prefix_first() {
+        let r = filter("sa");
+        assert_eq!(r[0].label, "Save");
+        assert_eq!(r[1].label, "Save as");
+    }
+
+    #[test]
+    fn filter_subsequence() {
+        assert!(filter("cmpr").iter().any(|c| c.label == "Compare"));
+    }
+
+    #[test]
+    fn empty_query_lists_everything_in_registry_order() {
+        let ids: Vec<_> = filter("").iter().map(|c| c.id).collect();
+        let expected: Vec<_> = all().iter().map(|c| c.id).collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn word_starts_rank_before_other_matches() {
+        let r = filter("dump");
+        assert_eq!(r[0].label, "Text dump");
+    }
+
+    #[test]
+    fn disabled_command_does_nothing() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RustyApp::new_for_test(&ctx, dir.path().to_path_buf());
+        assert!(!enabled(&app, "save"));
+        run(&mut app, "save");
+        assert!(!app.modal_open());
+        assert!(app.toasts.is_empty());
+        assert!(enabled(&app, "settings"));
+    }
+}
