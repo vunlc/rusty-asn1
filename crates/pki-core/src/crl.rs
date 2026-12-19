@@ -224,7 +224,7 @@ impl Crl {
         let mut r = DerReader::new(&e.value);
         let t = r.read_tag(0x02).ok()?;
         r.expect_end().ok()?;
-        Some(bytes_to_decimal(t.value))
+        Some(crl_number_text(t.value))
     }
 
     /// Looks up a revoked serial (INTEGER content bytes as encoded) by binary search.
@@ -238,6 +238,32 @@ impl Crl {
 
     pub fn fingerprint_sha256(&self) -> [u8; 32] {
         Sha256::digest(&self.der).into()
+    }
+}
+
+/// RFC 5280 section 5.2.3 limits a CRLNumber to 20 octets.
+const MAX_CRL_NUMBER_OCTETS: usize = 20;
+
+/// Decimal text for a CRL number of up to 20 octets (negative values get a
+/// minus sign); anything longer is shown as colon-separated hex, never converted.
+fn crl_number_text(value: &[u8]) -> String {
+    if value.len() > MAX_CRL_NUMBER_OCTETS {
+        return crate::cert::colon_hex(value);
+    }
+    match value.first() {
+        Some(&b) if b & 0x80 != 0 => {
+            // Two's complement magnitude: invert and add one.
+            let mut mag: Vec<u8> = value.iter().map(|b| !b).collect();
+            for b in mag.iter_mut().rev() {
+                let (v, carry) = b.overflowing_add(1);
+                *b = v;
+                if !carry {
+                    break;
+                }
+            }
+            format!("-{}", bytes_to_decimal(&mag))
+        }
+        _ => bytes_to_decimal(value),
     }
 }
 
@@ -291,6 +317,19 @@ mod tests {
             assert!(crl.find(&e.serial).is_some());
         }
         assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn crl_number_text_bounds_and_sign() {
+        assert_eq!(crl_number_text(&[0x01, 0x00]), "256");
+        assert_eq!(crl_number_text(&[0xff]), "-1");
+        assert_eq!(crl_number_text(&[0x80]), "-128");
+        assert_eq!(crl_number_text(&[0xff, 0x00]), "-256");
+        assert_eq!(crl_number_text(&[0x7f; 20]).len(), 48);
+        let long = [0x01u8; 21];
+        assert_eq!(crl_number_text(&long), crate::cert::colon_hex(&long));
+        let huge = vec![0x01u8; 100_000];
+        assert!(crl_number_text(&huge).starts_with("01:01"));
     }
 
     #[test]
