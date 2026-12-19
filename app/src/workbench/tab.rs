@@ -30,6 +30,8 @@ pub struct DocTab {
     pub pem_labels: Vec<String>,
     /// Restored from unsaved bytes at startup; cleared when the tab is saved.
     pub restored_dirty: bool,
+    /// The stored session entry this tab could not be restored from; re-saved unchanged.
+    pub restore_failed: Option<crate::state::SessionTab>,
 }
 
 impl DocTab {
@@ -51,6 +53,7 @@ impl DocTab {
             format: InputFormat::Der,
             pem_labels: Vec::new(),
             restored_dirty: false,
+            restore_failed: None,
         }
     }
 
@@ -87,6 +90,14 @@ impl DocTab {
             ));
         }
         tab
+    }
+
+    /// Whether the content is a private key, which is never written to the session file.
+    pub fn holds_private_key(&self) -> bool {
+        const TYPES: [&str; 5] =
+            ["RSAPrivateKey", "ECPrivateKey", "DSAPrivateKey", "PrivateKeyInfo", "EncryptedPrivateKeyInfo"];
+        self.pem_labels.iter().any(|l| l.contains("PRIVATE KEY"))
+            || self.labels.as_ref().is_some_and(|l| TYPES.contains(&l.type_name.as_str()))
     }
 
     pub fn is_dirty(&self) -> bool {

@@ -73,6 +73,47 @@ pub struct RustyApp {
     last_save_error: Option<std::time::Instant>,
 }
 
+enum ReadFailure {
+    TooLarge,
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadFailure::TooLarge => write!(f, "{}", InputError::TooLarge(MAX_INPUT_BYTES + 1)),
+            ReadFailure::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Read a file, never more than `MAX_INPUT_BYTES` (also safe for files that report a length of 0).
+fn read_capped(path: &Path) -> Result<Vec<u8>, ReadFailure> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(ReadFailure::Io)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_INPUT_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(ReadFailure::Io)?;
+    if bytes.len() > MAX_INPUT_BYTES { Err(ReadFailure::TooLarge) } else { Ok(bytes) }
+}
+
+fn decode_unsaved(b64: &str) -> Result<Vec<u8>, ReadFailure> {
+    if b64.len() > MAX_INPUT_BYTES * 4 / 3 + 4 {
+        return Err(ReadFailure::TooLarge);
+    }
+    let bytes = Base64::decode_vec(b64)
+        .map_err(|_| ReadFailure::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "the stored data is damaged")))?;
+    if bytes.len() > MAX_INPUT_BYTES { Err(ReadFailure::TooLarge) } else { Ok(bytes) }
+}
+
+/// An empty input tab standing in for a session entry that couldn't be restored.
+fn failed_tab(st: &state::SessionTab, reason: &ReadFailure) -> DocTab {
+    let mut tab = DocTab::new_input(st.name.clone());
+    tab.path = st.path.clone();
+    tab.input_error = Some(format!("\"{}\" couldn't be restored: {}.", st.name, reason.to_string().trim_end_matches('.')));
+    tab.restore_failed = Some(st.clone());
+    tab
+}
+
 impl RustyApp {
     pub fn new(cc: &eframe::CreationContext, args: Args) -> Self {
         let config_dir = directories::ProjectDirs::from("dev", "rusty-asn1", "Rusty ASN.1")
@@ -119,19 +160,23 @@ impl RustyApp {
 
     fn restore_session(&mut self) {
         for st in state::load_session(&self.config_dir) {
-            let selected = st.selected.map(NodePath);
-            let mut tab = if let Some(b64) = st.unsaved_b64 {
-                let Ok(bytes) = Base64::decode_vec(&b64) else { continue };
-                let mut tab = DocTab::from_bytes(st.name, bytes, st.path, &self.schemas);
-                tab.restored_dirty = true;
-                tab
+            let selected = st.selected.clone().map(NodePath);
+            let mut tab = if let Some(b64) = &st.unsaved_b64 {
+                match decode_unsaved(b64) {
+                    Ok(bytes) => {
+                        let mut tab = DocTab::from_bytes(st.name.clone(), bytes, st.path.clone(), &self.schemas);
+                        tab.restored_dirty = true;
+                        tab
+                    }
+                    Err(reason) => failed_tab(&st, &reason),
+                }
             } else if let Some(path) = st.path.clone().filter(|p| p.is_file()) {
-                match std::fs::read(&path) {
-                    Ok(bytes) => DocTab::from_bytes(st.name, bytes, Some(path), &self.schemas),
-                    Err(_) => continue,
+                match read_capped(&path) {
+                    Ok(bytes) => DocTab::from_bytes(st.name.clone(), bytes, Some(path), &self.schemas),
+                    Err(reason) => failed_tab(&st, &reason),
                 }
             } else {
-                let location = st.path.map(|p| p.display().to_string()).unwrap_or_default();
+                let location = st.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                 self.toast(format!("\"{}\" is no longer at {location} and was not restored.", st.name));
                 continue;
             };
@@ -158,8 +203,23 @@ impl RustyApp {
         self.tabs
             .iter()
             .filter_map(|tab| {
+                if let Some(original) = &tab.restore_failed {
+                    return Some(original.clone());
+                }
                 let selected = tab.selected.as_ref().map(|p| p.0.clone());
                 let unsaved = tab.path.is_none() || tab.is_dirty();
+                if tab.holds_private_key() {
+                    // Private keys never go into the session file: keep only a clean, saved file's path.
+                    if unsaved {
+                        return None;
+                    }
+                    return Some(state::SessionTab {
+                        name: tab.name.clone(),
+                        path: tab.path.clone(),
+                        unsaved_b64: None,
+                        selected,
+                    });
+                }
                 let bytes = match &tab.doc {
                     Some(doc) => Some(doc.bytes().to_vec()),
                     None if tab.input_text.is_empty() => None,
@@ -205,19 +265,15 @@ impl RustyApp {
     /// Read a file and open it, or explain with a toast why it can't be opened.
     pub fn open_path(&mut self, path: &Path) {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        if let Ok(meta) = std::fs::metadata(path)
-            && meta.len() > MAX_INPUT_BYTES as u64
-        {
-            self.toast(InputError::TooLarge(usize::try_from(meta.len()).unwrap_or(usize::MAX)).to_string());
-            return;
-        }
-        match std::fs::read(path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        match read_capped(&path) {
             Ok(bytes) => {
-                self.settings.push_recent(path.to_path_buf());
+                self.settings.push_recent(path.clone());
                 self.save_settings();
-                self.open_bytes(name, bytes, Some(path.to_path_buf()));
+                self.open_bytes(name, bytes, Some(path));
             }
-            Err(e) => self.toast(format!("Couldn't open {name}: {e}.")),
+            Err(ReadFailure::TooLarge) => self.toast(InputError::TooLarge(MAX_INPUT_BYTES + 1).to_string()),
+            Err(ReadFailure::Io(e)) => self.toast(format!("Couldn't open {name}: {e}.")),
         }
     }
 

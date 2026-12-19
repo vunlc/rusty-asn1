@@ -162,3 +162,80 @@ fn too_large_file_is_refused() {
     assert!(h.state().tabs.is_empty());
     assert!(h.state().toasts[0].text.starts_with("This file is 16.0 MB."));
 }
+
+fn write_session(dir: &std::path::Path, tab: rusty_asn1::state::SessionTab) {
+    rusty_asn1::state::save_session(dir, &[tab]).unwrap();
+}
+
+#[test]
+fn invalid_session_tab_is_kept_with_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = rusty_asn1::state::SessionTab {
+        name: "bad".into(),
+        path: None,
+        unsaved_b64: Some("!!!not base64".into()),
+        selected: None,
+    };
+    write_session(dir.path(), st.clone());
+    let mut h = dir_harness(dir.path().to_path_buf());
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.view, rusty_asn1::workbench::TabView::Input);
+    assert!(tab.doc.is_none());
+    assert!(tab.input_error.as_deref().unwrap().starts_with("\"bad\" couldn't be restored: "));
+    h.state_mut().save_session_now();
+    assert_eq!(rusty_asn1::state::load_session(dir.path()), vec![st]);
+}
+
+#[test]
+fn oversized_unsaved_b64_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = "A".repeat(asn1_core::input::MAX_INPUT_BYTES * 4 / 3 + 8);
+    write_session(
+        dir.path(),
+        rusty_asn1::state::SessionTab { name: "big".into(), path: None, unsaved_b64: Some(big), selected: None },
+    );
+    let h = dir_harness(dir.path().to_path_buf());
+    let tab = &h.state().tabs[0];
+    assert!(tab.doc.is_none());
+    assert!(tab.input_error.as_deref().unwrap().contains("couldn't be restored"));
+}
+
+#[test]
+fn relative_path_is_stored_absolute() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().join("cfg"));
+    // Cargo runs integration tests from the package directory.
+    h.state_mut().open_path(std::path::Path::new("../assets/samples/X509.cer"));
+    let path = h.state().tabs[0].path.clone().unwrap();
+    assert!(path.is_absolute());
+    assert_eq!(h.state().settings.recent[0], path);
+}
+
+#[test]
+fn private_key_tab_is_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    let pem = std::fs::read("../assets/samples/PKCS8_EC_PRIVATE.pem").unwrap();
+    h.state_mut().open_bytes("key.pem".into(), pem, None);
+    assert!(h.state().tabs[0].doc.is_some());
+    h.state_mut().save_session_now();
+    assert!(rusty_asn1::state::load_session(dir.path()).is_empty());
+    let text = std::fs::read_to_string(dir.path().join("session.json")).unwrap();
+    assert!(!text.contains("key.pem"));
+}
+
+#[cfg(unix)]
+#[test]
+fn config_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg");
+    let mut h = dir_harness(cfg.clone());
+    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.state_mut().save_settings();
+    h.state_mut().save_session_now();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&cfg), 0o700);
+    assert_eq!(mode(&cfg.join("settings.json")), 0o600);
+    assert_eq!(mode(&cfg.join("session.json")), 0o600);
+}
