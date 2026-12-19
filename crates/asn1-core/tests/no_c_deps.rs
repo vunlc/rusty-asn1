@@ -8,6 +8,9 @@ fn workspace_has_no_c_crypto_dependencies() {
             "none",
             "-e",
             "normal,build,dev",
+            // Every platform's dependencies, not only the host's.
+            "--target",
+            "all",
         ])
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .output()
@@ -19,6 +22,13 @@ fn workspace_has_no_c_crypto_dependencies() {
     );
     let tree = String::from_utf8_lossy(&out.stdout);
     assert!(!tree.trim().is_empty(), "cargo tree produced no output");
+    // Windows and Linux dependencies must be in the tree, whatever the host is.
+    for other_platform in ["windows-sys ", "x11rb "] {
+        assert!(
+            tree.lines().any(|l| l.starts_with(other_platform)),
+            "cargo tree did not list {other_platform}for other platforms"
+        );
+    }
     for banned in [
         "openssl-sys ",
         "openssl ",
