@@ -1677,3 +1677,57 @@ fn command_h_hides_the_app() {
     shortcut_commands(&mut h, egui::Modifiers::COMMAND, egui::Key::H);
     assert!(matches!(h.state().hider, AppHider::Fake(1)));
 }
+
+/// The session file's entries as JSON.
+fn session_json(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(dir.join("session.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn an_untitled_tab_of_bytes_that_dont_parse_survives_a_restart_byte_identical() {
+    use base64ct::{Base64, Encoding};
+    let bytes = vec![
+        0xFF, 0xFE, 0x00, 0x80, 0xC3, 0x28, 0x01, 0x02, 0xED, 0xA0, 0x80,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    h.state_mut().open_bytes("blob".into(), bytes.clone(), None);
+    assert!(h.state().tabs[0].doc.is_none());
+    h.state_mut().save_session_now();
+    let stored = &session_json(dir.path())[0];
+    assert!(stored["unsaved_text"].is_null(), "{stored}");
+    assert_eq!(
+        stored["unparsed_b64"],
+        Base64::encode_string(&bytes).as_str()
+    );
+    drop(h);
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.name, "blob");
+    assert!(tab.doc.is_none() && tab.input_error.is_some());
+    assert!(tab.is_dirty());
+    assert_eq!(tab.input_text, String::from_utf8_lossy(&bytes));
+    // Saved again, the bytes are still the same.
+    h.state_mut().save_session_now();
+    let stored = &session_json(dir.path())[0];
+    assert_eq!(
+        stored["unparsed_b64"],
+        Base64::encode_string(&bytes).as_str()
+    );
+}
+
+#[test]
+fn an_untitled_tab_of_private_key_bytes_that_dont_parse_is_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    let mut bytes = b"-----BEGIN PRIVATE KEY-----\n".to_vec();
+    bytes.extend([0xFF, 0xFE, 0x00]);
+    h.state_mut().open_bytes("key".into(), bytes, None);
+    assert!(h.state().tabs[0].holds_private_key());
+    h.state_mut().save_session_now();
+    assert!(session_json(dir.path()).is_empty());
+}

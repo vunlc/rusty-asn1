@@ -76,6 +76,9 @@ pub struct DocTab {
     pub(crate) add_form: Option<super::details::AddForm>,
     /// The content came out of a tab holding a private key ("Parse as ASN.1"), so it is treated as one.
     pub(crate) derived_private: bool,
+    /// The bytes an untitled tab was opened from when they didn't parse: `input_text` holds them only as lossy
+    /// UTF-8, so the session keeps these instead. Dropped once the text is edited.
+    pub(crate) unparsed_bytes: Option<Vec<u8>>,
 }
 
 /// Path hashes plus the document generation and node count they were computed for.
@@ -162,6 +165,7 @@ impl DocTab {
             editor: None,
             add_form: None,
             derived_private: false,
+            unparsed_bytes: None,
         }
     }
 
@@ -427,9 +431,12 @@ impl DocTab {
             Err(e) => LoadFailure::Decode(e),
         };
         let mut tab = Self::new_input(name);
-        tab.path = path;
         tab.input_text = String::from_utf8_lossy(&bytes).into_owned();
         tab.input_error = Some(failure.message());
+        if path.is_none() {
+            tab.unparsed_bytes = Some(bytes);
+        }
+        tab.path = path;
         tab
     }
 

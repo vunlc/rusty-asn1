@@ -269,6 +269,14 @@ impl RustyApp {
                     }
                     Err(reason) => failed_tab(&st, &reason),
                 }
+            } else if let Some(b64) = &st.unparsed_b64 {
+                // Opened again from the same bytes, so the tab is as it was.
+                match decode_unsaved(b64) {
+                    Ok(bytes) => {
+                        DocTab::from_bytes(st.name.clone(), bytes, st.path.clone(), &self.schemas)
+                    }
+                    Err(reason) => failed_tab(&st, &reason),
+                }
             } else if let Some(path) = st.path.clone().filter(|p| p.is_file()) {
                 match read_capped(&path) {
                     Ok(bytes) => {
@@ -357,7 +365,8 @@ impl RustyApp {
                 if let Some(original) = &tab.restore_failed {
                     let restorable = original.path.is_some()
                         || original.unsaved_b64.is_some()
-                        || original.unsaved_text.is_some();
+                        || original.unsaved_text.is_some()
+                        || original.unparsed_b64.is_some();
                     return restorable.then(|| original.clone());
                 }
                 let selected = tab.selected.as_ref().map(|p| p.0.clone());
@@ -390,12 +399,23 @@ impl RustyApp {
                 let text_only = tab.doc.is_none() && tab.path.is_none();
                 // Text over the input cap could never be restored: it is not kept.
                 let fits = tab.input_text.len() <= MAX_INPUT_BYTES;
-                if !tab.input_text.is_empty() && fits && (tab.has_unapplied_input() || text_only) {
+                let unparsed = tab
+                    .unparsed_bytes
+                    .as_ref()
+                    .filter(|b| text_only && !b.is_empty() && b.len() <= MAX_INPUT_BYTES);
+                if let Some(bytes) = unparsed {
+                    // Untouched bytes that didn't parse: kept as they are, not as lossy text.
+                    stored.unparsed_b64 = Some(Base64::encode_string(bytes));
+                } else if !tab.input_text.is_empty()
+                    && fits
+                    && (tab.has_unapplied_input() || text_only)
+                {
                     stored.unsaved_text = Some(tab.input_text.clone());
                 }
                 let restorable = stored.path.is_some()
                     || stored.unsaved_b64.is_some()
-                    || stored.unsaved_text.is_some();
+                    || stored.unsaved_text.is_some()
+                    || stored.unparsed_b64.is_some();
                 restorable.then_some(stored)
             })
             .collect()

@@ -22,6 +22,10 @@ pub struct SessionTab {
     /// Text typed in the input view that doesn't parse, so isn't in the document yet.
     #[serde(default)]
     pub unsaved_text: Option<String>,
+    /// The bytes an untitled tab was opened from when they don't parse, Base64-encoded: as they were, where
+    /// the input text would only hold them as lossy UTF-8.
+    #[serde(default)]
+    pub unparsed_b64: Option<String>,
 }
 
 /// `InputFormat` as stored in the session file.
@@ -84,6 +88,7 @@ mod tests {
             format: Some(StoredFormat::Pem),
             pem_labels: vec!["CERTIFICATE".into()],
             unsaved_text: Some("30 zz".into()),
+            unparsed_b64: Some("//4AgA==".into()),
         }];
         save_session(d.path(), &tabs).unwrap();
         assert_eq!(load_session(d.path()), tabs);
@@ -98,6 +103,7 @@ mod tests {
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].format, None);
         assert!(tabs[0].pem_labels.is_empty());
+        assert_eq!(tabs[0].unparsed_b64, None);
     }
 
     #[test]

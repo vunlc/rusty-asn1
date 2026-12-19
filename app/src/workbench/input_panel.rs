@@ -20,6 +20,7 @@ pub(crate) fn text_edited(tab: &mut DocTab, now: f64) {
     tab.input_edited_at = Some(now);
     tab.input_unapplied = true;
     tab.restore_failed = None;
+    tab.unparsed_bytes = None;
 }
 
 /// Parse the input text. On success the document is replaced (an edit of the bytes leaves the tab dirty) and
