@@ -33,7 +33,10 @@ enum Work<'a> {
     /// A pair of nodes with equal tags whose subtrees may differ.
     Pair(NodeId, NodeId),
     /// All children of the pair at `row` are done: settle its kind.
-    Finish { row: usize, header_differs: bool },
+    Finish {
+        row: usize,
+        header_differs: bool,
+    },
     OnlyLeft(NodeId),
     OnlyRight(NodeId),
 }
@@ -45,7 +48,10 @@ fn framing(doc: &Document, id: NodeId) -> (&[u8], &[u8]) {
     let n = t.node(id);
     let bytes = doc.bytes();
     match (n.children.first(), n.children.last()) {
-        (Some(&f), Some(&l)) => (&bytes[n.start..t.node(f).start], &bytes[t.node(l).end..n.end]),
+        (Some(&f), Some(&l)) => (
+            &bytes[n.start..t.node(f).start],
+            &bytes[t.node(l).end..n.end],
+        ),
         _ => (&bytes[n.start..n.content_start], &[]),
     }
 }
@@ -97,7 +103,11 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffRow> {
                 let mut items = Vec::new();
                 for op in capture_diff_slices_deadline(Algorithm::Myers, &lk, &rk, deadline) {
                     match op {
-                        DiffOp::Equal { old_index, new_index, len } => {
+                        DiffOp::Equal {
+                            old_index,
+                            new_index,
+                            len,
+                        } => {
                             for i in 0..len {
                                 let (x, y) = (l[old_index + i], r[new_index + i]);
                                 // Confirm against hash collisions.
@@ -108,17 +118,30 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffRow> {
                                 });
                             }
                         }
-                        DiffOp::Delete { old_index, old_len, .. } => {
+                        DiffOp::Delete {
+                            old_index, old_len, ..
+                        } => {
                             items.extend(
-                                l[old_index..old_index + old_len].iter().map(|&n| Work::OnlyLeft(n)),
+                                l[old_index..old_index + old_len]
+                                    .iter()
+                                    .map(|&n| Work::OnlyLeft(n)),
                             );
                         }
-                        DiffOp::Insert { new_index, new_len, .. } => {
+                        DiffOp::Insert {
+                            new_index, new_len, ..
+                        } => {
                             items.extend(
-                                r[new_index..new_index + new_len].iter().map(|&n| Work::OnlyRight(n)),
+                                r[new_index..new_index + new_len]
+                                    .iter()
+                                    .map(|&n| Work::OnlyRight(n)),
                             );
                         }
-                        DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                        DiffOp::Replace {
+                            old_index,
+                            old_len,
+                            new_index,
+                            new_len,
+                        } => {
                             let ls = &l[old_index..old_index + old_len];
                             let rs = &r[new_index..new_index + new_len];
                             let paired = ls
@@ -136,7 +159,12 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffRow> {
             }
             Work::Same(x, y) => {
                 let depth = ta.node(x).depth;
-                rows.push(DiffRow { left: Some(x), right: Some(y), kind: DiffKind::Same, depth });
+                rows.push(DiffRow {
+                    left: Some(x),
+                    right: Some(y),
+                    kind: DiffKind::Same,
+                    depth,
+                });
                 let (xc, yc) = (&ta.node(x).children, &tb.node(y).children);
                 if xc.len() == yc.len() {
                     stack.extend(xc.iter().zip(yc).rev().map(|(&p, &q)| Work::Same(p, q)));
@@ -149,20 +177,41 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffRow> {
                 let row = rows.len();
                 let (nx, ny) = (ta.node(x), tb.node(y));
                 if nx.children.is_empty() && ny.children.is_empty() {
-                    let same = framing(a, x) == framing(b, y) && a.content_bytes(x) == b.content_bytes(y);
-                    let kind = if same { DiffKind::Same } else { DiffKind::Changed };
+                    let same =
+                        framing(a, x) == framing(b, y) && a.content_bytes(x) == b.content_bytes(y);
+                    let kind = if same {
+                        DiffKind::Same
+                    } else {
+                        DiffKind::Changed
+                    };
                     if !same && let Some(d) = dirty.last_mut() {
                         *d = true;
                     }
-                    rows.push(DiffRow { left: Some(x), right: Some(y), kind, depth });
+                    rows.push(DiffRow {
+                        left: Some(x),
+                        right: Some(y),
+                        kind,
+                        depth,
+                    });
                 } else {
-                    rows.push(DiffRow { left: Some(x), right: Some(y), kind: DiffKind::Same, depth });
+                    rows.push(DiffRow {
+                        left: Some(x),
+                        right: Some(y),
+                        kind: DiffKind::Same,
+                        depth,
+                    });
                     dirty.push(false);
-                    stack.push(Work::Finish { row, header_differs: framing(a, x) != framing(b, y) });
+                    stack.push(Work::Finish {
+                        row,
+                        header_differs: framing(a, x) != framing(b, y),
+                    });
                     stack.push(Work::Lists(&nx.children, &ny.children));
                 }
             }
-            Work::Finish { row, header_differs } => {
+            Work::Finish {
+                row,
+                header_differs,
+            } => {
                 let child_dirty = dirty.pop().unwrap_or(false);
                 if header_differs || child_dirty {
                     rows[row].kind = DiffKind::Changed;
@@ -176,7 +225,12 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffRow> {
                 if let Some(d) = dirty.last_mut() {
                     *d = true;
                 }
-                rows.push(DiffRow { left: Some(x), right: None, kind: DiffKind::OnlyLeft, depth: n.depth });
+                rows.push(DiffRow {
+                    left: Some(x),
+                    right: None,
+                    kind: DiffKind::OnlyLeft,
+                    depth: n.depth,
+                });
                 stack.extend(n.children.iter().rev().map(|&c| Work::OnlyLeft(c)));
             }
             Work::OnlyRight(y) => {
@@ -184,7 +238,12 @@ pub fn diff(a: &Document, b: &Document) -> Vec<DiffRow> {
                 if let Some(d) = dirty.last_mut() {
                     *d = true;
                 }
-                rows.push(DiffRow { left: None, right: Some(y), kind: DiffKind::OnlyRight, depth: n.depth });
+                rows.push(DiffRow {
+                    left: None,
+                    right: Some(y),
+                    kind: DiffKind::OnlyRight,
+                    depth: n.depth,
+                });
                 stack.extend(n.children.iter().rev().map(|&c| Work::OnlyRight(c)));
             }
         }
@@ -242,13 +301,20 @@ mod tests {
 
     #[test]
     fn identical_is_all_same() {
-        assert!(diff(&d("30 03 02 01 01"), &d("30 03 02 01 01")).iter().all(|r| r.kind == DiffKind::Same));
+        assert!(
+            diff(&d("30 03 02 01 01"), &d("30 03 02 01 01"))
+                .iter()
+                .all(|r| r.kind == DiffKind::Same)
+        );
     }
 
     #[test]
     fn changed_value_marks_path() {
         let rows = diff(&d("30 06 02 01 01 05 00"), &d("30 06 02 01 02 05 00"));
-        assert_eq!(kinds(&rows), [DiffKind::Changed, DiffKind::Changed, DiffKind::Same]);
+        assert_eq!(
+            kinds(&rows),
+            [DiffKind::Changed, DiffKind::Changed, DiffKind::Same]
+        );
         assert_eq!(count_differences(&rows), 1);
     }
 
@@ -261,13 +327,19 @@ mod tests {
 
     #[test]
     fn identical_counts_zero() {
-        assert_eq!(count_differences(&diff(&d("30 03 02 01 01"), &d("30 03 02 01 01"))), 0);
+        assert_eq!(
+            count_differences(&diff(&d("30 03 02 01 01"), &d("30 03 02 01 01"))),
+            0
+        );
     }
 
     #[test]
     fn removed_child() {
         let rows = diff(&d("30 05 02 01 01 05 00"), &d("30 03 02 01 01"));
-        assert_eq!(kinds(&rows), [DiffKind::Changed, DiffKind::Same, DiffKind::OnlyLeft]);
+        assert_eq!(
+            kinds(&rows),
+            [DiffKind::Changed, DiffKind::Same, DiffKind::OnlyLeft]
+        );
         assert_eq!(rows[2].right, None);
         assert_eq!(count_differences(&rows), 1);
     }
@@ -275,15 +347,24 @@ mod tests {
     #[test]
     fn replaced_child_with_different_tag() {
         let rows = diff(&d("30 03 02 01 01"), &d("30 02 05 00"));
-        assert_eq!(kinds(&rows), [DiffKind::Changed, DiffKind::OnlyLeft, DiffKind::OnlyRight]);
+        assert_eq!(
+            kinds(&rows),
+            [DiffKind::Changed, DiffKind::OnlyLeft, DiffKind::OnlyRight]
+        );
         assert_eq!(count_differences(&rows), 2);
     }
 
     #[test]
     fn change_inside_encapsulated_content() {
-        let rows = diff(&d("30 07 04 05 30 03 02 01 01"), &d("30 07 04 05 30 03 02 01 02"));
+        let rows = diff(
+            &d("30 07 04 05 30 03 02 01 01"),
+            &d("30 07 04 05 30 03 02 01 02"),
+        );
         assert_eq!(kinds(&rows), [DiffKind::Changed; 4]);
-        assert_eq!(rows.iter().map(|r| r.depth).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(
+            rows.iter().map(|r| r.depth).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
         assert_eq!(count_differences(&rows), 1);
     }
 
@@ -311,7 +392,12 @@ mod tests {
             if len < 128 {
                 out.push(len as u8);
             } else {
-                let be: Vec<u8> = len.to_be_bytes().iter().copied().skip_while(|&b| b == 0).collect();
+                let be: Vec<u8> = len
+                    .to_be_bytes()
+                    .iter()
+                    .copied()
+                    .skip_while(|&b| b == 0)
+                    .collect();
                 out.push(0x80 | be.len() as u8);
                 out.extend(be);
             }
@@ -343,7 +429,13 @@ mod tests {
             let mut bytes = vec![0x04, 0x83, 0x10, 0x00, 0x00];
             bytes.extend(payload);
             for _ in 0..4000 {
-                let be: Vec<u8> = bytes.len().to_be_bytes().iter().copied().skip_while(|&b| b == 0).collect();
+                let be: Vec<u8> = bytes
+                    .len()
+                    .to_be_bytes()
+                    .iter()
+                    .copied()
+                    .skip_while(|&b| b == 0)
+                    .collect();
                 let mut out = vec![0x30, 0x80 | be.len() as u8];
                 out.extend(be);
                 out.extend(bytes);
@@ -354,7 +446,11 @@ mod tests {
         let (a, b) = (chain(1), chain(2));
         let start = Instant::now();
         let rows = diff(&a, &b);
-        assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            start.elapsed()
+        );
         assert_eq!(rows.len(), 4001);
         assert_eq!(count_differences(&rows), 1);
     }
@@ -372,6 +468,10 @@ mod tests {
         let start = Instant::now();
         let rows = diff(&a, &b);
         assert!(!rows.is_empty());
-        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 }

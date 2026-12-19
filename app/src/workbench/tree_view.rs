@@ -10,7 +10,9 @@ use asn1_core::search;
 use asn1_core::tree::{NodeId, NodePath, Tree};
 use asn1_core::value::preview;
 use egui::epaint::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align, Button, Image, Key, Layout, Modifiers, Role, Sense, TextEdit, Ui, WidgetInfo, vec2};
+use egui::{
+    Align, Button, Image, Key, Layout, Modifiers, Role, Sense, TextEdit, Ui, WidgetInfo, vec2,
+};
 use std::collections::HashSet;
 
 /// Height of a tree row in points.
@@ -135,7 +137,9 @@ impl DocTab {
     }
 
     fn is_expanded(&self, id: NodeId) -> bool {
-        self.doc.as_ref().is_some_and(|d| self.expanded.contains(&d.tree().path_of(id)))
+        self.doc
+            .as_ref()
+            .is_some_and(|d| self.expanded.contains(&d.tree().path_of(id)))
     }
 
     /// Recompute the search hits and select the first one.
@@ -143,7 +147,13 @@ impl DocTab {
         self.search_for = self.search.clone();
         self.search_index = 0;
         self.search_hits = match &self.doc {
-            Some(doc) => search::find(doc.tree(), doc.bytes(), ctx.oids, &ctx.toggles.view_options(), &self.search),
+            Some(doc) => search::find(
+                doc.tree(),
+                doc.bytes(),
+                ctx.oids,
+                &ctx.toggles.view_options(),
+                &self.search,
+            ),
             None => Vec::new(),
         };
         if let Some(&first) = self.search_hits.first() {
@@ -182,14 +192,23 @@ fn icon<'a>(source: egui::ImageSource<'a>, size: f32) -> Image<'a> {
 
 fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
     let egui_ctx = ui.ctx().clone();
-    let big = tab.doc.as_ref().is_some_and(|d| d.tree().count() > EXPAND_ALL_LIMIT);
-    let (can_undo, can_redo) = tab.doc.as_ref().map_or((false, false), |d| (d.can_undo(), d.can_redo()));
+    let big = tab
+        .doc
+        .as_ref()
+        .is_some_and(|d| d.tree().count() > EXPAND_ALL_LIMIT);
+    let (can_undo, can_redo) = tab
+        .doc
+        .as_ref()
+        .map_or((false, false), |d| (d.can_undo(), d.can_redo()));
     // A clean tab with a file is already saved; rewriting it would only normalise the file.
     let can_save = tab.is_dirty() || tab.path.is_none();
     ui.horizontal(|ui| {
         let tool = |ui: &mut Ui, name: &str, text: &str, enabled: bool| {
-            let button = Button::image(icon(icons::ui(&egui_ctx, name), 16.0).alt_text(text)).frame(false);
-            ui.add_enabled(enabled, button).on_hover_text(text).clicked()
+            let button =
+                Button::image(icon(icons::ui(&egui_ctx, name), 16.0).alt_text(text)).frame(false);
+            ui.add_enabled(enabled, button)
+                .on_hover_text(text)
+                .clicked()
         };
         for (name, text, enabled, action) in [
             ("undo", "Undo", can_undo, NodeAction::Undo),
@@ -204,12 +223,19 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
         ui.add_space(4.0);
         ui.add(icon(icons::ui(&egui_ctx, "search"), 16.0));
         let field = ui
-            .add(TextEdit::singleline(&mut tab.search).hint_text("Search").desired_width((ui.available_width() - 230.0).clamp(90.0, 220.0)))
+            .add(
+                TextEdit::singleline(&mut tab.search)
+                    .hint_text("Search")
+                    .desired_width((ui.available_width() - 230.0).clamp(90.0, 220.0)),
+            )
             .accessible_name("Search");
         if std::mem::take(&mut tab.focus_search) {
             field.request_focus();
         }
-        let live = tab.doc.as_ref().is_some_and(|d| d.tree().count() <= LIVE_SEARCH_LIMIT);
+        let live = tab
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.tree().count() <= LIVE_SEARCH_LIMIT);
         if field.changed() {
             if live || tab.search.is_empty() {
                 tab.run_search(ctx);
@@ -231,20 +257,31 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
             if tab.search_hits.is_empty() {
                 ui.weak("No matches");
             } else {
-                ui.label(format!("{} of {}", tab.search_index + 1, tab.search_hits.len()));
+                ui.label(format!(
+                    "{} of {}",
+                    tab.search_index + 1,
+                    tab.search_hits.len()
+                ));
             }
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             view_menu(ui, ctx, out);
-            let collapse = Button::image(icon(icons::ui(&egui_ctx, "collapse-all"), 16.0).alt_text("Collapse all"));
+            let collapse = Button::image(
+                icon(icons::ui(&egui_ctx, "collapse-all"), 16.0).alt_text("Collapse all"),
+            );
             if ui.add(collapse).on_hover_text("Collapse all").clicked() {
                 tab.expanded.clear();
                 tab.invalidate_rows();
             }
-            let expand = Button::image(icon(icons::ui(&egui_ctx, "expand-all"), 16.0).alt_text("Expand all"));
+            let expand = Button::image(
+                icon(icons::ui(&egui_ctx, "expand-all"), 16.0).alt_text("Expand all"),
+            );
             let response = ui.add_enabled(!big, expand);
-            if response.on_hover_text("Expand all").on_disabled_hover_text("Too many elements to expand at once").clicked()
+            if response
+                .on_hover_text("Expand all")
+                .on_disabled_hover_text("Too many elements to expand at once")
+                .clicked()
                 && let Some(doc) = &tab.doc
             {
                 tab.expanded = expand_all(doc.tree());
@@ -341,13 +378,19 @@ fn handle_keys(ui: &mut Ui, tab: &mut DocTab, out: &mut TreeOutput) {
 }
 
 fn node_text_format(ui: &Ui, style: egui::TextStyle, color: egui::Color32) -> TextFormat {
-    TextFormat { font_id: style.resolve(ui.style()), color, ..Default::default() }
+    TextFormat {
+        font_id: style.resolve(ui.style()),
+        color,
+        ..Default::default()
+    }
 }
 
 fn rows(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
     let rows = tab.visible_rows().to_vec();
     let selected = tab.selected_id();
-    let mut area = egui::ScrollArea::vertical().id_salt(("tree", ctx.tab_id)).auto_shrink([false, false]);
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(("tree", ctx.tab_id))
+        .auto_shrink([false, false]);
     if let Some(offset) = tab.pending_scroll.take() {
         area = area.vertical_scroll_offset(offset);
     }
@@ -422,7 +465,8 @@ fn row(
 ) -> RowResponse {
     let node = tree.node(id);
     let name = node.tag.display_name();
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
     let visuals = ui.visuals().clone();
     let painter = ui.painter_at(rect);
@@ -431,8 +475,16 @@ fn row(
     } else if response.hovered() {
         painter.rect_filled(rect, 2.0, visuals.widgets.hovered.weak_bg_fill);
     }
-    let text_color = if selected { visuals.selection.stroke.color } else { visuals.text_color() };
-    let weak_color = if selected { visuals.selection.stroke.color.gamma_multiply(0.8) } else { visuals.weak_text_color() };
+    let text_color = if selected {
+        visuals.selection.stroke.color
+    } else {
+        visuals.text_color()
+    };
+    let weak_color = if selected {
+        visuals.selection.stroke.color.gamma_multiply(0.8)
+    } else {
+        visuals.weak_text_color()
+    };
     let center_y = rect.center().y;
 
     let depth = usize::from(node.depth).min(MAX_INDENT_DEPTH);
@@ -443,9 +495,16 @@ fn row(
     let mut clicked_chevron = false;
     if !node.children.is_empty() {
         let open = tab.expanded.contains(&tree.path_of(id));
-        let name = if open { "chevron-down" } else { "chevron-right" };
-        let source =
-            if selected { icons::ui_colored(name, visuals.selection.stroke.color) } else { icons::ui(ui.ctx(), name) };
+        let name = if open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
+        let source = if selected {
+            icons::ui_colored(name, visuals.selection.stroke.color)
+        } else {
+            icons::ui(ui.ctx(), name)
+        };
         let image_rect = egui::Rect::from_center_size(chevron_rect.center(), vec2(12.0, 12.0));
         icon(source, 12.0).paint_at(ui, image_rect);
         let chevron = ui.interact(chevron_rect, response.id.with("chevron"), Sense::click());
@@ -460,7 +519,11 @@ fn row(
 
     let text = |x: &mut f32, content: String, style: egui::TextStyle, color: egui::Color32| {
         let galley = painter.layout_no_wrap(content, style.resolve(ui.style()), color);
-        painter.galley(egui::pos2(*x, center_y - galley.size().y / 2.0), galley.clone(), color);
+        painter.galley(
+            egui::pos2(*x, center_y - galley.size().y / 2.0),
+            galley.clone(),
+            color,
+        );
         *x += galley.size().x + 8.0;
     };
     text(&mut x, name, egui::TextStyle::Body, text_color);
@@ -469,15 +532,30 @@ fn row(
     }
     let toggles = ctx.toggles;
     if toggles.show_offset {
-        text(&mut x, format!("@0x{:X}", node.start), egui::TextStyle::Monospace, weak_color);
+        text(
+            &mut x,
+            format!("@0x{:X}", node.start),
+            egui::TextStyle::Monospace,
+            weak_color,
+        );
     }
     if toggles.show_length {
-        text(&mut x, format!("len {}", node.content_len()), egui::TextStyle::Monospace, weak_color);
+        text(
+            &mut x,
+            format!("len {}", node.content_len()),
+            egui::TextStyle::Monospace,
+            weak_color,
+        );
     }
     if toggles.show_tag_number {
         let tag = bytes.get(node.tag_bytes.clone()).unwrap_or_default();
         let hex: String = tag.iter().map(|b| format!("{b:02X}")).collect();
-        text(&mut x, format!("tag 0x{hex}"), egui::TextStyle::Monospace, weak_color);
+        text(
+            &mut x,
+            format!("tag 0x{hex}"),
+            egui::TextStyle::Monospace,
+            weak_color,
+        );
     }
     if toggles.show_path {
         let path = tab
@@ -485,7 +563,14 @@ fn row(
             .as_ref()
             .map(|l| l.path(tree, id))
             .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| tree.path_of(id).0.iter().map(usize::to_string).collect::<Vec<_>>().join("."));
+            .unwrap_or_else(|| {
+                tree.path_of(id)
+                    .0
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(".")
+            });
         text(&mut x, path, egui::TextStyle::Monospace, weak_color);
     }
 
@@ -494,14 +579,33 @@ fn row(
     if available > 24.0 {
         let value = preview(tree, bytes, id, ctx.oids, opts);
         if !value.is_empty() {
-            let color = if node.error.is_some() && !selected { visuals.error_fg_color } else { text_color };
-            let mut job = LayoutJob::single_section(value, node_text_format(ui, egui::TextStyle::Monospace, color));
-            job.wrap = TextWrapping { max_width: available, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let color = if node.error.is_some() && !selected {
+                visuals.error_fg_color
+            } else {
+                text_color
+            };
+            let mut job = LayoutJob::single_section(
+                value,
+                node_text_format(ui, egui::TextStyle::Monospace, color),
+            );
+            job.wrap = TextWrapping {
+                max_width: available,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
             let galley = ui.fonts_mut(|f| f.layout_job(job));
-            painter.galley(egui::pos2(x, center_y - galley.size().y / 2.0), galley, color);
+            painter.galley(
+                egui::pos2(x, center_y - galley.size().y / 2.0),
+                galley,
+                color,
+            );
         }
     }
-    RowResponse { row: response, clicked_chevron }
+    RowResponse {
+        row: response,
+        clicked_chevron,
+    }
 }
 
 fn ctx_label(tab: &DocTab, id: NodeId) -> Option<String> {
@@ -522,7 +626,9 @@ mod tests {
 
     #[test]
     fn reveal_expands_ancestors() {
-        let b = asn1_core::input::decode_text("30 05 30 03 02 01 01").unwrap().bytes;
+        let b = asn1_core::input::decode_text("30 05 30 03 02 01 01")
+            .unwrap()
+            .bytes;
         let t = asn1_core::parse::parse(&b).unwrap();
         let mut e = HashSet::new();
         reveal(&t, &mut e, 2);

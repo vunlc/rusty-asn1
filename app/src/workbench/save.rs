@@ -66,7 +66,11 @@ fn wrap64(text: &str) -> String {
 }
 
 /// The file contents for `bytes` in `format`. `tree` splits the bytes into blocks for `PemBlocks`.
-pub fn encode_for_save(bytes: &[u8], tree: Option<&Tree>, format: &SaveFormat) -> io::Result<Vec<u8>> {
+pub fn encode_for_save(
+    bytes: &[u8],
+    tree: Option<&Tree>,
+    format: &SaveFormat,
+) -> io::Result<Vec<u8>> {
     let text = |f: &BinaryFormat| encode_as(bytes, f).map_err(|e| invalid(e.to_string()));
     Ok(match format {
         SaveFormat::Der => bytes.to_vec(),
@@ -82,13 +86,18 @@ pub fn encode_for_save(bytes: &[u8], tree: Option<&Tree>, format: &SaveFormat) -
         SaveFormat::PemBlocks(labels) => {
             let tree = tree.filter(|t| roots_line_up(t, bytes.len(), labels.len()));
             let Some(tree) = tree else {
-                return Err(invalid("the top-level elements no longer match the PEM blocks"));
+                return Err(invalid(
+                    "the top-level elements no longer match the PEM blocks",
+                ));
             };
             let mut out = String::new();
             for (&root, label) in tree.roots.iter().zip(labels) {
                 let node = tree.node(root);
-                let block = encode_as(&bytes[node.start..node.end], &BinaryFormat::Pem(label.clone()))
-                    .map_err(|e| invalid(e.to_string()))?;
+                let block = encode_as(
+                    &bytes[node.start..node.end],
+                    &BinaryFormat::Pem(label.clone()),
+                )
+                .map_err(|e| invalid(e.to_string()))?;
                 out.push_str(&block);
             }
             out.into_bytes()
@@ -132,7 +141,10 @@ pub fn original_format(tab: &DocTab) -> Option<SaveFormat> {
 
 /// The label Save As suggests for PEM: the original one, or `DATA`.
 pub fn default_pem_label(tab: &DocTab) -> String {
-    tab.pem_labels.first().cloned().unwrap_or_else(|| "DATA".into())
+    tab.pem_labels
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "DATA".into())
 }
 
 /// Write the tab's document to `path` in `format`. On success the tab is clean and points at the file.
@@ -156,30 +168,51 @@ pub fn save_tab(tab: &mut DocTab, path: &Path, format: SaveFormat) -> io::Result
 }
 
 /// Write one element's bytes; the tab is not changed.
-pub fn save_element(bytes: &[u8], path: &Path, format: &SaveFormat, private: bool) -> io::Result<()> {
+pub fn save_element(
+    bytes: &[u8],
+    path: &Path,
+    format: &SaveFormat,
+    private: bool,
+) -> io::Result<()> {
     let contents = encode_for_save(bytes, None, format)?;
     write_file_atomic(path, &contents, private)
 }
 
 pub fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// Where the bytes really go: a symlink's target, so the link itself survives the rename.
 fn resolve_target(path: &Path) -> PathBuf {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
         _ => path.to_path_buf(),
     }
 }
 
 /// A new, empty temp file next to `target`. Owner-only on Unix until the final permissions are set.
 fn create_temp(target: &Path, restrictive: bool) -> io::Result<(PathBuf, fs::File)> {
-    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let stem = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let dir = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stem = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
     for attempt in 0..32u32 {
-        let tmp = dir.join(format!(".{stem}.{}.{nanos}.{attempt}.tmp", std::process::id()));
+        let tmp = dir.join(format!(
+            ".{stem}.{}.{nanos}.{attempt}.tmp",
+            std::process::id()
+        ));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -195,7 +228,10 @@ fn create_temp(target: &Path, restrictive: bool) -> io::Result<(PathBuf, fs::Fil
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "couldn't create a temporary file"))
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "couldn't create a temporary file",
+    ))
 }
 
 /// Write `contents` to `path` through a temp file in the same directory, flushed to disk, then renamed over
@@ -203,7 +239,10 @@ fn create_temp(target: &Path, restrictive: bool) -> io::Result<(PathBuf, fs::Fil
 /// is owner-only on Unix when `private`, otherwise it gets the default permissions.
 pub fn write_file_atomic(path: &Path, contents: &[u8], private: bool) -> io::Result<()> {
     let target = resolve_target(path);
-    let existing = fs::metadata(&target).ok().filter(|m| m.is_file()).map(|m| m.permissions());
+    let existing = fs::metadata(&target)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions());
     let (tmp, mut file) = create_temp(&target, private || existing.is_some())?;
     let result = (|| {
         file.write_all(contents)?;
@@ -234,15 +273,29 @@ mod tests {
     const GOOD: [u8; 5] = [0x30, 3, 2, 1, 1];
 
     fn tab(bytes: &[u8]) -> DocTab {
-        DocTab::from_bytes("x", bytes.to_vec(), None, &asn1_core::schema::SchemaSet::bundled())
+        DocTab::from_bytes(
+            "x",
+            bytes.to_vec(),
+            None,
+            &asn1_core::schema::SchemaSet::bundled(),
+        )
     }
 
     #[test]
     fn save_pem_keeps_label() {
-        let d = tempfile::tempdir().unwrap(); let p = d.path().join("x.pem");
-        let mut tab = DocTab::from_bytes("x", vec![0x30, 3, 2, 1, 1], None, &asn1_core::schema::SchemaSet::bundled());
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.pem");
+        let mut tab = DocTab::from_bytes(
+            "x",
+            vec![0x30, 3, 2, 1, 1],
+            None,
+            &asn1_core::schema::SchemaSet::bundled(),
+        );
         save_tab(&mut tab, &p, SaveFormat::Pem("CERTIFICATE".into())).unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n"
+        );
         assert!(!tab.doc.as_ref().unwrap().is_dirty());
     }
 
@@ -269,7 +322,8 @@ mod tests {
     #[test]
     fn hex_wraps_at_sixteen_bytes() {
         let bytes: Vec<u8> = (0..20).collect();
-        let text = String::from_utf8(encode_for_save(&bytes, None, &SaveFormat::Hex).unwrap()).unwrap();
+        let text =
+            String::from_utf8(encode_for_save(&bytes, None, &SaveFormat::Hex).unwrap()).unwrap();
         assert_eq!(text.lines().count(), 2);
         assert!(text.starts_with("00 01 02") && text.ends_with("13\n"));
     }
@@ -301,7 +355,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), pem);
         // Three roots for two labels: Save has to ask.
         let doc = t.doc.as_mut().unwrap();
-        doc.insert(asn1_core::document::InsertPos::After(0), vec![0x05, 0x00]).unwrap();
+        doc.insert(asn1_core::document::InsertPos::After(0), vec![0x05, 0x00])
+            .unwrap();
         assert_eq!(original_format(&t), None);
     }
 
@@ -323,7 +378,10 @@ mod tests {
         std::fs::write(&p, b"old contents that are longer").unwrap();
         write_file_atomic(&p, &GOOD, false).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), GOOD);
-        let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(names.len(), 1, "{names:?}");
     }
 
@@ -336,7 +394,10 @@ mod tests {
         std::fs::write(&p, b"x").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
         write_file_atomic(&p, &GOOD, true).unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 
     #[cfg(unix)]
@@ -346,10 +407,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("key.der");
         write_file_atomic(&p, &GOOD, true).unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let p = d.path().join("public.der");
         write_file_atomic(&p, &GOOD, false).unwrap();
-        assert_ne!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o077, 0, "default permissions");
+        assert_ne!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o077,
+            0,
+            "default permissions"
+        );
     }
 
     #[cfg(unix)]
@@ -361,7 +429,12 @@ mod tests {
         let link = d.path().join("link.der");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         write_file_atomic(&link, &GOOD, false).unwrap();
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read(&real).unwrap(), GOOD);
     }
 }

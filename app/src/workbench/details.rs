@@ -71,9 +71,17 @@ impl AddForm {
         match self.choice {
             AddChoice::Common(i) => {
                 let (_, number, constructed, _) = COMMON_TYPES[i];
-                Tag { class: TagClass::Universal, constructed, number }
+                Tag {
+                    class: TagClass::Universal,
+                    constructed,
+                    number,
+                }
             }
-            AddChoice::Custom => Tag { class: self.class, constructed: self.constructed, number: self.number },
+            AddChoice::Custom => Tag {
+                class: self.class,
+                constructed: self.constructed,
+                number: self.number,
+            },
         }
     }
 
@@ -103,25 +111,42 @@ pub struct DetailsOutput {
 
 fn tag_hex(tree: &Tree, bytes: &[u8], id: NodeId) -> String {
     let node = tree.node(id);
-    bytes.get(node.tag_bytes.clone()).unwrap_or_default().iter().map(|b| format!("{b:02X}")).collect()
+    bytes
+        .get(node.tag_bytes.clone())
+        .unwrap_or_default()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
 }
 
 /// `Tag 0x30  Len 30  Offset 0x00A3`.
 pub fn header_line(tree: &Tree, bytes: &[u8], id: NodeId) -> String {
     let node = tree.node(id);
-    format!("Tag 0x{}  Len {}  Offset 0x{:04X}", tag_hex(tree, bytes, id), node.content_len(), node.start)
+    format!(
+        "Tag 0x{}  Len {}  Offset 0x{:04X}",
+        tag_hex(tree, bytes, id),
+        node.content_len(),
+        node.start
+    )
 }
 
 /// The label a node is known by: its schema field name, else its type name.
 pub fn node_title(tab: &DocTab, tree: &Tree, id: NodeId) -> String {
-    tab.labels.as_ref().and_then(|l| l.fields.get(&id).cloned()).unwrap_or_else(|| tree.node(id).tag.display_name())
+    tab.labels
+        .as_ref()
+        .and_then(|l| l.fields.get(&id).cloned())
+        .unwrap_or_else(|| tree.node(id).tag.display_name())
 }
 
 pub fn show_details(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> DetailsOutput {
     let mut out = DetailsOutput::default();
     let Some(doc) = &tab.doc else { return out };
     let (tree, bytes) = (doc.tree(), doc.bytes());
-    let Some((path, id)) = tab.selected.clone().and_then(|p| tree.by_path(&p).map(|id| (p, id))) else {
+    let Some((path, id)) = tab
+        .selected
+        .clone()
+        .and_then(|p| tree.by_path(&p).map(|id| (p, id)))
+    else {
         ui.add_space(8.0);
         ui.weak("Select an element to see its details.");
         return out;
@@ -132,21 +157,38 @@ pub fn show_details(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> DetailsOutp
     ui.horizontal(|ui| {
         ui.add(Image::new(icons::node(node.family())).fit_to_exact_size(vec2(16.0, 16.0)));
         ui.label(RichText::new(node.tag.display_name()).strong());
-        let label_path = tab.labels.as_ref().map(|l| l.path(tree, id)).unwrap_or_default();
+        let label_path = tab
+            .labels
+            .as_ref()
+            .map(|l| l.path(tree, id))
+            .unwrap_or_default();
         if !label_path.is_empty() {
             ui.label(RichText::new(label_path).weak());
         }
     });
-    ui.label(RichText::new(header_line(tree, bytes, id)).monospace().weak());
+    ui.label(
+        RichText::new(header_line(tree, bytes, id))
+            .monospace()
+            .weak(),
+    );
     ui.separator();
 
-    if tab.add_form.as_ref().is_some_and(|f| f.target != path || f.generation != tab.doc_generation) {
+    if tab
+        .add_form
+        .as_ref()
+        .is_some_and(|f| f.target != path || f.generation != tab.doc_generation)
+    {
         tab.add_form = None;
     }
     if let Some(form) = &mut tab.add_form {
         let container = node.tag.constructed || node.encapsulated;
-        let area = egui::ScrollArea::vertical().id_salt(("add_form", ctx.tab_id)).auto_shrink([false, false]);
-        if area.show(ui, |ui| add_form(ui, form, container, ctx, &mut out)).inner {
+        let area = egui::ScrollArea::vertical()
+            .id_salt(("add_form", ctx.tab_id))
+            .auto_shrink([false, false]);
+        if area
+            .show(ui, |ui| add_form(ui, form, container, ctx, &mut out))
+            .inner
+        {
             tab.add_form = None;
         }
         return out;
@@ -164,39 +206,58 @@ pub fn show_details(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> DetailsOutp
     let key = (tab.doc_generation, path.clone());
     if tab.editor.as_ref().is_none_or(|s| s.key != key) {
         let state = editor_for(node, doc.content_bytes(id));
-        tab.editor = Some(EditorSlot { key, original: state.clone(), state });
+        tab.editor = Some(EditorSlot {
+            key,
+            original: state.clone(),
+            state,
+        });
     }
-    let Some(slot) = &mut tab.editor else { return out };
-    egui::ScrollArea::vertical().id_salt(("editor", ctx.tab_id)).auto_shrink([false, false]).show(ui, |ui| {
-        ui.push_id(("value", &slot.key.1), |ui| {
-            show_editor(ui, &mut slot.state, ctx.oids);
-        });
-        if let Some(error) = slot.state.error() {
-            ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
-        }
-        if !slot.state.is_editable() {
-            return;
-        }
-        ui.add_space(4.0);
-        let changed = slot.state != slot.original;
-        let committed = commit(&slot.state);
-        ui.horizontal(|ui| {
-            let apply = ui.add_enabled(changed && committed.is_ok(), Button::new("Apply"));
-            if apply.clicked()
-                && let Ok(content) = committed
-            {
-                out.actions.push(NodeAction::Apply { path: path.clone(), tag: retag(&slot.state), content });
+    let Some(slot) = &mut tab.editor else {
+        return out;
+    };
+    egui::ScrollArea::vertical()
+        .id_salt(("editor", ctx.tab_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.push_id(("value", &slot.key.1), |ui| {
+                show_editor(ui, &mut slot.state, ctx.oids);
+            });
+            if let Some(error) = slot.state.error() {
+                ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
             }
-            if ui.add_enabled(changed, Button::new("Revert")).clicked() {
-                slot.state = slot.original.clone();
+            if !slot.state.is_editable() {
+                return;
             }
+            ui.add_space(4.0);
+            let changed = slot.state != slot.original;
+            let committed = commit(&slot.state);
+            ui.horizontal(|ui| {
+                let apply = ui.add_enabled(changed && committed.is_ok(), Button::new("Apply"));
+                if apply.clicked()
+                    && let Ok(content) = committed
+                {
+                    out.actions.push(NodeAction::Apply {
+                        path: path.clone(),
+                        tag: retag(&slot.state),
+                        content,
+                    });
+                }
+                if ui.add_enabled(changed, Button::new("Revert")).clicked() {
+                    slot.state = slot.original.clone();
+                }
+            });
         });
-    });
     out
 }
 
 /// Returns true when the form should close.
-fn add_form(ui: &mut Ui, form: &mut AddForm, container: bool, ctx: &ViewCtx, out: &mut DetailsOutput) -> bool {
+fn add_form(
+    ui: &mut Ui,
+    form: &mut AddForm,
+    container: bool,
+    ctx: &ViewCtx,
+    out: &mut DetailsOutput,
+) -> bool {
     ui.label(RichText::new("Add element").strong());
     let mut retype = false;
     ui.horizontal(|ui| {
@@ -205,25 +266,42 @@ fn add_form(ui: &mut Ui, form: &mut AddForm, container: bool, ctx: &ViewCtx, out
             AddChoice::Common(i) => COMMON_TYPES[i].0,
             AddChoice::Custom => "Custom tag",
         };
-        let combo = egui::ComboBox::from_id_salt("add_type").selected_text(selected).show_ui(ui, |ui| {
-            for (i, (name, ..)) in COMMON_TYPES.iter().enumerate() {
-                retype |= ui.selectable_value(&mut form.choice, AddChoice::Common(i), *name).changed();
-            }
-            retype |= ui.selectable_value(&mut form.choice, AddChoice::Custom, "Custom tag").changed();
-        });
+        let combo = egui::ComboBox::from_id_salt("add_type")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for (i, (name, ..)) in COMMON_TYPES.iter().enumerate() {
+                    retype |= ui
+                        .selectable_value(&mut form.choice, AddChoice::Common(i), *name)
+                        .changed();
+                }
+                retype |= ui
+                    .selectable_value(&mut form.choice, AddChoice::Custom, "Custom tag")
+                    .changed();
+            });
         combo.response.accessible_name("Type");
     });
     if form.choice == AddChoice::Custom {
         ui.horizontal(|ui| {
             ui.label("Class");
-            let combo = egui::ComboBox::from_id_salt("add_class").selected_text(class_name(form.class)).show_ui(ui, |ui| {
-                for class in [TagClass::Universal, TagClass::Application, TagClass::Context, TagClass::Private] {
-                    retype |= ui.selectable_value(&mut form.class, class, class_name(class)).changed();
-                }
-            });
+            let combo = egui::ComboBox::from_id_salt("add_class")
+                .selected_text(class_name(form.class))
+                .show_ui(ui, |ui| {
+                    for class in [
+                        TagClass::Universal,
+                        TagClass::Application,
+                        TagClass::Context,
+                        TagClass::Private,
+                    ] {
+                        retype |= ui
+                            .selectable_value(&mut form.class, class, class_name(class))
+                            .changed();
+                    }
+                });
             combo.response.accessible_name("Class");
             ui.label("Number");
-            let number = ui.add(egui::DragValue::new(&mut form.number).range(0..=0x0FFF_FFFF)).accessible_name("Number");
+            let number = ui
+                .add(egui::DragValue::new(&mut form.number).range(0..=0x0FFF_FFFF))
+                .accessible_name("Number");
             retype |= number.changed();
             retype |= ui.checkbox(&mut form.constructed, "Constructed").changed();
         });
@@ -234,7 +312,9 @@ fn add_form(ui: &mut Ui, form: &mut AddForm, container: bool, ctx: &ViewCtx, out
     if form.tag().constructed {
         ui.weak("Starts empty. Add or paste its children afterwards.");
     } else {
-        ui.push_id("add_value", |ui| show_editor(ui, &mut form.editor, ctx.oids));
+        ui.push_id("add_value", |ui| {
+            show_editor(ui, &mut form.editor, ctx.oids)
+        });
     }
     let element = form.element();
     if let Err(error) = &element {
@@ -246,7 +326,11 @@ fn add_form(ui: &mut Ui, form: &mut AddForm, container: bool, ctx: &ViewCtx, out
         let ok = element.is_ok();
         let mut insert = |place: Place| {
             if let Ok(bytes) = &element {
-                out.actions.push(NodeAction::Insert(place, form.target.clone(), bytes.clone()));
+                out.actions.push(NodeAction::Insert(
+                    place,
+                    form.target.clone(),
+                    bytes.clone(),
+                ));
             }
         };
         if ui.add_enabled(ok, Button::new("Insert before")).clicked() {
@@ -255,7 +339,11 @@ fn add_form(ui: &mut Ui, form: &mut AddForm, container: bool, ctx: &ViewCtx, out
         if ui.add_enabled(ok, Button::new("Insert after")).clicked() {
             insert(Place::After);
         }
-        if container && ui.add_enabled(ok, Button::new("Insert as last child")).clicked() {
+        if container
+            && ui
+                .add_enabled(ok, Button::new("Insert as last child"))
+                .clicked()
+        {
             insert(Place::LastChild);
         }
         close = ui.button("Cancel").clicked();
@@ -274,7 +362,8 @@ fn class_name(class: TagClass) -> &'static str {
 
 fn menu_item(ui: &mut Ui, icon: &str, text: &str, enabled: bool) -> bool {
     let image = Image::new(icons::ui(ui.ctx(), icon)).fit_to_exact_size(vec2(14.0, 14.0));
-    ui.add_enabled(enabled, Button::new((image, text))).clicked()
+    ui.add_enabled(enabled, Button::new((image, text)))
+        .clicked()
 }
 
 /// Whether "Parse as ASN.1" applies: a primitive OCTET STRING or BIT STRING not already shown as encapsulated.
@@ -288,7 +377,13 @@ pub fn can_parse_nested(tree: &Tree, id: NodeId) -> bool {
 }
 
 /// The context menu of a tree row.
-pub fn node_menu(ui: &mut Ui, tree: &Tree, id: NodeId, has_clipboard: bool, actions: &mut Vec<NodeAction>) {
+pub fn node_menu(
+    ui: &mut Ui,
+    tree: &Tree,
+    id: NodeId,
+    has_clipboard: bool,
+    actions: &mut Vec<NodeAction>,
+) {
     let node = tree.node(id);
     let path = tree.path_of(id);
     let mut act = |action: NodeAction| actions.push(action);
@@ -323,7 +418,9 @@ pub fn node_menu(ui: &mut Ui, tree: &Tree, id: NodeId, has_clipboard: bool, acti
     if menu_item(ui, "paste", "Paste after", can_paste) {
         act(NodeAction::Paste(Place::After, path.clone()));
     }
-    if (node.tag.constructed || node.encapsulated) && menu_item(ui, "paste", "Paste as last child", can_paste) {
+    if (node.tag.constructed || node.encapsulated)
+        && menu_item(ui, "paste", "Paste as last child", can_paste)
+    {
         act(NodeAction::Paste(Place::LastChild, path.clone()));
     }
     if menu_item(ui, "add-child", "Add element…", true) {
@@ -347,7 +444,10 @@ pub fn node_menu(ui: &mut Ui, tree: &Tree, id: NodeId, has_clipboard: bool, acti
 /// Nodes in the subtree of `id`, itself included. Node ids are in pre-order, so the subtree is contiguous.
 fn subtree_size(tree: &Tree, id: NodeId) -> usize {
     let end = tree.node(id).end;
-    tree.nodes[id..].iter().take_while(|n| n.start < end).count()
+    tree.nodes[id..]
+        .iter()
+        .take_while(|n| n.start < end)
+        .count()
 }
 
 #[cfg(test)]
@@ -381,7 +481,10 @@ mod tests {
         assert!(can_parse_nested(&t, 1));
         assert!(can_parse_nested(&t, 2));
         let (t, _) = tree("03 01 00");
-        assert!(!can_parse_nested(&t, 0), "nothing after the unused-bits byte");
+        assert!(
+            !can_parse_nested(&t, 0),
+            "nothing after the unused-bits byte"
+        );
     }
 
     #[test]
@@ -405,8 +508,11 @@ mod tests {
         form.number = 3;
         form.constructed = false;
         form.reset_editor();
-        if let EditorState::Raw { hex, .. } = &mut form.editor { *hex = "01 02".into() } else { panic!() }
+        if let EditorState::Raw { hex, .. } = &mut form.editor {
+            *hex = "01 02".into()
+        } else {
+            panic!()
+        }
         assert_eq!(form.element().unwrap(), vec![0x83, 0x02, 0x01, 0x02]);
     }
-
 }

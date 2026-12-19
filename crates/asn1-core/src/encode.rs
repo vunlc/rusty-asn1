@@ -122,7 +122,11 @@ fn encode_integer(text: &str) -> Result<Vec<u8>, EncodeError> {
     Ok(n.to_signed_bytes_be())
 }
 
-fn check_chars(s: &str, ok: impl Fn(char) -> bool, err: EncodeError) -> Result<Vec<u8>, EncodeError> {
+fn check_chars(
+    s: &str,
+    ok: impl Fn(char) -> bool,
+    err: EncodeError,
+) -> Result<Vec<u8>, EncodeError> {
     if s.chars().all(ok) {
         Ok(s.as_bytes().to_vec())
     } else {
@@ -238,7 +242,10 @@ fn structured(tag: &Tag, content: &[u8]) -> Option<ValueInput> {
         }
         3 => {
             let (&unused, bytes) = content.split_first()?;
-            ValueInput::BitString { unused, bytes: bytes.to_vec() }
+            ValueInput::BitString {
+                unused,
+                bytes: bytes.to_vec(),
+            }
         }
         5 => ValueInput::Null,
         6 => ValueInput::Oid(decode_oid(content).ok()?),
@@ -278,7 +285,11 @@ mod tests {
     use super::*;
 
     fn utag(number: u32) -> Tag {
-        Tag { class: TagClass::Universal, constructed: false, number }
+        Tag {
+            class: TagClass::Universal,
+            constructed: false,
+            number,
+        }
     }
     fn int(s: &str) -> Vec<u8> {
         encode_value(&ValueInput::Integer(s.into())).unwrap()
@@ -295,10 +306,18 @@ mod tests {
 
     #[test]
     fn high_tag_number() {
-        let t = Tag { class: TagClass::Context, constructed: true, number: 701 };
+        let t = Tag {
+            class: TagClass::Context,
+            constructed: true,
+            number: 701,
+        };
         assert_eq!(encode_tag(&t), vec![0xBF, 0x85, 0x3D]);
         assert_eq!(encode_tag(&utag(2)), vec![0x02]);
-        let t = Tag { class: TagClass::Application, constructed: false, number: 31 };
+        let t = Tag {
+            class: TagClass::Application,
+            constructed: false,
+            number: 31,
+        };
         assert_eq!(encode_tag(&t), vec![0x5F, 0x1F]);
     }
 
@@ -325,45 +344,97 @@ mod tests {
     #[test]
     fn validation_errors() {
         assert!(encode_value(&ValueInput::Printable("a@b".into())).is_err());
-        assert!(encode_value(&ValueInput::BitString { unused: 8, bytes: vec![0] }).is_err());
-        let d = NaiveDate::from_ymd_opt(2050, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        assert!(
+            encode_value(&ValueInput::BitString {
+                unused: 8,
+                bytes: vec![0]
+            })
+            .is_err()
+        );
+        let d = NaiveDate::from_ymd_opt(2050, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
         assert!(encode_value(&ValueInput::UtcTime(d)).is_err());
     }
 
     #[test]
     fn each_validation_error() {
         let e = |v| encode_value(&v).unwrap_err();
-        assert_eq!(e(ValueInput::Integer("abc".into())), EncodeError::InvalidInteger);
-        assert_eq!(e(ValueInput::Integer("".into())), EncodeError::InvalidInteger);
-        assert_eq!(e(ValueInput::Integer("0x".into())), EncodeError::InvalidInteger);
-        assert_eq!(e(ValueInput::Integer("0xZZ".into())), EncodeError::InvalidInteger);
-        assert!(matches!(e(ValueInput::Oid("1".into())), EncodeError::Oid(_)));
+        assert_eq!(
+            e(ValueInput::Integer("abc".into())),
+            EncodeError::InvalidInteger
+        );
+        assert_eq!(
+            e(ValueInput::Integer("".into())),
+            EncodeError::InvalidInteger
+        );
+        assert_eq!(
+            e(ValueInput::Integer("0x".into())),
+            EncodeError::InvalidInteger
+        );
+        assert_eq!(
+            e(ValueInput::Integer("0xZZ".into())),
+            EncodeError::InvalidInteger
+        );
+        assert!(matches!(
+            e(ValueInput::Oid("1".into())),
+            EncodeError::Oid(_)
+        ));
         assert_eq!(e(ValueInput::Ia5("é".into())), EncodeError::Ia5);
         assert_eq!(e(ValueInput::Numeric("12a".into())), EncodeError::Numeric);
         assert_eq!(e(ValueInput::Visible("a\tb".into())), EncodeError::Visible);
         assert_eq!(e(ValueInput::Bmp("😀".into())), EncodeError::Bmp);
         assert_eq!(
-            e(ValueInput::BitString { unused: 3, bytes: vec![] }),
+            e(ValueInput::BitString {
+                unused: 3,
+                bytes: vec![]
+            }),
             EncodeError::BitStringEmptyUnused
         );
-        let old = NaiveDate::from_ymd_opt(1949, 12, 31).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let old = NaiveDate::from_ymd_opt(1949, 12, 31)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
         assert_eq!(e(ValueInput::UtcTime(old)), EncodeError::UtcTimeYear);
-        assert!(e(ValueInput::Printable("a@b".into())).to_string().contains("A–Z"));
+        assert!(
+            e(ValueInput::Printable("a@b".into()))
+                .to_string()
+                .contains("A–Z")
+        );
     }
 
     #[test]
     fn valid_encodings() {
-        assert_eq!(encode_value(&ValueInput::Boolean(true)).unwrap(), vec![0xFF]);
+        assert_eq!(
+            encode_value(&ValueInput::Boolean(true)).unwrap(),
+            vec![0xFF]
+        );
         assert_eq!(encode_value(&ValueInput::Null).unwrap(), Vec::<u8>::new());
         assert_eq!(
             encode_value(&ValueInput::Bmp("Aé".into())).unwrap(),
             vec![0, 0x41, 0, 0xE9]
         );
-        let d = NaiveDate::from_ymd_opt(2049, 12, 31).unwrap().and_hms_opt(23, 59, 58).unwrap();
-        assert_eq!(encode_value(&ValueInput::UtcTime(d)).unwrap(), b"491231235958Z");
-        assert_eq!(encode_value(&ValueInput::GeneralizedTime(d)).unwrap(), b"20491231235958Z");
-        let d = NaiveDate::from_ymd_opt(1950, 1, 2).unwrap().and_hms_opt(3, 4, 5).unwrap();
-        assert_eq!(encode_value(&ValueInput::UtcTime(d)).unwrap(), b"500102030405Z");
+        let d = NaiveDate::from_ymd_opt(2049, 12, 31)
+            .unwrap()
+            .and_hms_opt(23, 59, 58)
+            .unwrap();
+        assert_eq!(
+            encode_value(&ValueInput::UtcTime(d)).unwrap(),
+            b"491231235958Z"
+        );
+        assert_eq!(
+            encode_value(&ValueInput::GeneralizedTime(d)).unwrap(),
+            b"20491231235958Z"
+        );
+        let d = NaiveDate::from_ymd_opt(1950, 1, 2)
+            .unwrap()
+            .and_hms_opt(3, 4, 5)
+            .unwrap();
+        assert_eq!(
+            encode_value(&ValueInput::UtcTime(d)).unwrap(),
+            b"500102030405Z"
+        );
     }
 
     #[test]
@@ -392,16 +463,34 @@ mod tests {
             let v = value_input_for(&utag(n), &c);
             assert_eq!(encode_value(&v).unwrap(), c, "tag {n}: {v:?}");
         }
-        assert_eq!(value_input_for(&utag(2), &[0x00, 0x80]), ValueInput::Integer("128".into()));
+        assert_eq!(
+            value_input_for(&utag(2), &[0x00, 0x80]),
+            ValueInput::Integer("128".into())
+        );
     }
 
     #[test]
     fn value_input_fallbacks() {
-        assert!(matches!(value_input_for(&utag(19), b"a@b"), ValueInput::Raw(_)));
-        assert!(matches!(value_input_for(&utag(6), &[0x80]), ValueInput::Raw(_)));
-        assert!(matches!(value_input_for(&utag(23), b"nonsense"), ValueInput::Raw(_)));
-        assert!(matches!(value_input_for(&utag(1), &[0x01]), ValueInput::Raw(_)));
-        assert!(matches!(value_input_for(&utag(3), &[0x09, 0]), ValueInput::Raw(_)));
+        assert!(matches!(
+            value_input_for(&utag(19), b"a@b"),
+            ValueInput::Raw(_)
+        ));
+        assert!(matches!(
+            value_input_for(&utag(6), &[0x80]),
+            ValueInput::Raw(_)
+        ));
+        assert!(matches!(
+            value_input_for(&utag(23), b"nonsense"),
+            ValueInput::Raw(_)
+        ));
+        assert!(matches!(
+            value_input_for(&utag(1), &[0x01]),
+            ValueInput::Raw(_)
+        ));
+        assert!(matches!(
+            value_input_for(&utag(3), &[0x09, 0]),
+            ValueInput::Raw(_)
+        ));
         // non-minimal integer stays byte-exact via hex
         assert_eq!(
             value_input_for(&utag(2), &[0x00, 0x01]),
@@ -409,8 +498,14 @@ mod tests {
         );
         // long integer is hex
         let long = vec![0x01; 100];
-        assert!(matches!(value_input_for(&utag(2), &long), ValueInput::Integer(s) if s.starts_with("0x")));
-        let ctx = Tag { class: TagClass::Context, constructed: false, number: 2 };
+        assert!(
+            matches!(value_input_for(&utag(2), &long), ValueInput::Integer(s) if s.starts_with("0x"))
+        );
+        let ctx = Tag {
+            class: TagClass::Context,
+            constructed: false,
+            number: 2,
+        };
         assert_eq!(value_input_for(&ctx, &[1]), ValueInput::Raw(vec![1]));
     }
 }

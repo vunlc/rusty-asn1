@@ -22,7 +22,11 @@ pub struct SchemaError {
 pub fn parse_module(text: &str) -> Result<Module, SchemaError> {
     let toks = lex(text)?;
     let eof_line = toks.last().map_or(1, |t| t.line);
-    let mut p = Parser { toks: &toks, pos: 0, eof_line };
+    let mut p = Parser {
+        toks: &toks,
+        pos: 0,
+        eof_line,
+    };
 
     let name = p.expect_ident("module name")?;
     if *p.peek() == Tok::LBrace {
@@ -58,7 +62,11 @@ pub fn parse_module(text: &str) -> Result<Module, SchemaError> {
     let mut types = Vec::new();
     for seg in split_assignments(body, end_line)? {
         if let Segment::Type { name, rhs, line } = seg {
-            let mut tp = Parser { toks: rhs, pos: 0, eof_line: line };
+            let mut tp = Parser {
+                toks: rhs,
+                pos: 0,
+                eof_line: line,
+            };
             let ty = tp.parse_type(0)?;
             if tp.pos < rhs.len() {
                 return Err(tp.err("unexpected token after type"));
@@ -66,14 +74,21 @@ pub fn parse_module(text: &str) -> Result<Module, SchemaError> {
             types.push((name, ty));
         }
     }
-    Ok(Module { name, tagging, types })
+    Ok(Module {
+        name,
+        tagging,
+        types,
+    })
 }
 
 /// Index of the first top-level `END`, verifying that brackets balance.
 fn find_end(toks: &[Token], start: usize) -> Result<usize, SchemaError> {
     let mut stack: Vec<Tok> = Vec::new();
     for (i, t) in toks.iter().enumerate().skip(start) {
-        let bad = |what: &str| SchemaError { line: t.line, message: what.into() };
+        let bad = |what: &str| SchemaError {
+            line: t.line,
+            message: what.into(),
+        };
         match &t.tok {
             Tok::LBrace => stack.push(Tok::RBrace),
             Tok::LParen => stack.push(Tok::RParen),
@@ -88,12 +103,23 @@ fn find_end(toks: &[Token], start: usize) -> Result<usize, SchemaError> {
         }
     }
     let line = toks.last().map_or(1, |t| t.line);
-    let message = if stack.is_empty() { "missing END" } else { "unbalanced bracket" };
-    Err(SchemaError { line, message: message.into() })
+    let message = if stack.is_empty() {
+        "missing END"
+    } else {
+        "unbalanced bracket"
+    };
+    Err(SchemaError {
+        line,
+        message: message.into(),
+    })
 }
 
 enum Segment<'a> {
-    Type { name: String, rhs: &'a [Token], line: usize },
+    Type {
+        name: String,
+        rhs: &'a [Token],
+        line: usize,
+    },
     Skipped,
 }
 
@@ -117,11 +143,18 @@ fn ident(t: &Token) -> Option<&str> {
 fn split_assignments(body: &[Token], end_line: usize) -> Result<Vec<Segment<'_>>, SchemaError> {
     // IMPORTS and EXPORTS clauses run to a semicolon.
     let mut start = 0;
-    while body.get(start).and_then(ident).is_some_and(|s| s == "IMPORTS" || s == "EXPORTS") {
-        let semi = body[start..].iter().position(|t| t.tok == Tok::Semi).ok_or(SchemaError {
-            line: body[start].line,
-            message: "IMPORTS/EXPORTS clause has no `;`".into(),
-        })?;
+    while body
+        .get(start)
+        .and_then(ident)
+        .is_some_and(|s| s == "IMPORTS" || s == "EXPORTS")
+    {
+        let semi = body[start..]
+            .iter()
+            .position(|t| t.tok == Tok::Semi)
+            .ok_or(SchemaError {
+                line: body[start].line,
+                message: "IMPORTS/EXPORTS clause has no `;`".into(),
+            })?;
         start += semi + 1;
     }
 
@@ -141,7 +174,10 @@ fn split_assignments(body: &[Token], end_line: usize) -> Result<Vec<Segment<'_>>
     for (k, &a) in assigns.iter().enumerate() {
         let lower_bound = if k == 0 { start } else { assigns[k - 1] + 1 };
         let line = body[a].line;
-        let malformed = || SchemaError { line, message: "malformed assignment".into() };
+        let malformed = || SchemaError {
+            line,
+            message: "malformed assignment".into(),
+        };
         if a == lower_bound {
             return Err(malformed());
         }
@@ -164,7 +200,10 @@ fn split_assignments(body: &[Token], end_line: usize) -> Result<Vec<Segment<'_>>
                     depth == 0
                 })
                 .ok_or_else(malformed)?;
-            let name = open.checked_sub(1).filter(|&n| n >= lower_bound).and_then(|n| ident(&body[n]));
+            let name = open
+                .checked_sub(1)
+                .filter(|&n| n >= lower_bound)
+                .and_then(|n| ident(&body[n]));
             match name {
                 // `value Type {Param} ::= value`
                 Some(n) if is_upper_start(n) && value_like => {
@@ -181,7 +220,11 @@ fn split_assignments(body: &[Token], end_line: usize) -> Result<Vec<Segment<'_>>
         let t1 = ident(&body[a - 1]).ok_or_else(malformed)?;
         if value_like || matches!(t1, "STRING" | "IDENTIFIER") {
             // `name Type ::= value`; the type may be two words.
-            let t2 = if a >= lower_bound + 2 { ident(&body[a - 2]) } else { None };
+            let t2 = if a >= lower_bound + 2 {
+                ident(&body[a - 2])
+            } else {
+                None
+            };
             let three_words = matches!(
                 (t2, t1),
                 (Some("OBJECT"), "IDENTIFIER") | (Some("BIT" | "OCTET" | "CHARACTER"), "STRING")
@@ -206,10 +249,18 @@ fn split_assignments(body: &[Token], end_line: usize) -> Result<Vec<Segment<'_>>
                 let line = body.get(*a).map_or(end_line, |t| t.line);
                 let rhs = &body[a + 1..rhs_end];
                 // Class definitions are not types.
-                if rhs.first().and_then(ident).is_some_and(|s| matches!(s, "CLASS" | "TYPE-IDENTIFIER" | "ABSTRACT-SYNTAX")) {
+                if rhs
+                    .first()
+                    .and_then(ident)
+                    .is_some_and(|s| matches!(s, "CLASS" | "TYPE-IDENTIFIER" | "ABSTRACT-SYNTAX"))
+                {
                     out.push(Segment::Skipped);
                 } else {
-                    out.push(Segment::Type { name: name.clone(), rhs, line });
+                    out.push(Segment::Type {
+                        name: name.clone(),
+                        rhs,
+                        line,
+                    });
                 }
             }
             None => out.push(Segment::Skipped),
@@ -253,7 +304,11 @@ fn builtin_tag(name: &str) -> Option<Tag> {
 }
 
 fn universal(number: u32) -> Tag {
-    Tag { class: TagClass::Universal, constructed: false, number }
+    Tag {
+        class: TagClass::Universal,
+        constructed: false,
+        number,
+    }
 }
 
 struct Parser<'a> {
@@ -276,7 +331,10 @@ impl Parser<'_> {
     }
 
     fn err(&self, message: &str) -> SchemaError {
-        SchemaError { line: self.line(), message: message.into() }
+        SchemaError {
+            line: self.line(),
+            message: message.into(),
+        }
     }
 
     fn is_keyword(&self, kw: &str) -> bool {
@@ -388,7 +446,9 @@ impl Parser<'_> {
             self.pos += 1;
         }
         let number = match self.peek() {
-            Tok::Number(n) => n.parse::<u32>().map_err(|_| self.err("invalid tag number"))?,
+            Tok::Number(n) => n
+                .parse::<u32>()
+                .map_err(|_| self.err("invalid tag number"))?,
             _ => return Err(self.err("expected tag number")),
         };
         self.pos += 1;
@@ -403,7 +463,12 @@ impl Parser<'_> {
             None
         };
         let inner = Box::new(self.parse_type(depth + 1)?);
-        Ok(Type::Tagged { class, number, mode, inner })
+        Ok(Type::Tagged {
+            class,
+            number,
+            mode,
+            inner,
+        })
     }
 
     fn parse_named(&mut self, name: &str, depth: usize) -> Result<Type, SchemaError> {
@@ -412,7 +477,11 @@ impl Parser<'_> {
                 let is_seq = name == "SEQUENCE";
                 if *self.peek() == Tok::LBrace {
                     let fields = self.parse_fields(depth)?;
-                    return Ok(if is_seq { Type::Sequence(fields) } else { Type::Set(fields) });
+                    return Ok(if is_seq {
+                        Type::Sequence(fields)
+                    } else {
+                        Type::Set(fields)
+                    });
                 }
                 while self.is_keyword("SIZE") || *self.peek() == Tok::LParen {
                     if self.is_keyword("SIZE") {
@@ -429,7 +498,11 @@ impl Parser<'_> {
                     self.pos += 1;
                 }
                 let inner = Box::new(self.parse_type(depth + 1)?);
-                Ok(if is_seq { Type::SequenceOf(inner) } else { Type::SetOf(inner) })
+                Ok(if is_seq {
+                    Type::SequenceOf(inner)
+                } else {
+                    Type::SetOf(inner)
+                })
             }
             "CHOICE" => {
                 if *self.peek() != Tok::LBrace {
@@ -463,7 +536,9 @@ impl Parser<'_> {
                 if *self.peek() == Tok::LBrace {
                     self.skip_balanced()?; // named numbers or enumeration items
                 }
-                Ok(Type::Builtin(builtin_tag(name).unwrap_or_else(|| universal(2))))
+                Ok(Type::Builtin(
+                    builtin_tag(name).unwrap_or_else(|| universal(2)),
+                ))
             }
             _ => {
                 if let Some(tag) = builtin_tag(name) {
@@ -494,7 +569,10 @@ impl Parser<'_> {
                     self.skip_balanced()?;
                     return Ok(Type::Any);
                 }
-                if matches!(target.as_str(), "TYPE-IDENTIFIER" | "ABSTRACT-SYNTAX" | "INSTANCE") {
+                if matches!(
+                    target.as_str(),
+                    "TYPE-IDENTIFIER" | "ABSTRACT-SYNTAX" | "INSTANCE"
+                ) {
                     return Ok(Type::Any);
                 }
                 Ok(Type::Reference(target))
@@ -521,7 +599,10 @@ impl Parser<'_> {
                     }
                 }
                 Tok::RBracket if *self.peek_at(1) == Tok::RBracket => self.pos += 2,
-                Tok::Ident(s) if s == "COMPONENTS" && matches!(self.peek_at(1), Tok::Ident(o) if o == "OF") => {
+                Tok::Ident(s)
+                    if s == "COMPONENTS"
+                        && matches!(self.peek_at(1), Tok::Ident(o) if o == "OF") =>
+                {
                     self.pos += 2;
                     self.parse_type(depth + 1)?;
                     self.expect_separator()?;
@@ -541,7 +622,12 @@ impl Parser<'_> {
                         self.skip_value()?;
                         has_default = true;
                     }
-                    fields.push(Field { name, ty, optional, has_default });
+                    fields.push(Field {
+                        name,
+                        ty,
+                        optional,
+                        has_default,
+                    });
                     self.expect_separator()?;
                 }
                 Tok::Eof => return Err(self.err("unterminated `{`")),
@@ -566,7 +652,10 @@ mod tests {
 
     #[test]
     fn ec_private_key_module() {
-        let m = parse_module(include_str!("../../../../assets/asn1-modules/RFC5915_ECPrivateKey.txt")).unwrap();
+        let m = parse_module(include_str!(
+            "../../../../assets/asn1-modules/RFC5915_ECPrivateKey.txt"
+        ))
+        .unwrap();
         assert_eq!(m.tagging, TaggingDefault::Explicit);
         let (name, ty) = &m.types[0];
         assert_eq!(name, "ECPrivateKey");
@@ -576,7 +665,15 @@ mod tests {
             ["version", "privateKey", "parameters", "publicKey"]
         );
         assert!(f[0].has_default && f[2].optional && f[3].optional);
-        assert!(matches!(&f[2].ty, Type::Tagged { class: TagClass::Context, number: 0, mode: None, .. }));
+        assert!(matches!(
+            &f[2].ty,
+            Type::Tagged {
+                class: TagClass::Context,
+                number: 0,
+                mode: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -588,7 +685,8 @@ mod tests {
             if p.file_name().unwrap() == "Known_ASN1_Types.txt" {
                 continue;
             }
-            let m = parse_module(&std::fs::read_to_string(&p).unwrap()).unwrap_or_else(|e| panic!("{p:?}: {e:?}"));
+            let m = parse_module(&std::fs::read_to_string(&p).unwrap())
+                .unwrap_or_else(|e| panic!("{p:?}: {e:?}"));
             names.extend(m.types.into_iter().map(|(n, _)| n));
         }
         for want in [
@@ -652,7 +750,11 @@ Ignored ::= INTEGER
     }
 
     fn named<'a>(m: &'a Module, n: &str) -> &'a Type {
-        &m.types.iter().find(|(name, _)| name == n).unwrap_or_else(|| panic!("no {n}")).1
+        &m.types
+            .iter()
+            .find(|(name, _)| name == n)
+            .unwrap_or_else(|| panic!("no {n}"))
+            .1
     }
 
     #[test]
@@ -667,9 +769,14 @@ Ignored ::= INTEGER
     #[test]
     fn sequence_fields() {
         let m = sample();
-        let Type::Sequence(f) = named(&m, "Seq") else { panic!() };
+        let Type::Sequence(f) = named(&m, "Seq") else {
+            panic!()
+        };
         let names: Vec<_> = f.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]);
+        assert_eq!(
+            names,
+            ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]
+        );
         assert_eq!(f[0].ty, Type::Builtin(universal(2)));
         assert!(f[1].optional && !f[1].has_default);
         assert!(f[2].has_default && !f[2].optional);
@@ -678,8 +785,18 @@ Ignored ::= INTEGER
             Type::Tagged { class: TagClass::Context, number: 0, mode: Some(TagMode::Implicit), inner }
                 if **inner == Type::Builtin(universal(12))
         ));
-        assert!(matches!(&f[3].ty, Type::Tagged { number: 1, mode: Some(TagMode::Explicit), .. }));
-        assert_eq!(f[4].ty, Type::SequenceOf(Box::new(Type::Reference("Other-Type".into()))));
+        assert!(matches!(
+            &f[3].ty,
+            Type::Tagged {
+                number: 1,
+                mode: Some(TagMode::Explicit),
+                ..
+            }
+        ));
+        assert_eq!(
+            f[4].ty,
+            Type::SequenceOf(Box::new(Type::Reference("Other-Type".into())))
+        );
         assert_eq!(f[5].ty, Type::SetOf(Box::new(Type::Builtin(universal(2)))));
         assert_eq!(f[6].ty, Type::Reference("DEFAULT-LIKE".into()));
         assert!(f[6].has_default);
@@ -692,12 +809,27 @@ Ignored ::= INTEGER
     #[test]
     fn choice_and_others() {
         let m = sample();
-        let Type::Choice(f) = named(&m, "Chc") else { panic!() };
+        let Type::Choice(f) = named(&m, "Chc") else {
+            panic!()
+        };
         assert!(matches!(
             &f[0].ty,
-            Type::Tagged { class: TagClass::Application, number: 3, mode: Some(TagMode::Implicit), .. }
+            Type::Tagged {
+                class: TagClass::Application,
+                number: 3,
+                mode: Some(TagMode::Implicit),
+                ..
+            }
         ));
-        assert!(matches!(&f[1].ty, Type::Tagged { class: TagClass::Private, number: 4, mode: None, .. }));
+        assert!(matches!(
+            &f[1].ty,
+            Type::Tagged {
+                class: TagClass::Private,
+                number: 4,
+                mode: None,
+                ..
+            }
+        ));
         assert_eq!(f[2].ty, Type::Reference("Seq".into()));
         assert_eq!(*named(&m, "Enum"), Type::Builtin(universal(10)));
         assert_eq!(*named(&m, "Plain"), Type::Builtin(universal(24)));
@@ -707,7 +839,9 @@ Ignored ::= INTEGER
     fn tbs_certificate_fields() {
         let text = include_str!("../../../../assets/asn1-modules/RFC5280_PKIX1Explicit88.txt");
         let m = parse_module(text).unwrap();
-        let Type::Sequence(f) = named(&m, "TBSCertificate") else { panic!() };
+        let Type::Sequence(f) = named(&m, "TBSCertificate") else {
+            panic!()
+        };
         assert_eq!(
             f.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
             [

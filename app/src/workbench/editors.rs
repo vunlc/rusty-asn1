@@ -28,8 +28,14 @@ pub enum StringKind {
 }
 
 impl StringKind {
-    pub const ALL: [StringKind; 6] =
-        [StringKind::Utf8, StringKind::Printable, StringKind::Ia5, StringKind::Visible, StringKind::Numeric, StringKind::Bmp];
+    pub const ALL: [StringKind; 6] = [
+        StringKind::Utf8,
+        StringKind::Printable,
+        StringKind::Ia5,
+        StringKind::Visible,
+        StringKind::Numeric,
+        StringKind::Bmp,
+    ];
 
     pub fn tag_number(self) -> u32 {
         match self {
@@ -75,19 +81,47 @@ pub enum TimeKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditorState {
     /// Decimal, or `0x` hex.
-    Integer { text: String, error: Option<String> },
-    Boolean { value: bool },
+    Integer {
+        text: String,
+        error: Option<String>,
+    },
+    Boolean {
+        value: bool,
+    },
     /// Dotted form; `query` is the text of the name search.
-    Oid { text: String, query: String, error: Option<String> },
+    Oid {
+        text: String,
+        query: String,
+        error: Option<String>,
+    },
     /// `original` is the type the element had, so a change of `kind` retags it.
-    String { kind: StringKind, original: StringKind, text: String, error: Option<String> },
+    String {
+        kind: StringKind,
+        original: StringKind,
+        text: String,
+        error: Option<String>,
+    },
     /// UTC date `YYYY-MM-DD` and time `HH:MM:SS`.
-    Time { kind: TimeKind, date: String, time: String, error: Option<String> },
-    BitString { unused: u8, hex: String, error: Option<String> },
-    Raw { hex: String, error: Option<String> },
+    Time {
+        kind: TimeKind,
+        date: String,
+        time: String,
+        error: Option<String>,
+    },
+    BitString {
+        unused: u8,
+        hex: String,
+        error: Option<String>,
+    },
+    Raw {
+        hex: String,
+        error: Option<String>,
+    },
     Null,
     /// Content too large to edit here.
-    TooLarge { len: usize },
+    TooLarge {
+        len: usize,
+    },
 }
 
 /// Uppercase hex, a space between bytes and 16 bytes per line.
@@ -112,7 +146,12 @@ pub fn editor_for_tag(tag: &Tag, content: &[u8]) -> EditorState {
     if content.len() > MAX_EDIT_BYTES {
         return EditorState::TooLarge { len: content.len() };
     }
-    let string = |kind: StringKind, text: String| EditorState::String { kind, original: kind, text, error: None };
+    let string = |kind: StringKind, text: String| EditorState::String {
+        kind,
+        original: kind,
+        text,
+        error: None,
+    };
     let time = |kind: TimeKind, dt: NaiveDateTime| EditorState::Time {
         kind,
         date: dt.format(DATE_FORMAT).to_string(),
@@ -122,7 +161,11 @@ pub fn editor_for_tag(tag: &Tag, content: &[u8]) -> EditorState {
     match value_input_for(tag, content) {
         ValueInput::Integer(text) => EditorState::Integer { text, error: None },
         ValueInput::Boolean(value) => EditorState::Boolean { value },
-        ValueInput::Oid(text) => EditorState::Oid { text, query: String::new(), error: None },
+        ValueInput::Oid(text) => EditorState::Oid {
+            text,
+            query: String::new(),
+            error: None,
+        },
         ValueInput::Utf8(s) => string(StringKind::Utf8, s),
         ValueInput::Printable(s) => string(StringKind::Printable, s),
         ValueInput::Ia5(s) => string(StringKind::Ia5, s),
@@ -131,8 +174,15 @@ pub fn editor_for_tag(tag: &Tag, content: &[u8]) -> EditorState {
         ValueInput::Bmp(s) => string(StringKind::Bmp, s),
         ValueInput::UtcTime(dt) => time(TimeKind::Utc, dt),
         ValueInput::GeneralizedTime(dt) => time(TimeKind::Generalized, dt),
-        ValueInput::BitString { unused, bytes } => EditorState::BitString { unused, hex: spaced_hex(&bytes), error: None },
-        ValueInput::Raw(bytes) => EditorState::Raw { hex: spaced_hex(&bytes), error: None },
+        ValueInput::BitString { unused, bytes } => EditorState::BitString {
+            unused,
+            hex: spaced_hex(&bytes),
+            error: None,
+        },
+        ValueInput::Raw(bytes) => EditorState::Raw {
+            hex: spaced_hex(&bytes),
+            error: None,
+        },
         ValueInput::Null => EditorState::Null,
     }
 }
@@ -140,7 +190,10 @@ pub fn editor_for_tag(tag: &Tag, content: &[u8]) -> EditorState {
 /// `text` as a sentence: capitalised, ending with a full stop.
 fn sentence(text: &str) -> String {
     let mut chars = text.chars();
-    let mut out: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    let mut out: String = chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
     if !out.ends_with('.') {
         out.push('.');
     }
@@ -169,7 +222,9 @@ pub fn commit(state: &EditorState) -> Result<Vec<u8>, String> {
         EditorState::Boolean { value } => ValueInput::Boolean(*value),
         EditorState::Oid { text, .. } => ValueInput::Oid(text.trim().to_owned()),
         EditorState::String { kind, text, .. } => kind.input(text.clone()),
-        EditorState::Time { kind, date, time, .. } => {
+        EditorState::Time {
+            kind, date, time, ..
+        } => {
             let date = NaiveDate::parse_from_str(date.trim(), DATE_FORMAT)
                 .map_err(|_| "Enter the date as YYYY-MM-DD.".to_owned())?;
             let time = NaiveTime::parse_from_str(time.trim(), TIME_FORMAT)
@@ -180,7 +235,10 @@ pub fn commit(state: &EditorState) -> Result<Vec<u8>, String> {
                 TimeKind::Generalized => ValueInput::GeneralizedTime(dt),
             }
         }
-        EditorState::BitString { unused, hex, .. } => ValueInput::BitString { unused: *unused, bytes: decode_hex(hex)? },
+        EditorState::BitString { unused, hex, .. } => ValueInput::BitString {
+            unused: *unused,
+            bytes: decode_hex(hex)?,
+        },
         EditorState::Raw { hex, .. } => ValueInput::Raw(decode_hex(hex)?),
         EditorState::Null => ValueInput::Null,
         EditorState::TooLarge { len } => return Err(too_large_message(*len)),
@@ -191,9 +249,11 @@ pub fn commit(state: &EditorState) -> Result<Vec<u8>, String> {
 /// The tag a string editor retags its element to, when the user picked another string type.
 pub fn retag(state: &EditorState) -> Option<Tag> {
     match state {
-        EditorState::String { kind, original, .. } if kind != original => {
-            Some(Tag { class: TagClass::Universal, constructed: false, number: kind.tag_number() })
-        }
+        EditorState::String { kind, original, .. } if kind != original => Some(Tag {
+            class: TagClass::Universal,
+            constructed: false,
+            number: kind.tag_number(),
+        }),
         _ => None,
     }
 }
@@ -237,12 +297,19 @@ fn mono() -> FontId {
 }
 
 fn single_line(ui: &mut Ui, text: &mut String, name: &str, width: f32) -> egui::Response {
-    ui.add(TextEdit::singleline(text).font(mono()).desired_width(width)).accessible_name(name)
+    ui.add(TextEdit::singleline(text).font(mono()).desired_width(width))
+        .accessible_name(name)
 }
 
 fn multi_line(ui: &mut Ui, text: &mut String, name: &str) -> egui::Response {
     let rows = text.lines().count().clamp(2, 8);
-    ui.add(TextEdit::multiline(text).font(mono()).desired_width(f32::INFINITY).desired_rows(rows)).accessible_name(name)
+    ui.add(
+        TextEdit::multiline(text)
+            .font(mono())
+            .desired_width(f32::INFINITY)
+            .desired_rows(rows),
+    )
+    .accessible_name(name)
 }
 
 /// An on/off switch.
@@ -253,14 +320,31 @@ fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> egui::Response {
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, name));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, name)
+    });
     let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
     let visuals = ui.style().interact_selectable(&response, *on);
     let radius = 0.5 * rect.height();
-    let fill = if *on { ui.visuals().selection.bg_fill } else { visuals.bg_fill };
-    ui.painter().rect(rect.expand(visuals.expansion), radius, fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+    let fill = if *on {
+        ui.visuals().selection.bg_fill
+    } else {
+        visuals.bg_fill
+    };
+    ui.painter().rect(
+        rect.expand(visuals.expansion),
+        radius,
+        fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
     let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
-    ui.painter().circle(egui::pos2(x, rect.center().y), 0.75 * radius, egui::Color32::WHITE, visuals.fg_stroke);
+    ui.painter().circle(
+        egui::pos2(x, rect.center().y),
+        0.75 * radius,
+        egui::Color32::WHITE,
+        visuals.fg_stroke,
+    );
     response
 }
 
@@ -290,11 +374,13 @@ pub fn show_editor(ui: &mut Ui, state: &mut EditorState, oids: &OidRegistry) -> 
         EditorState::String { kind, text, .. } => {
             ui.horizontal(|ui| {
                 ui.label("Type");
-                let combo = egui::ComboBox::from_id_salt("string_kind").selected_text(kind.name()).show_ui(ui, |ui| {
-                    for k in StringKind::ALL {
-                        changed |= ui.selectable_value(kind, k, k.name()).changed();
-                    }
-                });
+                let combo = egui::ComboBox::from_id_salt("string_kind")
+                    .selected_text(kind.name())
+                    .show_ui(ui, |ui| {
+                        for k in StringKind::ALL {
+                            changed |= ui.selectable_value(kind, k, k.name()).changed();
+                        }
+                    });
                 combo.response.accessible_name("String type");
             });
             if text.contains('\n') {
@@ -313,7 +399,10 @@ pub fn show_editor(ui: &mut Ui, state: &mut EditorState, oids: &OidRegistry) -> 
         EditorState::BitString { unused, hex, .. } => {
             ui.horizontal(|ui| {
                 ui.label("Unused bits");
-                changed |= ui.add(egui::DragValue::new(unused).range(0..=7)).accessible_name("Unused bits").changed();
+                changed |= ui
+                    .add(egui::DragValue::new(unused).range(0..=7))
+                    .accessible_name("Unused bits")
+                    .changed();
             });
             changed |= multi_line(ui, hex, "Value").changed();
         }
@@ -335,19 +424,26 @@ pub fn show_editor(ui: &mut Ui, state: &mut EditorState, oids: &OidRegistry) -> 
 
 /// The search button next to an OID field: finds OIDs by name or number and fills the field.
 fn oid_search(ui: &mut Ui, text: &mut String, query: &mut String, oids: &OidRegistry) -> bool {
-    let image = egui::Image::new(crate::icons::ui(ui.ctx(), "search")).fit_to_exact_size(vec2(14.0, 14.0));
+    let image =
+        egui::Image::new(crate::icons::ui(ui.ctx(), "search")).fit_to_exact_size(vec2(14.0, 14.0));
     let mut picked = None;
     let config = egui::containers::menu::MenuConfig::new()
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    let (response, _) = egui::containers::menu::MenuButton::from_button(egui::Button::image(image.alt_text("Find OID")))
-        .config(config)
-        .ui(ui, |ui| {
-            ui.set_min_width(320.0);
-            ui.add(TextEdit::singleline(query).desired_width(300.0)).accessible_name("Find OID").request_focus();
-            if query.trim().is_empty() {
-                return;
-            }
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+    let (response, _) = egui::containers::menu::MenuButton::from_button(egui::Button::image(
+        image.alt_text("Find OID"),
+    ))
+    .config(config)
+    .ui(ui, |ui| {
+        ui.set_min_width(320.0);
+        ui.add(TextEdit::singleline(query).desired_width(300.0))
+            .accessible_name("Find OID")
+            .request_focus();
+        if query.trim().is_empty() {
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .max_height(240.0)
+            .show(ui, |ui| {
                 let hits = oids.search(query.trim(), OID_SEARCH_LIMIT);
                 if hits.is_empty() {
                     ui.weak("No matches");
@@ -359,7 +455,7 @@ fn oid_search(ui: &mut Ui, text: &mut String, query: &mut String, oids: &OidRegi
                     }
                 }
             });
-        });
+    });
     response.on_hover_text("Find OID");
     match picked {
         Some(dotted) => {
@@ -386,27 +482,48 @@ mod tests {
         let node_bytes = asn1_core::input::decode_text("02 01 2A").unwrap().bytes;
         let t = asn1_core::parse::parse(&node_bytes).unwrap();
         let mut st = editor_for(t.node(0), &node_bytes[2..]);
-        if let EditorState::Integer { text, .. } = &mut st { *text = "0x0100".into() } else { panic!() }
+        if let EditorState::Integer { text, .. } = &mut st {
+            *text = "0x0100".into()
+        } else {
+            panic!()
+        }
         assert_eq!(commit(&st).unwrap(), vec![0x01, 0x00]);
-        if let EditorState::Integer { text, .. } = &mut st { *text = "12a".into() }
+        if let EditorState::Integer { text, .. } = &mut st {
+            *text = "12a".into()
+        }
         assert!(commit(&st).is_err());
     }
 
     #[test]
     fn integer_starts_as_decimal_and_reports_error_as_sentence() {
         let mut st = editor("02 01 2A");
-        assert_eq!(st, EditorState::Integer { text: "42".into(), error: None });
-        if let EditorState::Integer { text, .. } = &mut st { *text = "x".into() }
+        assert_eq!(
+            st,
+            EditorState::Integer {
+                text: "42".into(),
+                error: None
+            }
+        );
+        if let EditorState::Integer { text, .. } = &mut st {
+            *text = "x".into()
+        }
         st.validate();
         let error = st.error().unwrap();
-        assert!(error.starts_with("INTEGER must be") && error.ends_with('.'), "{error}");
+        assert!(
+            error.starts_with("INTEGER must be") && error.ends_with('.'),
+            "{error}"
+        );
     }
 
     #[test]
     fn boolean_commits() {
         let mut st = editor("01 01 00");
         assert_eq!(commit(&st).unwrap(), vec![0x00]);
-        if let EditorState::Boolean { value } = &mut st { *value = true } else { panic!() }
+        if let EditorState::Boolean { value } = &mut st {
+            *value = true
+        } else {
+            panic!()
+        }
         assert_eq!(commit(&st).unwrap(), vec![0xFF]);
     }
 
@@ -414,24 +531,44 @@ mod tests {
     fn oid_valid_and_invalid() {
         let mut st = editor("06 03 55 04 03");
         assert!(matches!(&st, EditorState::Oid { text, .. } if text == "2.5.4.3"));
-        if let EditorState::Oid { text, .. } = &mut st { *text = "1.2.840.113549".into() }
-        assert_eq!(commit(&st).unwrap(), vec![0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D]);
-        if let EditorState::Oid { text, .. } = &mut st { *text = "1".into() }
+        if let EditorState::Oid { text, .. } = &mut st {
+            *text = "1.2.840.113549".into()
+        }
+        assert_eq!(
+            commit(&st).unwrap(),
+            vec![0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D]
+        );
+        if let EditorState::Oid { text, .. } = &mut st {
+            *text = "1".into()
+        }
         st.validate();
         assert_eq!(st.error(), Some("OID must have at least two arcs."));
-        if let EditorState::Oid { text, .. } = &mut st { *text = "1.2.x".into() }
+        if let EditorState::Oid { text, .. } = &mut st {
+            *text = "1.2.x".into()
+        }
         assert_eq!(commit(&st).unwrap_err(), "Arc is not a number.");
     }
 
     #[test]
     fn utc_time_commits_and_checks_range() {
         let mut st = editor("17 0D 32 34 30 31 33 31 31 32 30 30 30 30 5A");
-        assert!(matches!(&st, EditorState::Time { kind: TimeKind::Utc, date, time, .. } if date == "2024-01-31" && time == "12:00:00"));
-        if let EditorState::Time { date, .. } = &mut st { *date = "2049-12-31".into() }
+        assert!(
+            matches!(&st, EditorState::Time { kind: TimeKind::Utc, date, time, .. } if date == "2024-01-31" && time == "12:00:00")
+        );
+        if let EditorState::Time { date, .. } = &mut st {
+            *date = "2049-12-31".into()
+        }
         assert_eq!(commit(&st).unwrap(), b"491231120000Z");
-        if let EditorState::Time { date, .. } = &mut st { *date = "2050-01-01".into() }
-        assert_eq!(commit(&st).unwrap_err(), "UTCTime allows years 1950–2049 only.");
-        if let EditorState::Time { date, .. } = &mut st { *date = "31/01/2024".into() }
+        if let EditorState::Time { date, .. } = &mut st {
+            *date = "2050-01-01".into()
+        }
+        assert_eq!(
+            commit(&st).unwrap_err(),
+            "UTCTime allows years 1950–2049 only."
+        );
+        if let EditorState::Time { date, .. } = &mut st {
+            *date = "31/01/2024".into()
+        }
         assert_eq!(commit(&st).unwrap_err(), "Enter the date as YYYY-MM-DD.");
         if let EditorState::Time { date, time, .. } = &mut st {
             *date = "2024-01-31".into();
@@ -442,21 +579,42 @@ mod tests {
 
     #[test]
     fn generalized_time_commits() {
-        let mut st = editor_for_tag(&Tag { class: TagClass::Universal, constructed: false, number: 24 }, b"20491231235958Z");
-        assert!(matches!(st, EditorState::Time { kind: TimeKind::Generalized, .. }));
-        if let EditorState::Time { date, .. } = &mut st { *date = "2100-02-03".into() }
+        let mut st = editor_for_tag(
+            &Tag {
+                class: TagClass::Universal,
+                constructed: false,
+                number: 24,
+            },
+            b"20491231235958Z",
+        );
+        assert!(matches!(
+            st,
+            EditorState::Time {
+                kind: TimeKind::Generalized,
+                ..
+            }
+        ));
+        if let EditorState::Time { date, .. } = &mut st {
+            *date = "2100-02-03".into()
+        }
         assert_eq!(commit(&st).unwrap(), b"21000203235958Z");
     }
 
     #[test]
     fn printable_string_rejects_invalid_chars_and_retags() {
         let mut st = editor("13 02 48 69");
-        assert!(matches!(&st, EditorState::String { kind: StringKind::Printable, text, .. } if text == "Hi"));
+        assert!(
+            matches!(&st, EditorState::String { kind: StringKind::Printable, text, .. } if text == "Hi")
+        );
         assert_eq!(retag(&st), None);
-        if let EditorState::String { text, .. } = &mut st { *text = "a@b".into() }
+        if let EditorState::String { text, .. } = &mut st {
+            *text = "a@b".into()
+        }
         st.validate();
         assert!(st.error().unwrap().starts_with("PrintableString allows"));
-        if let EditorState::String { kind, .. } = &mut st { *kind = StringKind::Utf8 }
+        if let EditorState::String { kind, .. } = &mut st {
+            *kind = StringKind::Utf8
+        }
         assert_eq!(commit(&st).unwrap(), b"a@b");
         assert_eq!(retag(&st).map(|t| t.number), Some(12));
     }
@@ -466,27 +624,50 @@ mod tests {
         let mut st = editor("03 02 04 F0");
         assert!(matches!(&st, EditorState::BitString { unused: 4, hex, .. } if hex == "F0"));
         assert_eq!(commit(&st).unwrap(), vec![0x04, 0xF0]);
-        if let EditorState::BitString { unused, .. } = &mut st { *unused = 8 }
-        assert_eq!(commit(&st).unwrap_err(), "BIT STRING unused bits must be 0–7.");
+        if let EditorState::BitString { unused, .. } = &mut st {
+            *unused = 8
+        }
+        assert_eq!(
+            commit(&st).unwrap_err(),
+            "BIT STRING unused bits must be 0–7."
+        );
     }
 
     #[test]
     fn raw_hex_commits_and_rejects_bad_hex() {
         let mut st = editor("04 03 01 02 03");
         assert!(matches!(&st, EditorState::Raw { hex, .. } if hex == "01 02 03"));
-        if let EditorState::Raw { hex, .. } = &mut st { *hex = "ab cd\nEF".into() }
+        if let EditorState::Raw { hex, .. } = &mut st {
+            *hex = "ab cd\nEF".into()
+        }
         assert_eq!(commit(&st).unwrap(), vec![0xAB, 0xCD, 0xEF]);
-        if let EditorState::Raw { hex, .. } = &mut st { *hex = "ABC".into() }
+        if let EditorState::Raw { hex, .. } = &mut st {
+            *hex = "ABC".into()
+        }
         assert!(commit(&st).is_err());
-        if let EditorState::Raw { hex, .. } = &mut st { *hex = String::new() }
+        if let EditorState::Raw { hex, .. } = &mut st {
+            *hex = String::new()
+        }
         assert_eq!(commit(&st).unwrap(), Vec::<u8>::new());
     }
 
     #[test]
     fn large_content_is_not_formatted() {
         let content = vec![0u8; MAX_EDIT_BYTES + 1];
-        let st = editor_for_tag(&Tag { class: TagClass::Universal, constructed: false, number: 4 }, &content);
-        assert_eq!(st, EditorState::TooLarge { len: MAX_EDIT_BYTES + 1 });
+        let st = editor_for_tag(
+            &Tag {
+                class: TagClass::Universal,
+                constructed: false,
+                number: 4,
+            },
+            &content,
+        );
+        assert_eq!(
+            st,
+            EditorState::TooLarge {
+                len: MAX_EDIT_BYTES + 1
+            }
+        );
         assert_eq!(
             commit(&st).unwrap_err(),
             "This value is 65537 bytes, too large to edit here. Use Save element as… to export it."

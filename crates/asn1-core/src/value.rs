@@ -1,6 +1,6 @@
 //! One-line value previews for tree rows.
 
-use crate::oid::{decode_oid, decode_relative_oid, OidRegistry};
+use crate::oid::{OidRegistry, decode_oid, decode_relative_oid};
 use crate::tag::TagClass;
 use crate::tree::{NodeId, Tree};
 use chrono::{NaiveDate, NaiveDateTime};
@@ -17,7 +17,12 @@ pub struct ViewOptions {
 
 impl Default for ViewOptions {
     fn default() -> Self {
-        Self { integer_as_hex: false, iso_dates: false, raw_hex: false, max_preview_bytes: 256 }
+        Self {
+            integer_as_hex: false,
+            iso_dates: false,
+            raw_hex: false,
+            max_preview_bytes: 256,
+        }
     }
 }
 
@@ -46,7 +51,13 @@ fn truncate_text(s: String, max: usize, more: bool) -> String {
     format!("{}…", &s[..cut])
 }
 
-pub fn preview(tree: &Tree, bytes: &[u8], id: NodeId, oids: &OidRegistry, opts: &ViewOptions) -> String {
+pub fn preview(
+    tree: &Tree,
+    bytes: &[u8],
+    id: NodeId,
+    oids: &OidRegistry,
+    opts: &ViewOptions,
+) -> String {
     let node = tree.node(id);
     if let Some(err) = &node.error {
         return err.clone();
@@ -66,7 +77,11 @@ pub fn preview(tree: &Tree, bytes: &[u8], id: NodeId, oids: &OidRegistry, opts: 
         return String::new();
     }
     if node.encapsulated {
-        let n = if universal && number == 3 { c.len().saturating_sub(1) } else { c.len() };
+        let n = if universal && number == 3 {
+            c.len().saturating_sub(1)
+        } else {
+            c.len()
+        };
         return format!("({n} bytes) encapsulated");
     }
     if opts.raw_hex {
@@ -107,14 +122,24 @@ pub fn preview(tree: &Tree, bytes: &[u8], id: NodeId, oids: &OidRegistry, opts: 
         13 => decode_relative_oid(c).unwrap_or_else(|e| e.to_string()),
         12 => {
             let cap = max.saturating_add(3).min(c.len());
-            truncate_text(String::from_utf8_lossy(&c[..cap]).into_owned(), max, cap < c.len())
+            truncate_text(
+                String::from_utf8_lossy(&c[..cap]).into_owned(),
+                max,
+                cap < c.len(),
+            )
         }
         30 => {
             let cap = max.saturating_mul(2).saturating_add(2).min(c.len());
             truncate_text(
-                char::decode_utf16(c[..cap].as_chunks::<2>().0.iter().map(|p| u16::from_be_bytes([p[0], p[1]])))
-                    .map(|r| r.unwrap_or('\u{FFFD}'))
-                    .collect(),
+                char::decode_utf16(
+                    c[..cap]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| u16::from_be_bytes([p[0], p[1]])),
+                )
+                .map(|r| r.unwrap_or('\u{FFFD}'))
+                .collect(),
                 max,
                 cap < c.len(),
             )
@@ -123,8 +148,13 @@ pub fn preview(tree: &Tree, bytes: &[u8], id: NodeId, oids: &OidRegistry, opts: 
             let cap = max.saturating_mul(4).min(c.len());
             truncate_text(
                 c[..cap]
-                    .as_chunks::<4>().0.iter()
-                    .map(|p| char::from_u32(u32::from_be_bytes([p[0], p[1], p[2], p[3]])).unwrap_or('\u{FFFD}'))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| {
+                        char::from_u32(u32::from_be_bytes([p[0], p[1], p[2], p[3]]))
+                            .unwrap_or('\u{FFFD}')
+                    })
                     .collect(),
                 max,
                 cap < c.len(),
@@ -147,7 +177,11 @@ pub fn preview(tree: &Tree, bytes: &[u8], id: NodeId, oids: &OidRegistry, opts: 
 
 fn latin1(c: &[u8], max: usize) -> String {
     let cap = max.min(c.len());
-    truncate_text(c[..cap].iter().map(|&b| b as char).collect(), max, cap < c.len())
+    truncate_text(
+        c[..cap].iter().map(|&b| b as char).collect(),
+        max,
+        cap < c.len(),
+    )
 }
 
 fn octets(c: &[u8], max: usize) -> String {
@@ -189,9 +223,8 @@ fn parse_time(s: &str, utc_time: bool, iso: bool) -> Option<String> {
     }
     let o = ylen;
     let sec = if rest == 10 { n(o + 8, o + 10)? } else { 0 };
-    let dt: NaiveDateTime =
-        NaiveDate::from_ymd_opt(year, n(o, o + 2)?, n(o + 2, o + 4)?)?
-            .and_hms_opt(n(o + 4, o + 6)?, n(o + 6, o + 8)?, sec)?;
+    let dt: NaiveDateTime = NaiveDate::from_ymd_opt(year, n(o, o + 2)?, n(o + 2, o + 4)?)?
+        .and_hms_opt(n(o + 4, o + 6)?, n(o + 6, o + 8)?, sec)?;
     let f = frac.map(|f| format!(".{f}")).unwrap_or_default();
     Some(if iso {
         format!("{}{f}Z", dt.format("%Y-%m-%dT%H:%M:%S"))
@@ -220,7 +253,10 @@ mod tests {
         assert_eq!(p("01 01 FF"), "true");
         assert_eq!(p("01 00"), "(no value)");
         assert_eq!(p("06 03 55 04 03"), "2.5.4.3 commonName");
-        assert_eq!(p("17 0D 32 36 30 31 30 31 30 30 30 30 30 30 5A"), "2026-01-01 00:00:00 UTC");
+        assert_eq!(
+            p("17 0D 32 36 30 31 30 31 30 30 30 30 30 30 5A"),
+            "2026-01-01 00:00:00 UTC"
+        );
         assert_eq!(p("0C 02 68 69"), "hi");
         assert_eq!(p("04 02 00 FF"), "(2 bytes) 00FF");
         assert_eq!(p("03 02 07 80"), "(7 unused bits) 80");
@@ -228,7 +264,11 @@ mod tests {
 
     #[test]
     fn integer_hex_and_iso_dates() {
-        let v = ViewOptions { integer_as_hex: true, iso_dates: true, ..Default::default() };
+        let v = ViewOptions {
+            integer_as_hex: true,
+            iso_dates: true,
+            ..Default::default()
+        };
         let h = "30 12 02 01 2A 17 0D 32 36 30 31 30 31 30 30 30 30 30 30 5A";
         assert_eq!(run(h, 1, &v), "0x2A");
         assert_eq!(run(h, 2, &v), "2026-01-01T00:00:00Z");
@@ -245,11 +285,17 @@ mod tests {
     #[test]
     fn times() {
         let v = ViewOptions::default();
-        assert_eq!(run("17 0B 35 30 30 31 30 31 30 30 30 30 5A", 0, &v), "1950-01-01 00:00:00 UTC");
+        assert_eq!(
+            run("17 0B 35 30 30 31 30 31 30 30 30 30 5A", 0, &v),
+            "1950-01-01 00:00:00 UTC"
+        );
         let g = "18 11 32 30 32 36 30 31 30 31 30 30 30 30 30 30 2E 35 5A";
         assert_eq!(run(g, 0, &v), "2026-01-01 00:00:00.5 UTC");
         // month 13: raw text
-        assert_eq!(run("17 0B 32 36 31 33 30 31 30 30 30 30 5A", 0, &v), "2613010000Z");
+        assert_eq!(
+            run("17 0B 32 36 31 33 30 31 30 30 30 30 5A", 0, &v),
+            "2613010000Z"
+        );
         // not ending in Z: raw text
         assert_eq!(run("17 04 61 62 63 64", 0, &v), "abcd");
     }
@@ -259,16 +305,25 @@ mod tests {
         let v = ViewOptions::default();
         assert_eq!(run("04 03 61 62 63", 0, &v), "abc");
         assert_eq!(run("04 04 30 02 05 00", 0, &v), "(4 bytes) encapsulated");
-        assert_eq!(run("03 06 00 30 03 02 01 05", 0, &v), "(5 bytes) encapsulated");
+        assert_eq!(
+            run("03 06 00 30 03 02 01 05", 0, &v),
+            "(5 bytes) encapsulated"
+        );
         assert_eq!(run("05 00", 0, &v), "");
         assert_eq!(run("30 03 02 01 01", 0, &v), "");
     }
 
     #[test]
     fn raw_hex_and_truncation() {
-        let raw = ViewOptions { raw_hex: true, ..Default::default() };
+        let raw = ViewOptions {
+            raw_hex: true,
+            ..Default::default()
+        };
         assert_eq!(run("02 01 2A", 0, &raw), "2A");
-        let small = ViewOptions { max_preview_bytes: 3, ..Default::default() };
+        let small = ViewOptions {
+            max_preview_bytes: 3,
+            ..Default::default()
+        };
         assert_eq!(run("0C 05 61 62 63 64 65", 0, &small), "abc…");
         assert_eq!(run("04 05 00 01 02 03 04", 0, &small), "(5 bytes) 000102…");
         assert_eq!(run("0C 03 61 62 63", 0, &small), "abc");
@@ -277,7 +332,12 @@ mod tests {
 
     fn long_content(tag: u8, n: usize, fill: u8) -> String {
         // Length form 0x83 + 3 length bytes.
-        let mut s = format!("{tag:02X} 83 {:02X} {:02X} {:02X}", n >> 16, (n >> 8) & 0xFF, n & 0xFF);
+        let mut s = format!(
+            "{tag:02X} 83 {:02X} {:02X} {:02X}",
+            n >> 16,
+            (n >> 8) & 0xFF,
+            n & 0xFF
+        );
         for _ in 0..n {
             s.push_str(&format!(" {fill:02X}"));
         }
@@ -293,11 +353,20 @@ mod tests {
             run(&s, 0, &v)
         };
         assert!(!p(64).starts_with('('));
-        assert_eq!(p(65), format!("(65 bytes) {}", "01".repeat(65).chars().take(512).collect::<String>()));
+        assert_eq!(
+            p(65),
+            format!(
+                "(65 bytes) {}",
+                "01".repeat(65).chars().take(512).collect::<String>()
+            )
+        );
         let big = p(1 << 20);
         assert!(big.starts_with("(1048576 bytes) "));
         assert!(big.ends_with('…'));
-        let hexv = ViewOptions { integer_as_hex: true, ..Default::default() };
+        let hexv = ViewOptions {
+            integer_as_hex: true,
+            ..Default::default()
+        };
         assert!(run(&long_content(0x02, 65, 1), 0, &hexv).starts_with("(65 bytes) "));
     }
 

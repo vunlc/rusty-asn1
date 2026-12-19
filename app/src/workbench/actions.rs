@@ -4,9 +4,9 @@
 //! Actions name elements by path. Node ids are resolved when an action runs and never kept across an edit.
 
 use super::details::{AddForm, node_title};
+use super::input_panel;
 use super::save::{self, SaveFormat, file_name, original_format, save_element, save_tab};
 use super::tab::{DocTab, LoadFailure};
-use super::input_panel;
 use crate::app::{RustyApp, Screen, ToolKind};
 use asn1_core::convert::{BinaryFormat, encode_as};
 use asn1_core::document::{Document, EditError, InsertPos};
@@ -43,7 +43,11 @@ pub enum NodeAction {
     SaveElementAs(NodePath),
     ViewHashes(NodePath),
     /// Set a primitive element's content; with a different `tag`, the element is retagged too.
-    Apply { path: NodePath, tag: Option<Tag>, content: Vec<u8> },
+    Apply {
+        path: NodePath,
+        tag: Option<Tag>,
+        content: Vec<u8>,
+    },
     Undo,
     Redo,
     Save,
@@ -84,7 +88,11 @@ pub enum SaveTarget {
     /// `close_after`. If the tab has gone by then, nothing is written.
     Tab { uid: u64, close_after: bool },
     /// One element's bytes. The tab is not changed.
-    Element { name: String, bytes: Vec<u8>, private: bool },
+    Element {
+        name: String,
+        bytes: Vec<u8>,
+        private: bool,
+    },
 }
 
 /// The Save As dialog: a format, then the system file dialog.
@@ -108,7 +116,10 @@ impl SaveDialog {
 
     fn label_ok(&self) -> bool {
         let label = self.label.trim();
-        self.choice != FormatChoice::Pem || (!label.is_empty() && !label.contains('-') && label.chars().all(|c| c.is_ascii_graphic() || c == ' '))
+        self.choice != FormatChoice::Pem
+            || (!label.is_empty()
+                && !label.contains('-')
+                && label.chars().all(|c| c.is_ascii_graphic() || c == ' '))
     }
 }
 
@@ -126,8 +137,14 @@ impl TextClipboard {
             Self::System => {
                 // The system clipboard isn't safe to use from several threads at once.
                 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-                let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.trim().is_empty())
+                let _guard = LOCK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                arboard::Clipboard::new()
+                    .ok()?
+                    .get_text()
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
             }
             Self::Fake(text) => text.clone().filter(|t| !t.trim().is_empty()),
         }
@@ -173,7 +190,10 @@ pub fn finish_edit(tab: &mut DocTab, schemas: &SchemaSet, select: Option<NodeId>
     tab.doc_changed();
     if let Some(doc) = &tab.doc {
         let tree = doc.tree();
-        tab.expanded.retain(|p| tree.by_path(p).is_some_and(|id| !tree.node(id).children.is_empty()));
+        tab.expanded.retain(|p| {
+            tree.by_path(p)
+                .is_some_and(|id| !tree.node(id).children.is_empty())
+        });
     }
     tab.invalidate_rows();
     tab.relabel(schemas);
@@ -184,9 +204,17 @@ pub fn finish_edit(tab: &mut DocTab, schemas: &SchemaSet, select: Option<NodeId>
 
 /// Run an edit on a tab's document. The closure returns whether anything changed and what to select.
 /// Returns whether the document changed.
-fn edit(app: &mut RustyApp, index: usize, f: impl FnOnce(&mut Document) -> Result<(bool, Option<NodeId>), EditError>) -> bool {
-    let Some(tab) = app.tabs.get_mut(index) else { return false };
-    let Some(doc) = tab.doc.as_mut() else { return false };
+fn edit(
+    app: &mut RustyApp,
+    index: usize,
+    f: impl FnOnce(&mut Document) -> Result<(bool, Option<NodeId>), EditError>,
+) -> bool {
+    let Some(tab) = app.tabs.get_mut(index) else {
+        return false;
+    };
+    let Some(doc) = tab.doc.as_mut() else {
+        return false;
+    };
     match f(doc) {
         Ok((true, select)) => {
             finish_edit(tab, &app.schemas, select);
@@ -203,7 +231,9 @@ fn edit(app: &mut RustyApp, index: usize, f: impl FnOnce(&mut Document) -> Resul
 
 fn insert(app: &mut RustyApp, index: usize, place: Place, path: &NodePath, bytes: Vec<u8>) -> bool {
     edit(app, index, |doc| {
-        let Some(id) = doc.tree().by_path(path) else { return Ok((false, None)) };
+        let Some(id) = doc.tree().by_path(path) else {
+            return Ok((false, None));
+        };
         let pos = match place {
             Place::Before => InsertPos::Before(id),
             Place::After => InsertPos::After(id),
@@ -215,7 +245,9 @@ fn insert(app: &mut RustyApp, index: usize, place: Place, path: &NodePath, bytes
 
 fn delete(app: &mut RustyApp, index: usize, path: &NodePath) -> bool {
     edit(app, index, |doc| {
-        let Some(id) = doc.tree().by_path(path) else { return Ok((false, None)) };
+        let Some(id) = doc.tree().by_path(path) else {
+            return Ok((false, None));
+        };
         doc.delete(id)?;
         // Select what took its place: the next sibling, else the previous one, else the parent.
         let tree = doc.tree();
@@ -253,9 +285,13 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
         NodeAction::SaveAs => save(app, index, true, false),
         NodeAction::Apply { path, tag, content } => {
             edit(app, index, |doc| {
-                let Some(id) = doc.tree().by_path(&path) else { return Ok((false, None)) };
+                let Some(id) = doc.tree().by_path(&path) else {
+                    return Ok((false, None));
+                };
                 match tag.filter(|t| *t != doc.tree().node(id).tag) {
-                    Some(tag) => doc.replace_element(id, encode_tlv(&tag, &content)).map(|id| (true, Some(id))),
+                    Some(tag) => doc
+                        .replace_element(id, encode_tlv(&tag, &content))
+                        .map(|id| (true, Some(id))),
                     None => doc.set_content(id, content).map(|changed| (changed, None)),
                 }
             });
@@ -270,7 +306,9 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
             let (bytes, private) = match app.clipboard.clone() {
                 Some(bytes) => (bytes, app.clipboard_private),
                 None => {
-                    let Some(text) = app.text_clipboard.text() else { return };
+                    let Some(text) = app.text_clipboard.text() else {
+                        return;
+                    };
                     match decode_text(&text) {
                         Ok(decoded) => (decoded.bytes, text.contains("PRIVATE KEY")),
                         Err(e) => return app.toast(LoadFailure::Decode(e).message()),
@@ -283,7 +321,9 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
             }
         }
         NodeAction::Cut(path) => {
-            let Some((bytes, ..)) = element(app, index, &path) else { return };
+            let Some((bytes, ..)) = element(app, index, &path) else {
+                return;
+            };
             let private = app.tabs[index].holds_private_key();
             // The clipboards change only once the element is really gone.
             if delete(app, index, &path) {
@@ -297,12 +337,15 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
             }
         }
         NodeAction::CopyHex(path) => {
-            if let Some(text) = element(app, index, &path).and_then(|(bytes, ..)| hex_text(&bytes)) {
+            if let Some(text) = element(app, index, &path).and_then(|(bytes, ..)| hex_text(&bytes))
+            {
                 ctx.copy_text(text);
             }
         }
         NodeAction::CopyBase64(path) => {
-            if let Some(text) = element(app, index, &path).and_then(|(b, ..)| encode_as(&b, &BinaryFormat::Base64).ok()) {
+            if let Some(text) = element(app, index, &path)
+                .and_then(|(b, ..)| encode_as(&b, &BinaryFormat::Base64).ok())
+            {
                 ctx.copy_text(text);
             }
         }
@@ -310,11 +353,16 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
             let expand = matches!(action, NodeAction::Expand(_));
             let tab = &mut app.tabs[index];
             let Some(doc) = &tab.doc else { return };
-            let Some(id) = doc.tree().by_path(path) else { return };
+            let Some(id) = doc.tree().by_path(path) else {
+                return;
+            };
             if expand {
                 let tree = doc.tree();
                 let end = tree.node(id).end;
-                let inside = tree.nodes[id..].iter().take_while(|n| n.start < end).count();
+                let inside = tree.nodes[id..]
+                    .iter()
+                    .take_while(|n| n.start < end)
+                    .count();
                 for sub in id..id + inside {
                     if !tree.node(sub).children.is_empty() {
                         tab.expanded.insert(tree.path_of(sub));
@@ -331,7 +379,9 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
             tab.add_form = Some(AddForm::new(path, tab.doc_generation));
         }
         NodeAction::ParseNested(path) => {
-            let Some((_, title, id)) = element(app, index, &path) else { return };
+            let Some((_, title, id)) = element(app, index, &path) else {
+                return;
+            };
             let tab = &app.tabs[index];
             let Some(doc) = &tab.doc else { return };
             if !super::details::can_parse_nested(doc.tree(), id) {
@@ -347,12 +397,18 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
             }
         }
         NodeAction::SaveElementAs(path) => {
-            let Some((bytes, _, id)) = element(app, index, &path) else { return };
+            let Some((bytes, _, id)) = element(app, index, &path) else {
+                return;
+            };
             let tab = &app.tabs[index];
             let Some(doc) = &tab.doc else { return };
             let stem = node_title(tab, doc.tree(), id);
             app.save_dialog = Some(SaveDialog {
-                target: SaveTarget::Element { name: stem.clone(), bytes, private: tab.holds_private_key() },
+                target: SaveTarget::Element {
+                    name: stem.clone(),
+                    bytes,
+                    private: tab.holds_private_key(),
+                },
                 choice: FormatChoice::Der,
                 label: save::default_pem_label(tab),
                 stem: file_stem(&stem),
@@ -377,9 +433,15 @@ fn set_clipboard(app: &mut RustyApp, ctx: &egui::Context, bytes: Vec<u8>, privat
 }
 
 fn undo_redo(app: &mut RustyApp, index: usize, undo: bool) {
-    let Some(tab) = app.tabs.get_mut(index) else { return };
+    let Some(tab) = app.tabs.get_mut(index) else {
+        return;
+    };
     let Some(doc) = tab.doc.as_mut() else { return };
-    let (possible, done) = if undo { (doc.can_undo(), doc.undo()) } else { (doc.can_redo(), doc.redo()) };
+    let (possible, done) = if undo {
+        (doc.can_undo(), doc.undo())
+    } else {
+        (doc.can_redo(), doc.redo())
+    };
     if done {
         finish_edit(tab, &app.schemas, None);
         if let Some(id) = tab.selected_id() {
@@ -387,7 +449,11 @@ fn undo_redo(app: &mut RustyApp, index: usize, undo: bool) {
         }
         app.mark_session_changed();
     } else if possible {
-        app.toast(if undo { "Couldn't undo the last edit." } else { "Couldn't redo the edit." });
+        app.toast(if undo {
+            "Couldn't undo the last edit."
+        } else {
+            "Couldn't redo the edit."
+        });
     }
 }
 
@@ -395,19 +461,29 @@ fn undo_redo(app: &mut RustyApp, index: usize, undo: bool) {
 fn file_stem(name: &str) -> String {
     let mut stem = String::new();
     for c in name.chars() {
-        let c = if c.is_alphanumeric() || "-.".contains(c) { c } else { '_' };
+        let c = if c.is_alphanumeric() || "-.".contains(c) {
+            c
+        } else {
+            '_'
+        };
         if !(c == '_' && stem.ends_with('_')) {
             stem.push(c);
         }
     }
     let stem = stem.trim_matches('_').to_owned();
-    if stem.is_empty() { "element".into() } else { stem }
+    if stem.is_empty() {
+        "element".into()
+    } else {
+        stem
+    }
 }
 
 /// Save a tab: in its original format to its file, or through the Save As dialog when it has no file, its
 /// format can't be kept, or `save_as`. With `close_after`, the tab closes once it is saved.
 pub fn save(app: &mut RustyApp, index: usize, save_as: bool, close_after: bool) {
-    let Some(tab) = app.tabs.get_mut(index) else { return };
+    let Some(tab) = app.tabs.get_mut(index) else {
+        return;
+    };
     if tab.input_edited_at.is_some() {
         input_panel::reparse(tab, &app.schemas);
     }
@@ -422,7 +498,11 @@ pub fn save(app: &mut RustyApp, index: usize, save_as: bool, close_after: bool) 
         }
         return;
     }
-    let quick = if save_as { None } else { tab.path.clone().zip(original_format(tab)) };
+    let quick = if save_as {
+        None
+    } else {
+        tab.path.clone().zip(original_format(tab))
+    };
     match quick {
         Some((path, format)) => {
             if write_tab(app, index, &path, format) && close_after {
@@ -431,11 +511,17 @@ pub fn save(app: &mut RustyApp, index: usize, save_as: bool, close_after: bool) 
         }
         None => {
             let stem = match &tab.path {
-                Some(p) => p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                Some(p) => p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
                 None => file_stem(&tab.name),
             };
             app.save_dialog = Some(SaveDialog {
-                target: SaveTarget::Tab { uid: tab.uid, close_after },
+                target: SaveTarget::Tab {
+                    uid: tab.uid,
+                    close_after,
+                },
                 choice: FormatChoice::of(tab.format),
                 label: save::default_pem_label(tab),
                 stem,
@@ -446,7 +532,9 @@ pub fn save(app: &mut RustyApp, index: usize, save_as: bool, close_after: bool) 
 
 /// Write a tab to `path`. Returns whether it was saved; failures are reported with a toast.
 pub fn write_tab(app: &mut RustyApp, index: usize, path: &Path, format: SaveFormat) -> bool {
-    let Some(tab) = app.tabs.get_mut(index) else { return false };
+    let Some(tab) = app.tabs.get_mut(index) else {
+        return false;
+    };
     match save_tab(tab, path, format) {
         Ok(()) => {
             let (name, saved) = (tab.name.clone(), tab.path.clone());
@@ -459,7 +547,11 @@ pub fn write_tab(app: &mut RustyApp, index: usize, path: &Path, format: SaveForm
             true
         }
         Err(e) => {
-            app.toast(format!("Couldn't save {}: {}.", file_name(path), error_text(&e)));
+            app.toast(format!(
+                "Couldn't save {}: {}.",
+                file_name(path),
+                error_text(&e)
+            ));
             false
         }
     }
@@ -507,7 +599,11 @@ fn close_prompt(app: &mut RustyApp, ctx: &egui::Context, uid: u64) {
     let mut choice = None;
     let modal = egui::Modal::new(egui::Id::NULL.with("close_prompt")).show(ctx, |ui| {
         ui.set_width(360.0);
-        ui.label(RichText::new(format!("Save changes to {name}?")).strong().size(15.0));
+        ui.label(
+            RichText::new(format!("Save changes to {name}?"))
+                .strong()
+                .size(15.0),
+        );
         ui.add_space(4.0);
         ui.label("Your changes will be lost if you don't save them.");
         ui.add_space(12.0);
@@ -536,7 +632,9 @@ fn close_prompt(app: &mut RustyApp, ctx: &egui::Context, uid: u64) {
 }
 
 fn save_dialog(app: &mut RustyApp, ctx: &egui::Context) {
-    let Some(dialog) = &mut app.save_dialog else { return };
+    let Some(dialog) = &mut app.save_dialog else {
+        return;
+    };
     let title = match &dialog.target {
         SaveTarget::Tab { .. } => "Save As".to_owned(),
         SaveTarget::Element { name, .. } => format!("Save {name} as"),
@@ -548,22 +646,33 @@ fn save_dialog(app: &mut RustyApp, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label("Format");
-            for choice in [FormatChoice::Der, FormatChoice::Pem, FormatChoice::Hex, FormatChoice::Base64] {
+            for choice in [
+                FormatChoice::Der,
+                FormatChoice::Pem,
+                FormatChoice::Hex,
+                FormatChoice::Base64,
+            ] {
                 ui.radio_value(&mut dialog.choice, choice, choice.name());
             }
         });
         if dialog.choice == FormatChoice::Pem {
             ui.horizontal(|ui| {
                 ui.label("Label");
-                ui.add(TextEdit::singleline(&mut dialog.label).desired_width(220.0)).accessible_name("PEM label");
+                ui.add(TextEdit::singleline(&mut dialog.label).desired_width(220.0))
+                    .accessible_name("PEM label");
             });
             if !dialog.label_ok() {
-                ui.label(RichText::new("Enter a label such as CERTIFICATE, without dashes.").color(ui.visuals().error_fg_color));
+                ui.label(
+                    RichText::new("Enter a label such as CERTIFICATE, without dashes.")
+                        .color(ui.visuals().error_fg_color),
+                );
             }
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            go = ui.add_enabled(dialog.label_ok(), Button::new("Save…")).clicked()
+            go = ui
+                .add_enabled(dialog.label_ok(), Button::new("Save…"))
+                .clicked()
                 || (dialog.label_ok() && ui.input(|i| i.key_pressed(Key::Enter)));
             cancel = ui.button("Cancel").clicked();
         });
@@ -575,7 +684,9 @@ fn save_dialog(app: &mut RustyApp, ctx: &egui::Context) {
     if !go {
         return;
     }
-    let Some(dialog) = app.save_dialog.take() else { return };
+    let Some(dialog) = app.save_dialog.take() else {
+        return;
+    };
     let format = dialog.format();
     let picked = rfd::FileDialog::new()
         .set_file_name(format!("{}.{}", dialog.stem, format.extension()))
@@ -589,15 +700,23 @@ fn save_dialog(app: &mut RustyApp, ctx: &egui::Context) {
 pub fn complete_save(app: &mut RustyApp, target: SaveTarget, path: &Path, format: SaveFormat) {
     match target {
         SaveTarget::Tab { uid, close_after } => {
-            let Some(index) = tab_index(app, uid) else { return };
+            let Some(index) = tab_index(app, uid) else {
+                return;
+            };
             if write_tab(app, index, path, format) && close_after {
                 app.close_tab(index);
             }
         }
-        SaveTarget::Element { bytes, private, .. } => match save_element(&bytes, path, &format, private) {
-            Ok(()) => app.toast(format!("Saved {}", file_name(path))),
-            Err(e) => app.toast(format!("Couldn't save {}: {}.", file_name(path), error_text(&e))),
-        },
+        SaveTarget::Element { bytes, private, .. } => {
+            match save_element(&bytes, path, &format, private) {
+                Ok(()) => app.toast(format!("Saved {}", file_name(path))),
+                Err(e) => app.toast(format!(
+                    "Couldn't save {}: {}.",
+                    file_name(path),
+                    error_text(&e)
+                )),
+            }
+        }
     }
 }
 
@@ -625,7 +744,16 @@ mod tests {
         let path = NodePath(vec![0, 0]);
         app.tabs[0].selected = Some(path.clone());
         let g0 = app.tabs[0].doc_generation;
-        handle(&mut app, 0, NodeAction::Apply { path: path.clone(), tag: None, content: vec![0x01, 0x00] }, &ctx);
+        handle(
+            &mut app,
+            0,
+            NodeAction::Apply {
+                path: path.clone(),
+                tag: None,
+                content: vec![0x01, 0x00],
+            },
+            &ctx,
+        );
         assert_eq!(bytes(&app), vec![0x30, 4, 2, 2, 1, 0]);
         let g1 = app.tabs[0].doc_generation;
         assert!(g1 > g0);
@@ -642,7 +770,16 @@ mod tests {
     fn unchanged_value_is_not_an_edit() {
         let (mut app, ctx, _dir) = app();
         let g0 = app.tabs[0].doc_generation;
-        handle(&mut app, 0, NodeAction::Apply { path: NodePath(vec![0, 0]), tag: None, content: vec![0x01] }, &ctx);
+        handle(
+            &mut app,
+            0,
+            NodeAction::Apply {
+                path: NodePath(vec![0, 0]),
+                tag: None,
+                content: vec![0x01],
+            },
+            &ctx,
+        );
         assert_eq!(app.tabs[0].doc_generation, g0);
         assert!(!app.tabs[0].is_dirty());
     }
@@ -650,8 +787,21 @@ mod tests {
     #[test]
     fn apply_with_new_tag_retags() {
         let (mut app, ctx, _dir) = app();
-        let tag = Tag { class: asn1_core::tag::TagClass::Universal, constructed: false, number: 12 };
-        handle(&mut app, 0, NodeAction::Apply { path: NodePath(vec![0, 0]), tag: Some(tag), content: b"A".to_vec() }, &ctx);
+        let tag = Tag {
+            class: asn1_core::tag::TagClass::Universal,
+            constructed: false,
+            number: 12,
+        };
+        handle(
+            &mut app,
+            0,
+            NodeAction::Apply {
+                path: NodePath(vec![0, 0]),
+                tag: Some(tag),
+                content: b"A".to_vec(),
+            },
+            &ctx,
+        );
         assert_eq!(bytes(&app), vec![0x30, 3, 0x0C, 1, b'A']);
         assert_eq!(app.tabs[0].selected, Some(NodePath(vec![0, 0])));
     }
@@ -660,10 +810,21 @@ mod tests {
     fn edit_errors_toast() {
         let (mut app, ctx, _dir) = app();
         handle(&mut app, 0, NodeAction::Delete(NodePath(vec![0])), &ctx);
-        assert_eq!(app.toasts.last().unwrap().text, "Can't delete the only top-level element.");
+        assert_eq!(
+            app.toasts.last().unwrap().text,
+            "Can't delete the only top-level element."
+        );
         app.clipboard = Some(vec![0x02, 0x01]);
-        handle(&mut app, 0, NodeAction::Paste(Place::After, NodePath(vec![0, 0])), &ctx);
-        assert_eq!(app.toasts.last().unwrap().text, "The pasted data must be exactly one complete ASN.1 element.");
+        handle(
+            &mut app,
+            0,
+            NodeAction::Paste(Place::After, NodePath(vec![0, 0])),
+            &ctx,
+        );
+        assert_eq!(
+            app.toasts.last().unwrap().text,
+            "The pasted data must be exactly one complete ASN.1 element."
+        );
         assert_eq!(bytes(&app), GOOD);
     }
 
@@ -671,7 +832,12 @@ mod tests {
     fn delete_selects_the_neighbour_and_stale_paths_do_nothing() {
         let (mut app, ctx, _dir) = app();
         app.clipboard = Some(vec![0x05, 0x00]);
-        handle(&mut app, 0, NodeAction::Paste(Place::LastChild, NodePath(vec![0])), &ctx);
+        handle(
+            &mut app,
+            0,
+            NodeAction::Paste(Place::LastChild, NodePath(vec![0])),
+            &ctx,
+        );
         assert_eq!(bytes(&app), vec![0x30, 5, 2, 1, 1, 5, 0]);
         assert_eq!(app.tabs[0].selected, Some(NodePath(vec![0, 1])));
         handle(&mut app, 0, NodeAction::Delete(NodePath(vec![0, 1])), &ctx);
@@ -685,7 +851,12 @@ mod tests {
     fn cut_copies_then_deletes() {
         let (mut app, ctx, _dir) = app();
         app.clipboard = Some(vec![0x05, 0x00]);
-        handle(&mut app, 0, NodeAction::Paste(Place::After, NodePath(vec![0, 0])), &ctx);
+        handle(
+            &mut app,
+            0,
+            NodeAction::Paste(Place::After, NodePath(vec![0, 0])),
+            &ctx,
+        );
         handle(&mut app, 0, NodeAction::Cut(NodePath(vec![0, 0])), &ctx);
         assert_eq!(app.clipboard, Some(vec![0x02, 0x01, 0x01]));
         assert_eq!(bytes(&app), vec![0x30, 2, 5, 0]);
@@ -695,37 +866,76 @@ mod tests {
     fn save_writes_the_original_format_and_reports() {
         let (mut app, ctx, dir) = app();
         let path = dir.path().join("x.pem");
-        std::fs::write(&path, "-----BEGIN THING-----\nMAMCAQE=\n-----END THING-----\n").unwrap();
+        std::fs::write(
+            &path,
+            "-----BEGIN THING-----\nMAMCAQE=\n-----END THING-----\n",
+        )
+        .unwrap();
         app.open_path(&path);
-        handle(&mut app, 1, NodeAction::Apply { path: NodePath(vec![0, 0]), tag: None, content: vec![5] }, &ctx);
+        handle(
+            &mut app,
+            1,
+            NodeAction::Apply {
+                path: NodePath(vec![0, 0]),
+                tag: None,
+                content: vec![5],
+            },
+            &ctx,
+        );
         assert!(app.tabs[1].is_dirty());
         handle(&mut app, 1, NodeAction::Save, &ctx);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "-----BEGIN THING-----\nMAMCAQU=\n-----END THING-----\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "-----BEGIN THING-----\nMAMCAQU=\n-----END THING-----\n"
+        );
         assert!(!app.tabs[1].is_dirty());
         assert_eq!(app.toasts.last().unwrap().text, "Saved x.pem");
         // An untitled tab has nowhere to go: Save asks like Save As.
         handle(&mut app, 0, NodeAction::Save, &ctx);
         let uid = app.tabs[0].uid;
-        assert!(matches!(app.save_dialog, Some(SaveDialog { target: SaveTarget::Tab { uid: u, close_after: false }, .. }) if u == uid));
+        assert!(
+            matches!(app.save_dialog, Some(SaveDialog { target: SaveTarget::Tab { uid: u, close_after: false }, .. }) if u == uid)
+        );
     }
 
     #[test]
     fn save_failure_toasts_and_keeps_the_tab_dirty() {
         let (mut app, ctx, dir) = app();
-        handle(&mut app, 0, NodeAction::Apply { path: NodePath(vec![0, 0]), tag: None, content: vec![5] }, &ctx);
+        handle(
+            &mut app,
+            0,
+            NodeAction::Apply {
+                path: NodePath(vec![0, 0]),
+                tag: None,
+                content: vec![5],
+            },
+            &ctx,
+        );
         let missing = dir.path().join("gone/x.der");
         assert!(!write_tab(&mut app, 0, &missing, SaveFormat::Der));
         let text = &app.toasts.last().unwrap().text;
-        assert!(text.starts_with("Couldn't save x.der: ") && text.ends_with('.'), "{text}");
+        assert!(
+            text.starts_with("Couldn't save x.der: ") && text.ends_with('.'),
+            "{text}"
+        );
         assert!(app.tabs[0].is_dirty());
     }
 
     #[test]
     fn parse_nested_from_a_private_key_stays_private() {
         let (mut app, ctx, _dir) = app();
-        app.open_bytes("k".into(), vec![0x30, 0x06, 0x04, 0x04, 0x05, 0x00, 0x05, 0x00], None);
+        app.open_bytes(
+            "k".into(),
+            vec![0x30, 0x06, 0x04, 0x04, 0x05, 0x00, 0x05, 0x00],
+            None,
+        );
         app.tabs[1].pem_labels = vec!["PRIVATE KEY".into()];
-        handle(&mut app, 1, NodeAction::ParseNested(NodePath(vec![0, 0])), &ctx);
+        handle(
+            &mut app,
+            1,
+            NodeAction::ParseNested(NodePath(vec![0, 0])),
+            &ctx,
+        );
         assert_eq!(app.tabs.len(), 3);
         assert!(app.tabs[2].holds_private_key());
     }
@@ -734,7 +944,16 @@ mod tests {
     fn a_closed_tab_never_redirects_its_save_to_another_tab() {
         let (mut app, ctx, dir) = app();
         app.open_bytes("other".into(), vec![0x05, 0x00], None);
-        handle(&mut app, 0, NodeAction::Apply { path: NodePath(vec![0, 0]), tag: None, content: vec![5] }, &ctx);
+        handle(
+            &mut app,
+            0,
+            NodeAction::Apply {
+                path: NodePath(vec![0, 0]),
+                tag: None,
+                content: vec![5],
+            },
+            &ctx,
+        );
         handle(&mut app, 0, NodeAction::Save, &ctx);
         let target = app.save_dialog.take().unwrap().target;
         // The tab goes ("Don't save" on another prompt, say) and "other" moves into its place.
@@ -751,7 +970,16 @@ mod tests {
     fn close_prompt_follows_the_tab_not_its_position() {
         let (mut app, ctx, _dir) = app();
         app.open_bytes("other".into(), vec![0x05, 0x00], None);
-        handle(&mut app, 1, NodeAction::Apply { path: NodePath(vec![0]), tag: None, content: vec![] }, &ctx);
+        handle(
+            &mut app,
+            1,
+            NodeAction::Apply {
+                path: NodePath(vec![0]),
+                tag: None,
+                content: vec![],
+            },
+            &ctx,
+        );
         app.tabs[1].dirty_outside_history = true;
         request_close(&mut app, 1);
         assert_eq!(app.close_prompt, Some(app.tabs[1].uid));
@@ -765,20 +993,40 @@ mod tests {
         let (mut app, ctx, dir) = app();
         app.open_bytes("key".into(), vec![0x30, 0x03, 0x02, 0x01, 0x07], None);
         app.tabs[1].pem_labels = vec!["PRIVATE KEY".into()];
-        handle(&mut app, 1, NodeAction::CopyElement(NodePath(vec![0, 0])), &ctx);
+        handle(
+            &mut app,
+            1,
+            NodeAction::CopyElement(NodePath(vec![0, 0])),
+            &ctx,
+        );
         assert!(app.clipboard_private);
         assert!(!app.tabs[0].holds_private_key());
-        handle(&mut app, 0, NodeAction::Paste(Place::After, NodePath(vec![0, 0])), &ctx);
+        handle(
+            &mut app,
+            0,
+            NodeAction::Paste(Place::After, NodePath(vec![0, 0])),
+            &ctx,
+        );
         assert_eq!(bytes(&app), vec![0x30, 6, 2, 1, 1, 2, 1, 7]);
         assert!(app.tabs[0].holds_private_key());
         app.save_session_now();
         let stored = crate::state::load_session(dir.path());
         assert!(stored.iter().all(|t| t.unsaved_b64.is_none()), "{stored:?}");
         // Copies out of the pasted-into tab stay private; copies from a plain tab don't.
-        handle(&mut app, 0, NodeAction::CopyElement(NodePath(vec![0, 0])), &ctx);
+        handle(
+            &mut app,
+            0,
+            NodeAction::CopyElement(NodePath(vec![0, 0])),
+            &ctx,
+        );
         assert!(app.clipboard_private);
         app.open_bytes("plain".into(), GOOD.to_vec(), None);
-        handle(&mut app, 2, NodeAction::CopyElement(NodePath(vec![0, 0])), &ctx);
+        handle(
+            &mut app,
+            2,
+            NodeAction::CopyElement(NodePath(vec![0, 0])),
+            &ctx,
+        );
         assert!(!app.clipboard_private);
     }
 
@@ -804,14 +1052,20 @@ mod tests {
         let (mut app, ctx, _dir) = app();
         app.clipboard = Some(vec![0x05, 0x00]);
         handle(&mut app, 0, NodeAction::Cut(NodePath(vec![0])), &ctx);
-        assert_eq!(app.toasts.last().unwrap().text, "Can't delete the only top-level element.");
+        assert_eq!(
+            app.toasts.last().unwrap().text,
+            "Can't delete the only top-level element."
+        );
         assert_eq!(app.clipboard, Some(vec![0x05, 0x00]));
         assert_eq!(bytes(&app), GOOD);
     }
 
     #[test]
     fn io_errors_read_as_sentences() {
-        let e = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied (os error 13)");
+        let e = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Permission denied (os error 13)",
+        );
         assert_eq!(error_text(&e), "permission denied (os error 13)");
         let e = std::io::Error::other("PEM block too long.");
         assert_eq!(error_text(&e), "PEM block too long");

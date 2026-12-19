@@ -68,17 +68,32 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut OidState) {
         st.error = None;
     }
     ui.horizontal(|ui| {
-        let search = TextEdit::singleline(&mut st.query).hint_text("Search OIDs or names").desired_width(320.0);
+        let search = TextEdit::singleline(&mut st.query)
+            .hint_text("Search OIDs or names")
+            .desired_width(320.0);
         ui.add(search).accessible_name("Search OIDs");
     });
     if let Some((oid, name)) = st.adding.clone() {
         let (mut oid, mut name) = (oid, name);
         let (mut go, mut cancel) = (false, false);
         ui.horizontal(|ui| {
-            let a = ui.add(TextEdit::singleline(&mut oid).hint_text("1.2.3.4").desired_width(200.0)).accessible_name("New OID");
-            let b = ui.add(TextEdit::singleline(&mut name).hint_text("Name").desired_width(240.0)).accessible_name("New OID name");
+            let a = ui
+                .add(
+                    TextEdit::singleline(&mut oid)
+                        .hint_text("1.2.3.4")
+                        .desired_width(200.0),
+                )
+                .accessible_name("New OID");
+            let b = ui
+                .add(
+                    TextEdit::singleline(&mut name)
+                        .hint_text("Name")
+                        .desired_width(240.0),
+                )
+                .accessible_name("New OID name");
             go = ui.button("Add").clicked()
-                || ((a.lost_focus() || b.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                || ((a.lost_focus() || b.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             cancel = ui.button("Cancel").clicked();
         });
         if go && add(app, st, &oid, &name) {
@@ -116,36 +131,48 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut OidState) {
     let mut cancel_edit = false;
     let row_height = 26.0;
     let rows = std::mem::take(&mut st.rows);
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_height, rows.len(), |ui, range| {
-        for (oid, name, source) in &rows[range] {
-            ui.horizontal(|ui| {
-                ui.add_sized([210.0, row_height], Label::new(RichText::new(oid).monospace()).truncate());
-                let editing = st.editing.as_mut().filter(|(o, _)| o == oid);
-                if let Some((_, text)) = editing {
-                    let edit = ui.add_sized([300.0, 22.0], TextEdit::singleline(text)).accessible_name("OID name");
-                    commit |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    badge(ui, *source);
-                    commit |= ui.button("Save").clicked();
-                    cancel_edit |= ui.button("Cancel").clicked();
-                } else {
-                    ui.add_sized([300.0, row_height], Label::new(name).truncate());
-                    badge(ui, *source);
-                    if *source == OidSource::User {
-                        let tool = |ui: &mut Ui, icon: &str, alt: String| {
-                            let image = Image::new(icons::ui(ui.ctx(), icon)).fit_to_exact_size(vec2(14.0, 14.0)).alt_text(alt.clone());
-                            ui.add(Button::image(image).frame(false)).on_hover_text(alt).clicked()
-                        };
-                        if tool(ui, "edit", format!("Edit {oid}")) {
-                            start_edit = Some((oid.clone(), name.clone()));
-                        }
-                        if tool(ui, "delete", format!("Delete {oid}")) {
-                            delete = Some(oid.clone());
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, rows.len(), |ui, range| {
+            for (oid, name, source) in &rows[range] {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [210.0, row_height],
+                        Label::new(RichText::new(oid).monospace()).truncate(),
+                    );
+                    let editing = st.editing.as_mut().filter(|(o, _)| o == oid);
+                    if let Some((_, text)) = editing {
+                        let edit = ui
+                            .add_sized([300.0, 22.0], TextEdit::singleline(text))
+                            .accessible_name("OID name");
+                        commit |=
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        badge(ui, *source);
+                        commit |= ui.button("Save").clicked();
+                        cancel_edit |= ui.button("Cancel").clicked();
+                    } else {
+                        ui.add_sized([300.0, row_height], Label::new(name).truncate());
+                        badge(ui, *source);
+                        if *source == OidSource::User {
+                            let tool = |ui: &mut Ui, icon: &str, alt: String| {
+                                let image = Image::new(icons::ui(ui.ctx(), icon))
+                                    .fit_to_exact_size(vec2(14.0, 14.0))
+                                    .alt_text(alt.clone());
+                                ui.add(Button::image(image).frame(false))
+                                    .on_hover_text(alt)
+                                    .clicked()
+                            };
+                            if tool(ui, "edit", format!("Edit {oid}")) {
+                                start_edit = Some((oid.clone(), name.clone()));
+                            }
+                            if tool(ui, "delete", format!("Delete {oid}")) {
+                                delete = Some(oid.clone());
+                            }
                         }
                     }
-                }
-            });
-        }
-    });
+                });
+            }
+        });
     st.rows = rows;
     if let Some(entry) = start_edit {
         st.editing = Some(entry);

@@ -20,8 +20,18 @@ pub struct Command {
     pub shortcut: Option<KeyboardShortcut>,
 }
 
-const fn cmd(id: &'static str, label: &'static str, icon: &'static str, shortcut: Option<KeyboardShortcut>) -> Command {
-    Command { id, label, icon, shortcut }
+const fn cmd(
+    id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    shortcut: Option<KeyboardShortcut>,
+) -> Command {
+    Command {
+        id,
+        label,
+        icon,
+        shortcut,
+    }
 }
 
 const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> {
@@ -29,7 +39,11 @@ const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> {
 }
 
 const CMD: Modifiers = Modifiers::COMMAND;
-const CMD_SHIFT: Modifiers = Modifiers { command: true, shift: true, ..Modifiers::NONE };
+const CMD_SHIFT: Modifiers = Modifiers {
+    command: true,
+    shift: true,
+    ..Modifiers::NONE
+};
 
 static COMMANDS: [Command; 20] = [
     cmd("open", "Open file", "open", key(CMD, Key::O)),
@@ -40,7 +54,12 @@ static COMMANDS: [Command; 20] = [
     cmd("redo", "Redo", "redo", key(CMD_SHIFT, Key::Z)),
     cmd("find", "Find", "search", key(CMD, Key::F)),
     cmd("palette", "Command palette", "command", key(CMD, Key::K)),
-    cmd("paste-text", "Paste text as new document", "paste", key(CMD_SHIFT, Key::V)),
+    cmd(
+        "paste-text",
+        "Paste text as new document",
+        "paste",
+        key(CMD_SHIFT, Key::V),
+    ),
     cmd("toggle-theme", "Toggle theme", "theme-dark", None),
     cmd("expand-all", "Expand all", "expand-all", None),
     cmd("collapse-all", "Collapse all", "collapse-all", None),
@@ -62,7 +81,11 @@ pub fn all() -> &'static [Command] {
 /// 0 for a label that starts with the query, 1 when a word does, 2 for any other subsequence match.
 fn rank(label: &str, query: &str) -> Option<u8> {
     let label = label.to_lowercase();
-    let query: Vec<char> = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    let query: Vec<char> = query
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     if query.is_empty() {
         return Some(0);
     }
@@ -85,8 +108,10 @@ fn rank(label: &str, query: &str) -> Option<u8> {
 
 /// Commands whose label contains the query as a case-insensitive subsequence, best matches first.
 pub fn filter(query: &str) -> Vec<&'static Command> {
-    let mut hits: Vec<(u8, &'static Command)> =
-        COMMANDS.iter().filter_map(|c| rank(c.label, query).map(|r| (r, c))).collect();
+    let mut hits: Vec<(u8, &'static Command)> = COMMANDS
+        .iter()
+        .filter_map(|c| rank(c.label, query).map(|r| (r, c)))
+        .collect();
     hits.sort_by_key(|(r, _)| *r); // stable: ties keep registry order
     hits.into_iter().map(|(_, c)| c).collect()
 }
@@ -111,7 +136,10 @@ pub fn enabled(app: &RustyApp, id: &str) -> bool {
 
 /// Commands that act on the open document, so a shortcut only runs them while the workbench shows.
 fn acts_on_document(id: &str) -> bool {
-    matches!(id, "save" | "save-as" | "close-tab" | "undo" | "redo" | "find" | "expand-all" | "collapse-all")
+    matches!(
+        id,
+        "save" | "save-as" | "close-tab" | "undo" | "redo" | "find" | "expand-all" | "collapse-all"
+    )
 }
 
 /// Run a command; does nothing when it is disabled or unknown.
@@ -138,7 +166,11 @@ pub fn run(app: &mut RustyApp, id: &str) {
         "palette" => app.palette = Some(PaletteState::default()),
         "paste-text" => paste_text(app),
         "toggle-theme" => {
-            let next = if ctx.global_style().visuals.dark_mode { ThemePref::Light } else { ThemePref::Dark };
+            let next = if ctx.global_style().visuals.dark_mode {
+                ThemePref::Light
+            } else {
+                ThemePref::Dark
+            };
             app.set_theme(&ctx, next);
         }
         "expand-all" | "collapse-all" => {
@@ -190,7 +222,9 @@ pub fn handle_shortcuts(app: &mut RustyApp, ctx: &egui::Context) {
     let mut order: Vec<&Command> = all().iter().filter(|c| c.shortcut.is_some()).collect();
     order.sort_by_key(|c| !c.shortcut.is_some_and(|s| s.modifiers.shift));
     for command in order {
-        let Some(shortcut) = command.shortcut else { continue };
+        let Some(shortcut) = command.shortcut else {
+            continue;
+        };
         // A focused text field keeps its own undo and redo: leave the event unconsumed for it.
         if matches!(command.id, "undo" | "redo") && ctx.egui_wants_keyboard_input() {
             continue;
@@ -221,7 +255,9 @@ fn snap(state: &mut PaletteState, ok: &[bool]) {
 
 /// Draw the command palette while it is open.
 pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
-    let Some(mut state) = app.palette.take() else { return };
+    let Some(mut state) = app.palette.take() else {
+        return;
+    };
     let down = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
     let up = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
     let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -231,10 +267,16 @@ pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
     snap(&mut state, &ok);
     let n = results.len();
     if down && ok.iter().any(|&e| e) {
-        state.selected = (1..=n).map(|d| (state.selected + d) % n).find(|&i| ok[i]).unwrap_or(state.selected);
+        state.selected = (1..=n)
+            .map(|d| (state.selected + d) % n)
+            .find(|&i| ok[i])
+            .unwrap_or(state.selected);
     }
     if up && ok.iter().any(|&e| e) {
-        state.selected = (1..=n).map(|d| (state.selected + n - d) % n).find(|&i| ok[i]).unwrap_or(state.selected);
+        state.selected = (1..=n)
+            .map(|d| (state.selected + n - d) % n)
+            .find(|&i| ok[i])
+            .unwrap_or(state.selected);
     }
 
     let mut chosen = None;
@@ -250,7 +292,10 @@ pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
                 ui.set_width(PALETTE_WIDTH);
                 let before = state.query.clone();
                 let field = ui
-                    .add_sized(vec2(PALETTE_WIDTH, 28.0), egui::TextEdit::singleline(&mut state.query).hint_text("Type a command"))
+                    .add_sized(
+                        vec2(PALETTE_WIDTH, 28.0),
+                        egui::TextEdit::singleline(&mut state.query).hint_text("Type a command"),
+                    )
                     .accessible_name("Type a command");
                 if !ui.memory(|m| m.has_focus(field.id)) {
                     field.request_focus();
@@ -267,7 +312,8 @@ pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
                 }
                 for (i, command) in shown.into_iter().enumerate() {
                     let on = enabled(app, command.id);
-                    let icon = Image::new(icons::ui(ui.ctx(), command.icon)).fit_to_exact_size(vec2(16.0, 16.0));
+                    let icon = Image::new(icons::ui(ui.ctx(), command.icon))
+                        .fit_to_exact_size(vec2(16.0, 16.0));
                     let mut button = Button::new((icon, command.label, Atom::grow()))
                         .selected(i == state.selected)
                         .frame_when_inactive(i == state.selected)
@@ -282,7 +328,9 @@ pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
             });
         });
     let outside = ctx.input(|i| i.pointer.primary_pressed())
-        && ctx.pointer_interact_pos().is_some_and(|p| !area.response.rect.contains(p));
+        && ctx
+            .pointer_interact_pos()
+            .is_some_and(|p| !area.response.rect.contains(p));
     if !outside {
         app.palette = Some(state);
     }

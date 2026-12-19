@@ -1,9 +1,9 @@
 //! Tree search over node names, previews and dotted OIDs.
 
-use crate::oid::{decode_oid, OidRegistry};
+use crate::oid::{OidRegistry, decode_oid};
 use crate::tag::NodeFamily;
 use crate::tree::{NodeId, Tree};
-use crate::value::{preview, ViewOptions};
+use crate::value::{ViewOptions, preview};
 
 /// Pre-order ids whose display name, preview or dotted OID contains `query`
 /// (case-insensitive). An empty query matches nothing.
@@ -24,7 +24,10 @@ pub fn find(
             if node.tag.display_name().to_lowercase().contains(&q) {
                 return true;
             }
-            if preview(tree, bytes, id, oids, opts).to_lowercase().contains(&q) {
+            if preview(tree, bytes, id, oids, opts)
+                .to_lowercase()
+                .contains(&q)
+            {
                 return true;
             }
             if node.family() == NodeFamily::Oid && node.error.is_none() && node.tag.number == 6 {
@@ -54,7 +57,10 @@ mod tests {
     fn search_finds_oid_by_name() {
         let o = OidRegistry::builtin();
         let (b, t) = tree("30 05 06 03 55 04 03");
-        assert_eq!(find(&t, &b, &o, &ViewOptions::default(), "COMMONname"), vec![1]);
+        assert_eq!(
+            find(&t, &b, &o, &ViewOptions::default(), "COMMONname"),
+            vec![1]
+        );
     }
 
     #[test]

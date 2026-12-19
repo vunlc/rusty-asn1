@@ -72,11 +72,14 @@ pub fn lex(text: &str) -> Result<Vec<Token>, SchemaError> {
                 }
                 Tok::Number(c[s..i].iter().collect())
             }
-            _ if ch.is_ascii_alphabetic() || (ch == '&' && at(i + 1).is_some_and(|d| d.is_ascii_alphabetic())) => {
+            _ if ch.is_ascii_alphabetic()
+                || (ch == '&' && at(i + 1).is_some_and(|d| d.is_ascii_alphabetic())) =>
+            {
                 let s = i;
                 i += 1;
                 while let Some(d) = at(i) {
-                    let hyphen_inside = d == '-' && at(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
+                    let hyphen_inside =
+                        d == '-' && at(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
                     if d.is_ascii_alphanumeric() || d == '_' || hyphen_inside {
                         i += 1;
                     } else {
@@ -106,7 +109,10 @@ pub fn lex(text: &str) -> Result<Vec<Token>, SchemaError> {
                 loop {
                     match at(i) {
                         None => {
-                            return Err(SchemaError { line: start_line, message: "unterminated string".into() });
+                            return Err(SchemaError {
+                                line: start_line,
+                                message: "unterminated string".into(),
+                            });
                         }
                         Some(q) if q == ch => {
                             // A doubled `""` is an escaped quote.
@@ -143,7 +149,10 @@ pub fn lex(text: &str) -> Result<Vec<Token>, SchemaError> {
                 }
             }
         };
-        out.push(Token { tok, line: start_line });
+        out.push(Token {
+            tok,
+            line: start_line,
+        });
     }
     Ok(out)
 }

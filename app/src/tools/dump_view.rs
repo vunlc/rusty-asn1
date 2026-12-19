@@ -36,7 +36,11 @@ impl DumpCache {
 
 fn line_starts(text: &str) -> Vec<usize> {
     let mut starts = vec![0];
-    starts.extend(text.match_indices('\n').map(|(i, _)| i + 1).filter(|&i| i < text.len()));
+    starts.extend(
+        text.match_indices('\n')
+            .map(|(i, _)| i + 1)
+            .filter(|&i| i < text.len()),
+    );
     if text.is_empty() {
         starts.clear();
     }
@@ -67,12 +71,22 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut DumpState) {
     });
     let key = (key.0, key.1, st.format);
     if st.cache.as_ref().is_none_or(|c| c.key != key) {
-        let Some(doc) = app.active.and_then(|i| app.tabs.get(i)).and_then(|t| t.doc.as_ref()) else { return };
+        let Some(doc) = app
+            .active
+            .and_then(|i| app.tabs.get(i))
+            .and_then(|t| t.doc.as_ref())
+        else {
+            return;
+        };
         let text = match st.format {
             DumpFormat::OpenSsl => dump_openssl(doc.tree(), doc.bytes(), &app.oids),
             DumpFormat::Certutil => dump_certutil(doc.tree(), doc.bytes(), &app.oids),
         };
-        st.cache = Some(DumpCache { key, lines: line_starts(&text), text });
+        st.cache = Some(DumpCache {
+            key,
+            lines: line_starts(&text),
+            text,
+        });
     }
     let Some(cache) = &st.cache else { return };
     if copy {
@@ -83,18 +97,27 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut DumpState) {
         save_dump(app, &cache.text);
     }
     let row_height = ui.text_style_height(&TextStyle::Monospace);
-    egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row_height, cache.lines.len(), |ui, rows| {
-        for i in rows {
-            ui.add(egui::Label::new(RichText::new(cache.line(i)).monospace()).extend());
-        }
-    });
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, cache.lines.len(), |ui, rows| {
+            for i in rows {
+                ui.add(egui::Label::new(RichText::new(cache.line(i)).monospace()).extend());
+            }
+        });
 }
 
 fn save_dump(app: &mut RustyApp, text: &str) {
-    let Some(tab) = app.active.and_then(|i| app.tabs.get(i)) else { return };
-    let stem = std::path::Path::new(&tab.name).file_stem().map_or_else(|| "dump".to_owned(), |s| s.to_string_lossy().into_owned());
+    let Some(tab) = app.active.and_then(|i| app.tabs.get(i)) else {
+        return;
+    };
+    let stem = std::path::Path::new(&tab.name)
+        .file_stem()
+        .map_or_else(|| "dump".to_owned(), |s| s.to_string_lossy().into_owned());
     let private = tab.holds_private_key();
-    let Some(path) = rfd::FileDialog::new().add_filter("Text", &["txt"]).set_file_name(format!("{stem}.txt")).save_file()
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("Text", &["txt"])
+        .set_file_name(format!("{stem}.txt"))
+        .save_file()
     else {
         return;
     };

@@ -36,8 +36,10 @@ samples! {
     "X509_CRL.crl",
 }
 
-const ASN1_EXTENSIONS: &[&str] =
-    &["der", "cer", "crt", "pem", "p7b", "p7c", "p12", "pfx", "csr", "req", "crl", "key", "pub", "txt"];
+const ASN1_EXTENSIONS: &[&str] = &[
+    "der", "cer", "crt", "pem", "p7b", "p7c", "p12", "pfx", "csr", "req", "crl", "key", "pub",
+    "txt",
+];
 
 /// Ask for a file with the system dialog and open it.
 pub fn open_dialog(app: &mut RustyApp) {
@@ -59,7 +61,10 @@ pub fn handle_dropped(app: &mut RustyApp, ctx: &egui::Context) {
             app.open_path(path);
             continue;
         }
-        let name = path.file_name().map_or_else(|| "Dropped file".to_owned(), |n| n.to_string_lossy().into_owned());
+        let name = path.file_name().map_or_else(
+            || "Dropped file".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         match file.bytes() {
             Ok(bytes) => app.open_bytes(name, bytes, None),
             Err(e) => app.toast(format!("Couldn't open {name}: {e}.")),
@@ -70,13 +75,15 @@ pub fn handle_dropped(app: &mut RustyApp, ctx: &egui::Context) {
 /// A button that opens a menu listing the samples; opens the one chosen.
 pub fn samples_menu(app: &mut RustyApp, ui: &mut Ui, button: Button<'_>) {
     let mut chosen = None;
-    let (response, _) = MenuButton::from_button(button).config(MenuConfig::new()).ui(ui, |ui| {
-        for (i, (name, _)) in SAMPLES.iter().enumerate() {
-            if ui.button(*name).clicked() {
-                chosen = Some(i);
+    let (response, _) = MenuButton::from_button(button)
+        .config(MenuConfig::new())
+        .ui(ui, |ui| {
+            for (i, (name, _)) in SAMPLES.iter().enumerate() {
+                if ui.button(*name).clicked() {
+                    chosen = Some(i);
+                }
             }
-        }
-    });
+        });
     response.on_hover_text("Samples");
     if let Some(i) = chosen {
         let (name, bytes) = SAMPLES[i];
@@ -85,7 +92,10 @@ pub fn samples_menu(app: &mut RustyApp, ui: &mut Ui, button: Button<'_>) {
 }
 
 fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// Open a recent file; if it has gone, say so and forget it.
@@ -93,7 +103,11 @@ fn open_recent(app: &mut RustyApp, path: PathBuf) {
     if path.is_file() {
         app.open_path(&path);
     } else {
-        app.toast(format!("\"{}\" is no longer at {}.", file_name(&path), path.display()));
+        app.toast(format!(
+            "\"{}\" is no longer at {}.",
+            file_name(&path),
+            path.display()
+        ));
         app.settings.recent.retain(|p| *p != path);
         app.save_settings();
     }
@@ -109,7 +123,11 @@ pub fn recent_list(app: &mut RustyApp, ui: &mut Ui) {
     let mut chosen = None;
     for path in &app.settings.recent {
         let button = Button::new(file_name(path)).frame(false);
-        if ui.add(button).on_hover_text(path.display().to_string()).clicked() {
+        if ui
+            .add(button)
+            .on_hover_text(path.display().to_string())
+            .clicked()
+        {
             chosen = Some(path.clone());
         }
     }

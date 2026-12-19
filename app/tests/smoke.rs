@@ -38,15 +38,25 @@ fn milestone_smoke() {
 
     // 1. Open each embedded sample: no panic, and a tree for each.
     let samples = std::path::Path::new("../assets/samples");
-    let mut names: Vec<_> = std::fs::read_dir(samples).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut names: Vec<_> = std::fs::read_dir(samples)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
     names.sort();
     assert!(names.len() >= 19, "samples are missing");
     for path in &names {
         h.state_mut().open_path(path);
         h.run();
         let tab = h.state().tabs.last().unwrap();
-        let doc = tab.doc.as_ref().unwrap_or_else(|| panic!("{} did not open as a tree", path.display()));
-        assert!(doc.tree().count() > 0, "{} has an empty tree", path.display());
+        let doc = tab
+            .doc
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} did not open as a tree", path.display()));
+        assert!(
+            doc.tree().count() > 0,
+            "{} has an empty tree",
+            path.display()
+        );
     }
     let opened = h.state().tabs.len();
     assert_eq!(opened, names.len());
@@ -63,18 +73,24 @@ fn milestone_smoke() {
     assert_eq!(h.state().tabs.len(), 1);
     assert_eq!(h.state().tabs[0].name, "Pasted text");
     assert_eq!(h.state().tabs[0].input_text, cert_text);
-    assert!(h.state().tabs[0].doc.is_some(), "the pasted certificate should parse");
+    assert!(
+        h.state().tabs[0].doc.is_some(),
+        "the pasted certificate should parse"
+    );
     h.state_mut().close_tab(0);
 
     // 3. Edit an extension value through the details editor; lengths and bytes change.
     let original = std::fs::read(samples.join("Test_MultiBytesTag.crt")).unwrap();
-    h.state_mut().open_bytes("cert.crt".into(), original.clone(), None);
+    h.state_mut()
+        .open_bytes("cert.crt".into(), original.clone(), None);
     h.run();
     let before = bytes_of(&h, 0);
     // The keyUsage extension's extnValue OCTET STRING (03 02 07 80) starts at offset 442.
     let value_node = {
         let tree = h.state().tabs[0].doc.as_ref().unwrap().tree();
-        tree.preorder().find(|&id| tree.node(id).start == 442 && tree.node(id).tag.number == 4).expect("keyUsage value")
+        tree.preorder()
+            .find(|&id| tree.node(id).start == 442 && tree.node(id).tag.number == 4)
+            .expect("keyUsage value")
     };
     let lens_before = ancestors_lens(&h, 0, value_node);
     assert!(!lens_before.is_empty());
@@ -96,7 +112,10 @@ fn milestone_smoke() {
     let lens_after = ancestors_lens(&h, 0, value_node);
     assert_eq!(lens_after.len(), lens_before.len());
     for (a, b) in lens_after.iter().zip(&lens_before) {
-        assert!(a > b, "every ancestor's len should grow: {lens_after:?} vs {lens_before:?}");
+        assert!(
+            a > b,
+            "every ancestor's len should grow: {lens_after:?} vs {lens_before:?}"
+        );
     }
     assert!(h.state().tabs[0].is_dirty());
 
@@ -111,22 +130,39 @@ fn milestone_smoke() {
 
     // 5. Save as PEM to a temporary folder and reopen the file.
     let pem_path = scratch.path().join("edited.pem");
-    save_tab(&mut h.state_mut().tabs[0], &pem_path, SaveFormat::Pem("CERTIFICATE".into())).unwrap();
-    assert!(std::fs::read_to_string(&pem_path).unwrap().starts_with("-----BEGIN CERTIFICATE-----"));
+    save_tab(
+        &mut h.state_mut().tabs[0],
+        &pem_path,
+        SaveFormat::Pem("CERTIFICATE".into()),
+    )
+    .unwrap();
+    assert!(
+        std::fs::read_to_string(&pem_path)
+            .unwrap()
+            .starts_with("-----BEGIN CERTIFICATE-----")
+    );
     h.state_mut().open_path(&pem_path);
     h.run();
     assert_eq!(h.state().tabs.len(), 2);
-    assert_eq!(bytes_of(&h, 1), edited, "the reopened PEM holds the edited bytes");
+    assert_eq!(
+        bytes_of(&h, 1),
+        edited,
+        "the reopened PEM holds the edited bytes"
+    );
     h.state_mut().close_tab(1);
 
     // 6. Compare the edited version with the original.
-    h.state_mut().open_bytes("original.crt".into(), original, None);
+    h.state_mut()
+        .open_bytes("original.crt".into(), original, None);
     h.run();
     h.state_mut().screen = Screen::Tool(ToolKind::Compare);
     h.run();
     assert!(h.query_by_label("No differences").is_none());
     assert!(
-        h.query_by_label("1 difference").is_some() || h.query_all_by_label_contains(" differences").next().is_some(),
+        h.query_by_label("1 difference").is_some()
+            || h.query_all_by_label_contains(" differences")
+                .next()
+                .is_some(),
         "the compare tool should report differences"
     );
     h.state_mut().screen = Screen::Workbench;
@@ -154,13 +190,19 @@ fn milestone_smoke() {
 
     // 8. Toggle the theme.
     let dark = h.ctx.global_style().visuals.dark_mode;
-    h.get_by_label(if dark { "Light mode" } else { "Dark mode" }).click();
+    h.get_by_label(if dark { "Light mode" } else { "Dark mode" })
+        .click();
     h.run();
     assert_ne!(h.ctx.global_style().visuals.dark_mode, dark);
 
     // 9. Quit with an unsaved tab, relaunch on the same config folder, and find it again.
     // Tab 0 was saved in step 5, so change it again to leave it unsaved.
-    h.state_mut().tabs[0].doc.as_mut().unwrap().set_content(value_node, vec![0x03, 0x02, 0x05, 0xA0]).unwrap();
+    h.state_mut().tabs[0]
+        .doc
+        .as_mut()
+        .unwrap()
+        .set_content(value_node, vec![0x03, 0x02, 0x05, 0xA0])
+        .unwrap();
     h.run();
     let unsaved = bytes_of(&h, 0);
     assert!(h.state().tabs[0].is_dirty());
@@ -170,6 +212,9 @@ fn milestone_smoke() {
     assert_eq!(restored.tabs.len(), 2);
     assert_eq!(restored.tabs[0].name, "edited.pem");
     assert!(restored.tabs[0].is_dirty());
-    assert_eq!(restored.tabs[0].doc.as_ref().unwrap().bytes(), unsaved.as_slice());
+    assert_eq!(
+        restored.tabs[0].doc.as_ref().unwrap().bytes(),
+        unsaved.as_slice()
+    );
     assert_eq!(restored.oids.name("1.2.3.4"), Some("smoke test oid"));
 }

@@ -1,7 +1,7 @@
 use base64ct::{Base64, Encoding};
 use thiserror::Error;
 
-use crate::input::{decode_base64, decode_hex, decode_pem, MAX_INPUT_BYTES};
+use crate::input::{MAX_INPUT_BYTES, decode_base64, decode_hex, decode_pem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextEncoding {
@@ -49,7 +49,12 @@ pub fn encode_as(bytes: &[u8], fmt: &BinaryFormat) -> Result<String, ConvertErro
         BinaryFormat::Hex => hex::encode_upper(bytes),
         BinaryFormat::HexSpaced => bytes
             .chunks(16)
-            .map(|line| line.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "))
+            .map(|line| {
+                line.iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
             .collect::<Vec<_>>()
             .join("\n"),
         BinaryFormat::Base64 => Base64::encode_string(bytes),
@@ -78,8 +83,16 @@ fn encode_text(bytes: &[u8], enc: TextEncoding) -> Result<String, ConvertError> 
                 return Err(not_text());
             }
             let units: Vec<u16> = bytes
-                .as_chunks::<2>().0.iter()
-                .map(|p| if enc == TextEncoding::Utf16Le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) })
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| {
+                    if enc == TextEncoding::Utf16Le {
+                        u16::from_le_bytes([p[0], p[1]])
+                    } else {
+                        u16::from_be_bytes([p[0], p[1]])
+                    }
+                })
                 .collect();
             String::from_utf16(&units).map_err(|_| not_text())
         }
@@ -110,7 +123,9 @@ pub fn decode_from(text: &str, fmt: &BinaryFormat) -> Result<Vec<u8>, ConvertErr
                 let after = i + END.len();
                 text[after..].find("-----").map(|j| &text[..after + j + 5])
             });
-            decode_pem(first.unwrap_or(text)).map(|d| d.bytes).map_err(|_| ConvertError::Invalid("PEM"))
+            decode_pem(first.unwrap_or(text))
+                .map(|d| d.bytes)
+                .map_err(|_| ConvertError::Invalid("PEM"))
         }
         BinaryFormat::Text(enc) => match enc {
             TextEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
@@ -118,7 +133,9 @@ pub fn decode_from(text: &str, fmt: &BinaryFormat) -> Result<Vec<u8>, ConvertErr
             TextEncoding::Utf16Be => Ok(text.encode_utf16().flat_map(u16::to_be_bytes).collect()),
             TextEncoding::Latin1 => text
                 .chars()
-                .map(|c| u8::try_from(u32::from(c)).map_err(|_| ConvertError::Invalid("Latin-1 text")))
+                .map(|c| {
+                    u8::try_from(u32::from(c)).map_err(|_| ConvertError::Invalid("Latin-1 text"))
+                })
                 .collect(),
         },
     }
@@ -139,47 +156,93 @@ mod tests {
         ]
     }
 
-    #[test] fn hex_spaced_wraps_at_16() {
+    #[test]
+    fn hex_spaced_wraps_at_16() {
         let s = encode_as(&[0u8; 17], &BinaryFormat::HexSpaced).unwrap();
         assert_eq!(s, format!("{}\n00", ["00"; 16].join(" ")));
     }
-    #[test] fn pem_roundtrip() {
-        let pem = encode_as(&[0x30, 3, 2, 1, 1], &BinaryFormat::Pem("CERTIFICATE".into())).unwrap();
-        assert_eq!(pem, "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n");
-        assert_eq!(decode_from(&pem, &BinaryFormat::Pem("CERTIFICATE".into())).unwrap(), vec![0x30, 3, 2, 1, 1]);
+    #[test]
+    fn pem_roundtrip() {
+        let pem = encode_as(
+            &[0x30, 3, 2, 1, 1],
+            &BinaryFormat::Pem("CERTIFICATE".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            pem,
+            "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n"
+        );
+        assert_eq!(
+            decode_from(&pem, &BinaryFormat::Pem("CERTIFICATE".into())).unwrap(),
+            vec![0x30, 3, 2, 1, 1]
+        );
     }
-    #[test] fn utf16_text() {
-        assert_eq!(decode_from("hi", &BinaryFormat::Text(TextEncoding::Utf16Be)).unwrap(), vec![0, b'h', 0, b'i']);
+    #[test]
+    fn utf16_text() {
+        assert_eq!(
+            decode_from("hi", &BinaryFormat::Text(TextEncoding::Utf16Be)).unwrap(),
+            vec![0, b'h', 0, b'i']
+        );
     }
-    #[test] fn hex_is_uppercase_unseparated() {
-        assert_eq!(encode_as(&[0xab, 0x01], &BinaryFormat::Hex).unwrap(), "AB01");
-        assert_eq!(encode_as(&[0xab, 0x01], &BinaryFormat::HexSpaced).unwrap(), "AB 01");
+    #[test]
+    fn hex_is_uppercase_unseparated() {
+        assert_eq!(
+            encode_as(&[0xab, 0x01], &BinaryFormat::Hex).unwrap(),
+            "AB01"
+        );
+        assert_eq!(
+            encode_as(&[0xab, 0x01], &BinaryFormat::HexSpaced).unwrap(),
+            "AB 01"
+        );
     }
-    #[test] fn roundtrip_every_format() {
+    #[test]
+    fn roundtrip_every_format() {
         let all: Vec<u8> = (0..=255u8).collect();
         let samples: Vec<&[u8]> = vec![&[], &[0], &[0x30, 3, 2, 1, 1], &all];
         for fmt in all_formats() {
             for s in &samples {
-                if s.is_empty() && matches!(fmt, BinaryFormat::Pem(_)) { continue; }
+                if s.is_empty() && matches!(fmt, BinaryFormat::Pem(_)) {
+                    continue;
+                }
                 let text = encode_as(s, &fmt).unwrap();
                 assert_eq!(decode_from(&text, &fmt).unwrap(), *s, "{fmt:?}");
             }
         }
-        for enc in [TextEncoding::Utf8, TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+        for enc in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
             let fmt = BinaryFormat::Text(enc);
             let bytes = decode_from("héllo \u{1F600}", &fmt).unwrap();
-            assert_eq!(decode_from(&encode_as(&bytes, &fmt).unwrap(), &fmt).unwrap(), bytes);
+            assert_eq!(
+                decode_from(&encode_as(&bytes, &fmt).unwrap(), &fmt).unwrap(),
+                bytes
+            );
         }
     }
-    #[test] fn empty_input() {
-        for fmt in [BinaryFormat::Hex, BinaryFormat::HexSpaced, BinaryFormat::Base64, BinaryFormat::Text(TextEncoding::Utf8)] {
+    #[test]
+    fn empty_input() {
+        for fmt in [
+            BinaryFormat::Hex,
+            BinaryFormat::HexSpaced,
+            BinaryFormat::Base64,
+            BinaryFormat::Text(TextEncoding::Utf8),
+        ] {
             assert_eq!(encode_as(&[], &fmt).unwrap(), "");
             assert_eq!(decode_from("", &fmt).unwrap(), Vec::<u8>::new());
         }
-        assert_eq!(encode_as(&[], &BinaryFormat::Pem("X".into())).unwrap(), "-----BEGIN X-----\n-----END X-----\n");
-        assert_eq!(decode_from("", &BinaryFormat::Pem("X".into())), Err(ConvertError::Invalid("PEM")));
+        assert_eq!(
+            encode_as(&[], &BinaryFormat::Pem("X".into())).unwrap(),
+            "-----BEGIN X-----\n-----END X-----\n"
+        );
+        assert_eq!(
+            decode_from("", &BinaryFormat::Pem("X".into())),
+            Err(ConvertError::Invalid("PEM"))
+        );
     }
-    #[test] fn pem_wraps_at_64() {
+    #[test]
+    fn pem_wraps_at_64() {
         let pem = encode_as(&[7u8; 100], &BinaryFormat::Pem("X".into())).unwrap();
         let lines: Vec<&str> = pem.lines().collect();
         assert_eq!(lines.len(), 5); // BEGIN, 64, 64, 8, END
@@ -188,42 +251,103 @@ mod tests {
         assert_eq!(lines[3].len(), 8);
         assert!(pem.ends_with("-----END X-----\n"));
     }
-    #[test] fn pem_decode_takes_first_block_any_label() {
+    #[test]
+    fn pem_decode_takes_first_block_any_label() {
         let t = "-----BEGIN A-----\nMAMCAQE=\n-----END A-----\n-----BEGIN B-----\nMAMCAQI=\n-----END B-----\n";
-        assert_eq!(decode_from(t, &BinaryFormat::Pem("Z".into())).unwrap(), vec![0x30, 3, 2, 1, 1]);
+        assert_eq!(
+            decode_from(t, &BinaryFormat::Pem("Z".into())).unwrap(),
+            vec![0x30, 3, 2, 1, 1]
+        );
     }
-    #[test] fn lenient_decode() {
-        assert_eq!(decode_from("30:03:02:01:01", &BinaryFormat::Hex).unwrap(), vec![0x30, 3, 2, 1, 1]);
-        assert_eq!(decode_from("0x30 0x03,02 01\r\n01", &BinaryFormat::HexSpaced).unwrap(), vec![0x30, 3, 2, 1, 1]);
-        assert_eq!(decode_from("MAMC\r\nAQE=\r\n", &BinaryFormat::Base64).unwrap(), vec![0x30, 3, 2, 1, 1]);
+    #[test]
+    fn lenient_decode() {
+        assert_eq!(
+            decode_from("30:03:02:01:01", &BinaryFormat::Hex).unwrap(),
+            vec![0x30, 3, 2, 1, 1]
+        );
+        assert_eq!(
+            decode_from("0x30 0x03,02 01\r\n01", &BinaryFormat::HexSpaced).unwrap(),
+            vec![0x30, 3, 2, 1, 1]
+        );
+        assert_eq!(
+            decode_from("MAMC\r\nAQE=\r\n", &BinaryFormat::Base64).unwrap(),
+            vec![0x30, 3, 2, 1, 1]
+        );
         let crlf = "-----BEGIN X-----\r\nMAMCAQE=\r\n-----END X-----\r\n";
-        assert_eq!(decode_from(crlf, &BinaryFormat::Pem("X".into())).unwrap(), vec![0x30, 3, 2, 1, 1]);
+        assert_eq!(
+            decode_from(crlf, &BinaryFormat::Pem("X".into())).unwrap(),
+            vec![0x30, 3, 2, 1, 1]
+        );
     }
-    #[test] fn latin1() {
-        assert_eq!(encode_as(&[0x68, 0xe9], &BinaryFormat::Text(TextEncoding::Latin1)).unwrap(), "h\u{e9}");
-        assert_eq!(decode_from("h\u{e9}", &BinaryFormat::Text(TextEncoding::Latin1)).unwrap(), vec![0x68, 0xe9]);
+    #[test]
+    fn latin1() {
+        assert_eq!(
+            encode_as(&[0x68, 0xe9], &BinaryFormat::Text(TextEncoding::Latin1)).unwrap(),
+            "h\u{e9}"
+        );
+        assert_eq!(
+            decode_from("h\u{e9}", &BinaryFormat::Text(TextEncoding::Latin1)).unwrap(),
+            vec![0x68, 0xe9]
+        );
     }
-    #[test] fn error_variants_and_messages() {
+    #[test]
+    fn error_variants_and_messages() {
         let e = decode_from("zz", &BinaryFormat::Hex).unwrap_err();
         assert_eq!(e, ConvertError::Invalid("hex"));
-        assert_eq!(e.to_string(), "This isn't valid hex. Check for missing or extra characters.");
-        assert_eq!(decode_from("%%", &BinaryFormat::Base64).unwrap_err().to_string(), "This isn't valid Base64. Check for missing or extra characters.");
-        assert_eq!(decode_from("nope", &BinaryFormat::Pem("X".into())).unwrap_err().to_string(), "This isn't valid PEM. Check for missing or extra characters.");
+        assert_eq!(
+            e.to_string(),
+            "This isn't valid hex. Check for missing or extra characters."
+        );
+        assert_eq!(
+            decode_from("%%", &BinaryFormat::Base64)
+                .unwrap_err()
+                .to_string(),
+            "This isn't valid Base64. Check for missing or extra characters."
+        );
+        assert_eq!(
+            decode_from("nope", &BinaryFormat::Pem("X".into()))
+                .unwrap_err()
+                .to_string(),
+            "This isn't valid PEM. Check for missing or extra characters."
+        );
         let e = decode_from("\u{100}", &BinaryFormat::Text(TextEncoding::Latin1)).unwrap_err();
         assert_eq!(e, ConvertError::Invalid("Latin-1 text"));
-        assert_eq!(e.to_string(), "This isn't valid Latin-1 text. Check for missing or extra characters.");
+        assert_eq!(
+            e.to_string(),
+            "This isn't valid Latin-1 text. Check for missing or extra characters."
+        );
 
         let e = encode_as(&[0xff], &BinaryFormat::Text(TextEncoding::Utf8)).unwrap_err();
         assert_eq!(e, ConvertError::NotText("UTF-8"));
-        assert_eq!(e.to_string(), "These bytes aren't valid UTF-8 text. Choose another encoding or view them as hex.");
-        assert_eq!(encode_as(&[0], &BinaryFormat::Text(TextEncoding::Utf16Le)).unwrap_err(), ConvertError::NotText("UTF-16LE"));
-        assert_eq!(encode_as(&[0xd8, 0, 0, 0x41], &BinaryFormat::Text(TextEncoding::Utf16Be)).unwrap_err(), ConvertError::NotText("UTF-16BE"));
+        assert_eq!(
+            e.to_string(),
+            "These bytes aren't valid UTF-8 text. Choose another encoding or view them as hex."
+        );
+        assert_eq!(
+            encode_as(&[0], &BinaryFormat::Text(TextEncoding::Utf16Le)).unwrap_err(),
+            ConvertError::NotText("UTF-16LE")
+        );
+        assert_eq!(
+            encode_as(
+                &[0xd8, 0, 0, 0x41],
+                &BinaryFormat::Text(TextEncoding::Utf16Be)
+            )
+            .unwrap_err(),
+            ConvertError::NotText("UTF-16BE")
+        );
     }
-    #[test] fn too_large() {
+    #[test]
+    fn too_large() {
         let e = encode_as(&vec![0u8; MAX_INPUT_BYTES + 1], &BinaryFormat::Hex).unwrap_err();
         assert_eq!(e, ConvertError::TooLarge(MAX_INPUT_BYTES + 1));
-        assert_eq!(ConvertError::TooLarge(20 * 1024 * 1024).to_string(), "This file is 20.0 MB. Rusty ASN.1 opens files up to 16 MiB.");
+        assert_eq!(
+            ConvertError::TooLarge(20 * 1024 * 1024).to_string(),
+            "This file is 20.0 MB. Rusty ASN.1 opens files up to 16 MiB."
+        );
         let big = "0".repeat(MAX_INPUT_BYTES + 1);
-        assert!(matches!(decode_from(&big, &BinaryFormat::Hex), Err(ConvertError::TooLarge(_))));
+        assert!(matches!(
+            decode_from(&big, &BinaryFormat::Hex),
+            Err(ConvertError::TooLarge(_))
+        ));
     }
 }

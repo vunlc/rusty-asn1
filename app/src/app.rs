@@ -4,9 +4,9 @@ use crate::state::{self, Settings};
 use crate::theme::ThemePref;
 use crate::workbench::DocTab;
 use crate::{Args, fonts, shell, theme};
+use asn1_core::input::{InputError, MAX_INPUT_BYTES};
 use asn1_core::oid::OidRegistry;
 use asn1_core::schema::SchemaSet;
-use asn1_core::input::{InputError, MAX_INPUT_BYTES};
 use asn1_core::tree::NodePath;
 use base64ct::{Base64, Encoding};
 use std::path::{Path, PathBuf};
@@ -112,24 +112,42 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, ReadFailure> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(ReadFailure::Io)?;
     let mut bytes = Vec::new();
-    file.take(MAX_INPUT_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(ReadFailure::Io)?;
-    if bytes.len() > MAX_INPUT_BYTES { Err(ReadFailure::TooLarge) } else { Ok(bytes) }
+    file.take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(ReadFailure::Io)?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        Err(ReadFailure::TooLarge)
+    } else {
+        Ok(bytes)
+    }
 }
 
 fn decode_unsaved(b64: &str) -> Result<Vec<u8>, ReadFailure> {
     if b64.len() > MAX_INPUT_BYTES * 4 / 3 + 4 {
         return Err(ReadFailure::TooLarge);
     }
-    let bytes = Base64::decode_vec(b64)
-        .map_err(|_| ReadFailure::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "the stored data is damaged")))?;
-    if bytes.len() > MAX_INPUT_BYTES { Err(ReadFailure::TooLarge) } else { Ok(bytes) }
+    let bytes = Base64::decode_vec(b64).map_err(|_| {
+        ReadFailure::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the stored data is damaged",
+        ))
+    })?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        Err(ReadFailure::TooLarge)
+    } else {
+        Ok(bytes)
+    }
 }
 
 /// An empty input tab standing in for a session entry that couldn't be restored.
 fn failed_tab(st: &state::SessionTab, reason: &ReadFailure) -> DocTab {
     let mut tab = DocTab::new_input(st.name.clone());
     tab.path = st.path.clone();
-    tab.input_error = Some(format!("\"{}\" couldn't be restored: {}.", st.name, reason.to_string().trim_end_matches('.')));
+    tab.input_error = Some(format!(
+        "\"{}\" couldn't be restored: {}.",
+        st.name,
+        reason.to_string().trim_end_matches('.')
+    ));
     tab.restore_failed = Some(st.clone());
     tab
 }
@@ -184,7 +202,11 @@ impl RustyApp {
     }
 
     fn load_user_oids(&mut self) {
-        if self.oids.load_user(&self.config_dir.join("oids.user.json")).is_err() {
+        if self
+            .oids
+            .load_user(&self.config_dir.join("oids.user.json"))
+            .is_err()
+        {
             self.toast("Your saved OID names couldn't be read and were not loaded.");
         }
     }
@@ -195,7 +217,12 @@ impl RustyApp {
             let mut tab = if let Some(b64) = &st.unsaved_b64 {
                 match decode_unsaved(b64) {
                     Ok(bytes) => {
-                        let mut tab = DocTab::from_bytes(st.name.clone(), bytes, st.path.clone(), &self.schemas);
+                        let mut tab = DocTab::from_bytes(
+                            st.name.clone(),
+                            bytes,
+                            st.path.clone(),
+                            &self.schemas,
+                        );
                         tab.dirty_outside_history = true;
                         tab
                     }
@@ -203,15 +230,28 @@ impl RustyApp {
                 }
             } else if let Some(path) = st.path.clone().filter(|p| p.is_file()) {
                 match read_capped(&path) {
-                    Ok(bytes) => DocTab::from_bytes(st.name.clone(), bytes, Some(path), &self.schemas),
+                    Ok(bytes) => {
+                        DocTab::from_bytes(st.name.clone(), bytes, Some(path), &self.schemas)
+                    }
                     Err(reason) => failed_tab(&st, &reason),
                 }
             } else {
-                let location = st.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-                self.toast(format!("\"{}\" is no longer at {location} and was not restored.", st.name));
+                let location = st
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.toast(format!(
+                    "\"{}\" is no longer at {location} and was not restored.",
+                    st.name
+                ));
                 continue;
             };
-            tab.selected = selected.filter(|p| tab.doc.as_ref().is_some_and(|d| d.tree().by_path(p).is_some()));
+            tab.selected = selected.filter(|p| {
+                tab.doc
+                    .as_ref()
+                    .is_some_and(|d| d.tree().by_path(p).is_some())
+            });
             self.tabs.push(tab);
         }
         if !self.tabs.is_empty() {
@@ -227,7 +267,10 @@ impl RustyApp {
 
     /// Add a toast; it is shown for a few seconds at the bottom right.
     pub fn toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast { text: text.into(), shown_at: None });
+        self.toasts.push(Toast {
+            text: text.into(),
+            shown_at: None,
+        });
     }
 
     /// Record that the open tabs changed, so the session is autosaved shortly.
@@ -262,8 +305,17 @@ impl RustyApp {
                     None if tab.input_text.is_empty() => None,
                     None => Some(tab.input_text.clone().into_bytes()),
                 };
-                let unsaved_b64 = if unsaved { Some(Base64::encode_string(&bytes?)) } else { None };
-                Some(state::SessionTab { name: tab.name.clone(), path: tab.path.clone(), unsaved_b64, selected })
+                let unsaved_b64 = if unsaved {
+                    Some(Base64::encode_string(&bytes?))
+                } else {
+                    None
+                };
+                Some(state::SessionTab {
+                    name: tab.name.clone(),
+                    path: tab.path.clone(),
+                    unsaved_b64,
+                    selected,
+                })
             })
             .collect()
     }
@@ -284,7 +336,9 @@ impl RustyApp {
 
     /// Save failures toast at most once a minute, so a read-only disk doesn't spam.
     fn toast_save_error(&mut self, text: String) {
-        let due = self.last_save_error.is_none_or(|t| t.elapsed().as_secs_f64() >= SAVE_ERROR_INTERVAL);
+        let due = self
+            .last_save_error
+            .is_none_or(|t| t.elapsed().as_secs_f64() >= SAVE_ERROR_INTERVAL);
         if due {
             self.last_save_error = Some(std::time::Instant::now());
             self.toast(text);
@@ -298,7 +352,8 @@ impl RustyApp {
 
     /// Open decoded-or-not bytes as a new tab and activate it.
     pub fn open_bytes(&mut self, name: String, bytes: Vec<u8>, path: Option<PathBuf>) {
-        self.tabs.push(DocTab::from_bytes(name, bytes, path, &self.schemas));
+        self.tabs
+            .push(DocTab::from_bytes(name, bytes, path, &self.schemas));
         self.active = Some(self.tabs.len() - 1);
         self.screen = Screen::Workbench;
         self.mark_session_changed();
@@ -306,7 +361,10 @@ impl RustyApp {
 
     /// Read a file and open it, or explain with a toast why it can't be opened.
     pub fn open_path(&mut self, path: &Path) {
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         match read_capped(&path) {
             Ok(bytes) => {
@@ -314,7 +372,9 @@ impl RustyApp {
                 self.save_settings();
                 self.open_bytes(name, bytes, Some(path));
             }
-            Err(ReadFailure::TooLarge) => self.toast(InputError::TooLarge(MAX_INPUT_BYTES + 1).to_string()),
+            Err(ReadFailure::TooLarge) => {
+                self.toast(InputError::TooLarge(MAX_INPUT_BYTES + 1).to_string())
+            }
             Err(ReadFailure::Io(e)) => self.toast(format!("Couldn't open {name}: {e}.")),
         }
     }
@@ -329,14 +389,19 @@ impl RustyApp {
         if now - since >= AUTOSAVE_DELAY {
             self.save_session_now();
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(AUTOSAVE_DELAY - (now - since)));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                AUTOSAVE_DELAY - (now - since),
+            ));
         }
     }
 
     /// Open a new empty input-text document and make it active.
     pub fn new_input_tab(&mut self) {
         self.untitled_counter += 1;
-        self.tabs.push(DocTab::new_input(format!("Untitled {}", self.untitled_counter)));
+        self.tabs.push(DocTab::new_input(format!(
+            "Untitled {}",
+            self.untitled_counter
+        )));
         self.active = Some(self.tabs.len() - 1);
         self.screen = Screen::Workbench;
     }

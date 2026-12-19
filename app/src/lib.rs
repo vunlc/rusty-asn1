@@ -22,19 +22,26 @@ pub struct Args {
 
 impl Args {
     pub fn parse() -> Self {
-        Self { files: std::env::args_os().skip(1).map(PathBuf::from).collect() }
+        Self {
+            files: std::env::args_os().skip(1).map(PathBuf::from).collect(),
+        }
     }
 }
 
 pub fn run(args: Args) -> eframe::Result {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/brand/generated/app-icon-256.png"))
-        .expect("bundled app icon is a valid PNG");
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!(
+        "../../assets/brand/generated/app-icon-256.png"
+    ))
+    .expect("bundled app icon is a valid PNG");
     let viewport = egui::ViewportBuilder::default()
         .with_title("Rusty ASN.1")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([960.0, 600.0])
         .with_icon(icon);
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
     eframe::run_native(
         "Rusty ASN.1",
         options,

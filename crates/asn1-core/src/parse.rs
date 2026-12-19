@@ -49,7 +49,11 @@ fn read_header(bytes: &[u8], pos: usize, limit: usize) -> Option<Header> {
             }
         }
     }
-    let tag = Tag { class, constructed: first_byte & 0x20 != 0, number };
+    let tag = Tag {
+        class,
+        constructed: first_byte & 0x20 != 0,
+        number,
+    };
     let tag_end = p;
     if p >= limit {
         return None;
@@ -67,13 +71,21 @@ fn read_header(bytes: &[u8], pos: usize, limit: usize) -> Option<Header> {
                 if p + n > limit {
                     return None;
                 }
-                let v = bytes[p..p + n].iter().fold(0usize, |a, &b| (a << 8) | usize::from(b));
+                let v = bytes[p..p + n]
+                    .iter()
+                    .fold(0usize, |a, &b| (a << 8) | usize::from(b));
                 p += n;
                 Len::Definite(v)
             }
         }
     };
-    Some(Header { tag, first_byte, tag_end, header_end: p, len })
+    Some(Header {
+        tag,
+        first_byte,
+        tag_end,
+        header_end: p,
+        len,
+    })
 }
 
 struct Measured {
@@ -90,13 +102,23 @@ const MEASURE_MAX_DEPTH: usize = 256;
 fn measure(bytes: &[u8], pos: usize, limit: usize, depth: usize) -> Option<Measured> {
     let h = read_header(bytes, pos, limit)?;
     if h.first_byte == 0 && bytes[h.tag_end] == 0 {
-        return Some(Measured { first_byte: 0, content_start: pos + 2, content_end: pos + 2, end: pos + 2 });
+        return Some(Measured {
+            first_byte: 0,
+            content_start: pos + 2,
+            content_end: pos + 2,
+            end: pos + 2,
+        });
     }
     match h.len {
         Len::TooLong => None,
         Len::Definite(n) => {
             let end = h.header_end.checked_add(n).filter(|&e| e <= limit)?;
-            Some(Measured { first_byte: h.first_byte, content_start: h.header_end, content_end: end, end })
+            Some(Measured {
+                first_byte: h.first_byte,
+                content_start: h.header_end,
+                content_end: end,
+                end,
+            })
         }
         Len::Indefinite => {
             if !h.tag.constructed || depth >= MEASURE_MAX_DEPTH {
@@ -160,7 +182,16 @@ enum Added {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn malformed_node(tree: &mut Tree, tag: Tag, tag_bytes: std::ops::Range<usize>, start: usize, end: usize, parent: Option<NodeId>, depth: usize, message: &str) -> NodeId {
+fn malformed_node(
+    tree: &mut Tree,
+    tag: Tag,
+    tag_bytes: std::ops::Range<usize>,
+    start: usize,
+    end: usize,
+    parent: Option<NodeId>,
+    depth: usize,
+    message: &str,
+) -> NodeId {
     let id = tree.nodes.len();
     tree.nodes.push(Node {
         tag,
@@ -186,7 +217,15 @@ fn malformed_node(tree: &mut Tree, tag: Tag, tag_bytes: std::ops::Range<usize>, 
 /// Parses the element header at `pos` and appends the node. `Err` means the
 /// header itself is unreadable (nothing was added).
 #[allow(clippy::too_many_arguments)]
-fn add_element(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize, parent: Option<NodeId>, depth: usize, stack: &mut Vec<Frame>) -> Result<Added, ()> {
+fn add_element(
+    tree: &mut Tree,
+    bytes: &[u8],
+    pos: usize,
+    limit: usize,
+    parent: Option<NodeId>,
+    depth: usize,
+    stack: &mut Vec<Frame>,
+) -> Result<Added, ()> {
     let h = read_header(bytes, pos, limit).ok_or(())?;
     let tag_bytes = pos..h.tag_end;
     let tag = h.tag;
@@ -209,7 +248,14 @@ fn add_element(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize, parent: 
         Len::Definite(n) => {
             let avail = limit - h.header_end;
             if n > avail {
-                (false, limit, limit, Some(format!("declared length {n} exceeds the {avail} bytes available")))
+                (
+                    false,
+                    limit,
+                    limit,
+                    Some(format!(
+                        "declared length {n} exceeds the {avail} bytes available"
+                    )),
+                )
             } else {
                 (false, h.header_end + n, h.header_end + n, None)
             }
@@ -234,8 +280,16 @@ fn add_element(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize, parent: 
     let mut child_start = h.header_end;
     // A truncated constructed node still parses what it has, clamped to its parent.
     let mut has_children = tag.constructed;
-    if node.error.is_none() && !tag.constructed && tag.class == TagClass::Universal && (h.first_byte == 0x04 || h.first_byte == 0x03) {
-        let range_start = if h.first_byte == 0x03 { h.header_end + 1 } else { h.header_end };
+    if node.error.is_none()
+        && !tag.constructed
+        && tag.class == TagClass::Universal
+        && (h.first_byte == 0x04 || h.first_byte == 0x03)
+    {
+        let range_start = if h.first_byte == 0x03 {
+            h.header_end + 1
+        } else {
+            h.header_end
+        };
         if is_single_element(bytes, range_start, content_end) {
             node.encapsulated = true;
             has_children = true;
@@ -249,7 +303,12 @@ fn add_element(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize, parent: 
     if !has_children {
         return Ok(Added::Leaf);
     }
-    stack.push(Frame { id, pos: child_start, limit: if indefinite { limit } else { content_end }, indefinite });
+    stack.push(Frame {
+        id,
+        pos: child_start,
+        limit: if indefinite { limit } else { content_end },
+        indefinite,
+    });
     Ok(Added::Pushed)
 }
 
@@ -289,8 +348,21 @@ fn parse_subtree(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize) -> Res
             }
             Ok(Added::Pushed) => {}
             Err(()) => {
-                let tag = Tag { class: TagClass::Universal, constructed: false, number: 0 };
-                malformed_node(tree, tag, p..p, p, lim, Some(id), depth, "unreadable element header");
+                let tag = Tag {
+                    class: TagClass::Universal,
+                    constructed: false,
+                    number: 0,
+                };
+                malformed_node(
+                    tree,
+                    tag,
+                    p..p,
+                    p,
+                    lim,
+                    Some(id),
+                    depth,
+                    "unreadable element header",
+                );
                 stack.last_mut().unwrap().pos = lim;
             }
         }
@@ -299,7 +371,11 @@ fn parse_subtree(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize) -> Res
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Tree, ParseError> {
-    let mut tree = Tree { nodes: Vec::new(), roots: Vec::new(), trailing_padding: 0 };
+    let mut tree = Tree {
+        nodes: Vec::new(),
+        roots: Vec::new(),
+        trailing_padding: 0,
+    };
     let mut pos = 0;
     // Everything from here on is zero padding; computed once to stay linear.
     let data_end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
@@ -315,18 +391,37 @@ pub fn parse(bytes: &[u8]) -> Result<Tree, ParseError> {
                 pos = end;
             }
             Err(()) if tree.roots.is_empty() => {
-                return Err(ParseError { offset: pos, message: "unreadable element header".to_string() });
+                return Err(ParseError {
+                    offset: pos,
+                    message: "unreadable element header".to_string(),
+                });
             }
             Err(()) => {
-                let tag = Tag { class: TagClass::Universal, constructed: false, number: 0 };
-                let id = malformed_node(&mut tree, tag, pos..pos, pos, bytes.len(), None, 0, "trailing data is not valid ASN.1");
+                let tag = Tag {
+                    class: TagClass::Universal,
+                    constructed: false,
+                    number: 0,
+                };
+                let id = malformed_node(
+                    &mut tree,
+                    tag,
+                    pos..pos,
+                    pos,
+                    bytes.len(),
+                    None,
+                    0,
+                    "trailing data is not valid ASN.1",
+                );
                 tree.roots.push(id);
                 break;
             }
         }
     }
     if tree.roots.is_empty() {
-        return Err(ParseError { offset: 0, message: "no ASN.1 elements found".to_string() });
+        return Err(ParseError {
+            offset: 0,
+            message: "no ASN.1 elements found".to_string(),
+        });
     }
     Ok(tree)
 }
@@ -339,7 +434,9 @@ pub fn parse(bytes: &[u8]) -> Result<Tree, ParseError> {
 pub fn is_plausible_der(bytes: &[u8]) -> bool {
     let Ok(tree) = parse(bytes) else { return false };
     let covered = tree.roots.last().map_or(0, |&r| tree.node(r).end);
-    if tree.roots.iter().all(|&r| tree.node(r).error.is_none()) && covered + tree.trailing_padding == bytes.len() {
+    if tree.roots.iter().all(|&r| tree.node(r).error.is_none())
+        && covered + tree.trailing_padding == bytes.len()
+    {
         return true;
     }
     let mut id = tree.roots[0];
@@ -364,11 +461,15 @@ mod tests {
     use super::*;
     use crate::tag::TagClass;
 
-    fn hex(s: &str) -> Vec<u8> { crate::input::decode_text(s).unwrap().bytes }
-    fn offs(t: &Tree, id: NodeId) -> (usize, usize, usize, usize) {
-        let n = t.node(id); (n.start, n.end, n.content_start, n.content_end)
+    fn hex(s: &str) -> Vec<u8> {
+        crate::input::decode_text(s).unwrap().bytes
     }
-    #[test] fn structure_offsets() {
+    fn offs(t: &Tree, id: NodeId) -> (usize, usize, usize, usize) {
+        let n = t.node(id);
+        (n.start, n.end, n.content_start, n.content_end)
+    }
+    #[test]
+    fn structure_offsets() {
         let t = parse(&hex("30 08 02 01 2A 04 03 61 62 63")).unwrap();
         let r = t.roots[0];
         assert_eq!(t.node(r).children.len(), 2);
@@ -377,63 +478,94 @@ mod tests {
         assert_eq!(offs(&t, t.node(r).children[1]), (5, 10, 7, 10));
         assert_eq!(t.count(), 3);
     }
-    #[test] fn embedded_octet_and_bit_string() {
+    #[test]
+    fn embedded_octet_and_bit_string() {
         let t = parse(&hex("04 03 02 01 2A")).unwrap();
         assert!(t.node(0).encapsulated);
         assert_eq!(offs(&t, t.node(0).children[0]), (2, 5, 4, 5));
         let t = parse(&hex("03 04 00 02 01 2A")).unwrap();
         assert_eq!(offs(&t, t.node(0).children[0]), (3, 6, 5, 6));
     }
-    #[test] fn indefinite_length() {
+    #[test]
+    fn indefinite_length() {
         let t = parse(&hex("30 80 02 01 2A 00 00")).unwrap();
         let r = t.roots[0];
         assert!(t.node(r).indefinite);
         assert_eq!(t.node(r).children.len(), 1);
         assert_eq!(offs(&t, r), (0, 7, 2, 5));
     }
-    #[test] fn multi_byte_tag() {
+    #[test]
+    fn multi_byte_tag() {
         let t = parse(&hex("BF 85 3D 03 02 01 01")).unwrap();
         let n = t.node(0);
-        assert_eq!((n.tag.number, n.tag.class, n.tag_bytes.len()), (701, TagClass::Context, 3));
+        assert_eq!(
+            (n.tag.number, n.tag.class, n.tag_bytes.len()),
+            (701, TagClass::Context, 3)
+        );
         assert_eq!(offs(&t, 0), (0, 7, 4, 7));
     }
-    #[test] fn truncated_is_malformed_not_panic() {
+    #[test]
+    fn truncated_is_malformed_not_panic() {
         let t = parse(&hex("30 03 02 01")).unwrap();
         assert!(t.node(0).error.as_deref().unwrap().contains("exceeds"));
     }
-    #[test] fn trailing_zero_padding_is_ignored() {
+    #[test]
+    fn trailing_zero_padding_is_ignored() {
         let t = parse(&hex("30 03 02 01 01 00 00 00")).unwrap();
         assert_eq!((t.roots.len(), t.trailing_padding), (1, 3));
     }
-    #[test] fn parse_never_panics_on_any_prefix() {
-        let der = crate::input::decode_input(include_bytes!("../../../assets/samples/X509.cer")).unwrap().bytes;
-        for n in 0..=der.len() { let _ = parse(&der[..n]); }
-        for i in 0..der.len() { let mut d = der.clone(); d[i] ^= 0xFF; let _ = parse(&d); }
+    #[test]
+    fn parse_never_panics_on_any_prefix() {
+        let der = crate::input::decode_input(include_bytes!("../../../assets/samples/X509.cer"))
+            .unwrap()
+            .bytes;
+        for n in 0..=der.len() {
+            let _ = parse(&der[..n]);
+        }
+        for i in 0..der.len() {
+            let mut d = der.clone();
+            d[i] ^= 0xFF;
+            let _ = parse(&d);
+        }
     }
-    #[test] fn node_at_returns_deepest() {
+    #[test]
+    fn node_at_returns_deepest() {
         let t = parse(&hex("30 08 02 01 2A 04 03 61 62 63")).unwrap();
         assert_eq!(t.node_at(4), Some(t.node(0).children[0]));
         assert_eq!(t.node_at(0), Some(0));
     }
-    #[test] fn long_length_and_primitive_indefinite_are_malformed() {
+    #[test]
+    fn long_length_and_primitive_indefinite_are_malformed() {
         let t = parse(&hex("30 85 01 02 03 04 05")).unwrap();
-        assert_eq!(t.node(0).error.as_deref(), Some("length field is longer than 4 bytes"));
+        assert_eq!(
+            t.node(0).error.as_deref(),
+            Some("length field is longer than 4 bytes")
+        );
         let t = parse(&hex("02 80 01 00 00")).unwrap();
-        assert_eq!(t.node(0).error.as_deref(), Some("indefinite length on a primitive element"));
+        assert_eq!(
+            t.node(0).error.as_deref(),
+            Some("indefinite length on a primitive element")
+        );
     }
-    #[test] fn bad_trailing_data_becomes_malformed_root() {
+    #[test]
+    fn bad_trailing_data_becomes_malformed_root() {
         let t = parse(&hex("02 01 01 30 82")).unwrap();
         assert_eq!(t.roots.len(), 2);
-        assert_eq!(t.node(t.roots[1]).error.as_deref(), Some("trailing data is not valid ASN.1"));
+        assert_eq!(
+            t.node(t.roots[1]).error.as_deref(),
+            Some("trailing data is not valid ASN.1")
+        );
         assert!(parse(&hex("30 82")).is_err());
     }
-    #[test] fn unreadable_child_header_is_malformed_child() {
+    #[test]
+    fn unreadable_child_header_is_malformed_child() {
         let t = parse(&hex("30 02 02 82")).unwrap();
         let c = t.node(t.node(0).children[0]);
         assert_eq!(c.error.as_deref(), Some("unreadable element header"));
         assert_eq!(c.end, 4);
     }
-    #[test] fn paths_siblings_ancestors() {
+    #[test]
+    fn paths_siblings_ancestors() {
         let t = parse(&hex("30 08 02 01 2A 04 03 61 62 63")).unwrap();
         let c1 = t.node(0).children[1];
         let p = t.path_of(c1);
@@ -443,20 +575,30 @@ mod tests {
         assert_eq!(t.next_sibling(c1), None);
         assert_eq!(t.ancestors(c1).collect::<Vec<_>>(), vec![0]);
     }
-    #[test] fn deep_nesting_does_not_overflow() {
+    #[test]
+    fn deep_nesting_does_not_overflow() {
         let mut d = Vec::new();
-        for _ in 0..50_000 { d.extend([0x30, 0x80]); }
-        for _ in 0..50_000 { d.extend([0, 0]); }
+        for _ in 0..50_000 {
+            d.extend([0x30, 0x80]);
+        }
+        for _ in 0..50_000 {
+            d.extend([0, 0]);
+        }
         let t = parse(&d).unwrap();
         assert_eq!(t.count(), 50_000);
     }
-    #[test] fn plausible_der_rules() {
+    #[test]
+    fn plausible_der_rules() {
         assert!(is_plausible_der(&hex("30 03 02 01 01 00 00")));
-        assert!(is_plausible_der(&hex("30 06 02 01 01 02")), "cut-off DER is still plausible");
+        assert!(
+            is_plausible_der(&hex("30 06 02 01 01 02")),
+            "cut-off DER is still plausible"
+        );
         assert!(!is_plausible_der(b"30 03 02 01 01"));
         assert!(!is_plausible_der(&[0, 0, 0]));
     }
-    #[test] fn truncated_constructed_keeps_children() {
+    #[test]
+    fn truncated_constructed_keeps_children() {
         let t = parse(&hex("30 06 02 01 01 02")).unwrap();
         let r = t.node(0);
         assert!(r.error.as_deref().unwrap().contains("exceeds"));
@@ -464,8 +606,11 @@ mod tests {
         assert!(t.node(r.children[0]).error.is_none());
         assert!(t.node(r.children[1]).error.is_some());
     }
-    #[test] fn truncated_certificate_keeps_nested_children() {
-        let der = crate::input::decode_input(include_bytes!("../../../assets/samples/X509.cer")).unwrap().bytes;
+    #[test]
+    fn truncated_certificate_keeps_nested_children() {
+        let der = crate::input::decode_input(include_bytes!("../../../assets/samples/X509.cer"))
+            .unwrap()
+            .bytes;
         let cut = &der[..der.len() * 6 / 10];
         let d = crate::input::decode_input(cut).unwrap();
         assert_eq!(d.format, crate::input::InputFormat::Der);
@@ -475,10 +620,12 @@ mod tests {
         assert!(!r.children.is_empty());
         assert!(!t.node(r.children[0]).children.is_empty());
     }
-    #[test] fn no_roots_is_an_error() {
+    #[test]
+    fn no_roots_is_an_error() {
         assert!(parse(&[0, 0, 0]).is_err());
     }
-    #[test] fn long_zero_run_is_linear() {
+    #[test]
+    fn long_zero_run_is_linear() {
         let mut d = vec![0u8; 1 << 20];
         d.push(1);
         let t = parse(&d).unwrap();

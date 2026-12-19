@@ -40,7 +40,10 @@ mod tests {
             selected: Some(vec![0, 0]),
         }];
         save_session(d.path(), &tabs).unwrap();
-        assert_eq!(load_session(d.path())[0].unsaved_b64.as_deref(), Some("MAMCAQE="));
+        assert_eq!(
+            load_session(d.path())[0].unsaved_b64.as_deref(),
+            Some("MAMCAQE=")
+        );
     }
 
     #[test]

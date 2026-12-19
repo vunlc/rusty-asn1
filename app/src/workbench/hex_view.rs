@@ -332,7 +332,11 @@ mod tests {
         assert_eq!(roles[0], ByteRole::Tag);
         assert_eq!(roles[1], ByteRole::Length);
         assert_eq!(roles[2], ByteRole::Value);
-        assert_eq!(roles[7], ByteRole::Outside, "bytes past the node are outside");
+        assert_eq!(
+            roles[7],
+            ByteRole::Outside,
+            "bytes past the node are outside"
+        );
     }
 
     #[test]

@@ -86,7 +86,9 @@ impl LoadFailure {
     pub(crate) fn message(&self) -> String {
         const ADVICE: &str = "Check the input format, or paste the data as hex.";
         match self {
-            Self::Decode(InputError::NotRecognised) => format!("{} {ADVICE}", InputError::NotRecognised),
+            Self::Decode(InputError::NotRecognised) => {
+                format!("{} {ADVICE}", InputError::NotRecognised)
+            }
             Self::Decode(e) => e.to_string(),
             Self::Parse(detail) => {
                 let detail = detail.trim_end_matches('.');
@@ -179,7 +181,12 @@ impl DocTab {
     }
 
     /// Decode and parse `bytes`. On failure the tab opens in the input view with a message.
-    pub fn from_bytes(name: impl Into<String>, bytes: Vec<u8>, path: Option<PathBuf>, schemas: &SchemaSet) -> Self {
+    pub fn from_bytes(
+        name: impl Into<String>,
+        bytes: Vec<u8>,
+        path: Option<PathBuf>,
+        schemas: &SchemaSet,
+    ) -> Self {
         let mut tab = Self::new_input(name);
         tab.path = path;
         let failure = match decode_input(&bytes) {
@@ -217,12 +224,20 @@ impl DocTab {
 
     /// Whether the content is a private key, which is never written to the session file.
     pub fn holds_private_key(&self) -> bool {
-        const TYPES: [&str; 5] =
-            ["RSAPrivateKey", "ECPrivateKey", "DSAPrivateKey", "PrivateKeyInfo", "EncryptedPrivateKeyInfo"];
+        const TYPES: [&str; 5] = [
+            "RSAPrivateKey",
+            "ECPrivateKey",
+            "DSAPrivateKey",
+            "PrivateKeyInfo",
+            "EncryptedPrivateKeyInfo",
+        ];
         self.derived_private
             || self.input_text.contains("PRIVATE KEY")
             || self.pem_labels.iter().any(|l| l.contains("PRIVATE KEY"))
-            || self.labels.as_ref().is_some_and(|l| TYPES.contains(&l.type_name.as_str()))
+            || self
+                .labels
+                .as_ref()
+                .is_some_and(|l| TYPES.contains(&l.type_name.as_str()))
     }
 
     pub fn is_dirty(&self) -> bool {

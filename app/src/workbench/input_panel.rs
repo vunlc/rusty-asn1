@@ -12,7 +12,8 @@ use egui::{Button, FontId, RichText, TextEdit, Ui};
 const DEBOUNCE_SECONDS: f64 = 0.3;
 /// Documents above this size are inspected in the structure view only.
 const MAX_EDITABLE_BYTES: usize = 1024 * 1024;
-const TOO_LARGE: &str = "This document is too large to edit as text. Use the Structure view to inspect it.";
+const TOO_LARGE: &str =
+    "This document is too large to edit as text. Use the Structure view to inspect it.";
 
 /// Note that the user typed: restart the debounce, and stop preserving a session entry that couldn't be restored.
 pub(crate) fn text_edited(tab: &mut DocTab, now: f64) {
@@ -28,10 +29,13 @@ pub fn apply_input(tab: &mut DocTab) -> bool {
         tab.input_error = None;
         return false;
     }
-    let parsed = decode_text(&tab.input_text).map_err(LoadFailure::Decode).and_then(|decoded| {
-        let doc = Document::from_bytes(decoded.bytes).map_err(|e| LoadFailure::Parse(e.message))?;
-        Ok((doc, decoded.format, decoded.pem_labels))
-    });
+    let parsed = decode_text(&tab.input_text)
+        .map_err(LoadFailure::Decode)
+        .and_then(|decoded| {
+            let doc =
+                Document::from_bytes(decoded.bytes).map_err(|e| LoadFailure::Parse(e.message))?;
+            Ok((doc, decoded.format, decoded.pem_labels))
+        });
     let (doc, format, pem_labels) = match parsed {
         Ok(ok) => ok,
         Err(failure) => {
@@ -40,7 +44,10 @@ pub fn apply_input(tab: &mut DocTab) -> bool {
         }
     };
     let was_dirty = tab.is_dirty();
-    let changed = tab.doc.as_ref().is_some_and(|old| old.bytes() != doc.bytes());
+    let changed = tab
+        .doc
+        .as_ref()
+        .is_some_and(|old| old.bytes() != doc.bytes());
     let first = tab.doc.is_none();
     tab.doc = Some(doc);
     tab.format = format;
@@ -83,7 +90,12 @@ pub(crate) fn sync_input_text(tab: &mut DocTab) {
         return;
     }
     let format = match tab.format {
-        InputFormat::Pem => BinaryFormat::Pem(tab.pem_labels.first().cloned().unwrap_or_else(|| "DATA".into())),
+        InputFormat::Pem => BinaryFormat::Pem(
+            tab.pem_labels
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "DATA".into()),
+        ),
         InputFormat::Base64 => BinaryFormat::Base64,
         InputFormat::Hex | InputFormat::Der => BinaryFormat::HexSpaced,
     };
@@ -101,10 +113,14 @@ pub fn view_switch(ui: &mut Ui, tab: &mut DocTab, schemas: &SchemaSet) -> bool {
         let has_doc = tab.doc.is_some();
         let tree = ui.add_enabled(
             has_doc,
-            Button::new("Structure").selected(tab.view == TabView::Tree).frame_when_inactive(tab.view == TabView::Tree),
+            Button::new("Structure")
+                .selected(tab.view == TabView::Tree)
+                .frame_when_inactive(tab.view == TabView::Tree),
         );
         let input = ui.add(
-            Button::new("Input text").selected(tab.view == TabView::Input).frame_when_inactive(tab.view == TabView::Input),
+            Button::new("Input text")
+                .selected(tab.view == TabView::Input)
+                .frame_when_inactive(tab.view == TabView::Input),
         );
         if tree.clicked() && tab.view != TabView::Tree {
             if tab.input_edited_at.is_some() {
@@ -125,41 +141,55 @@ pub fn view_switch(ui: &mut Ui, tab: &mut DocTab, schemas: &SchemaSet) -> bool {
 /// The editor and, under it, the parse error. Returns whether the tab changed in a way the session should record.
 pub fn show_input(ui: &mut Ui, tab: &mut DocTab, now: f64, schemas: &SchemaSet) -> bool {
     let mut changed = false;
-    if tab.doc.as_ref().is_some_and(|d| d.bytes().len() > MAX_EDITABLE_BYTES) {
+    if tab
+        .doc
+        .as_ref()
+        .is_some_and(|d| d.bytes().len() > MAX_EDITABLE_BYTES)
+    {
         ui.label(TOO_LARGE);
         return false;
     }
-    if tab.input_edited_at.is_some_and(|t| now - t >= DEBOUNCE_SECONDS) {
+    if tab
+        .input_edited_at
+        .is_some_and(|t| now - t >= DEBOUNCE_SECONDS)
+    {
         changed |= reparse(tab, schemas);
     }
 
     if let Some(error) = &tab.input_error {
         let color = ui.visuals().error_fg_color;
-        egui::Panel::bottom("input_error").show_separator_line(false).show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(error).color(color));
-        });
+        egui::Panel::bottom("input_error")
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new(error).color(color));
+            });
     }
     let rows = ((ui.available_height() / 17.0) as usize).max(4);
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        let editor = TextEdit::multiline(&mut tab.input_text)
-            .font(FontId::monospace(13.0))
-            .desired_width(f32::INFINITY)
-            .desired_rows(rows)
-            .lock_focus(true);
-        let response = ui.add(editor);
-        response.widget_info(|| egui::WidgetInfo::text_edit(true, "", &tab.input_text, "Input text"));
-        if std::mem::take(&mut tab.focus_input) {
-            response.request_focus();
-        }
-        if response.changed() {
-            text_edited(tab, now);
-            changed = true;
-        }
-    });
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let editor = TextEdit::multiline(&mut tab.input_text)
+                .font(FontId::monospace(13.0))
+                .desired_width(f32::INFINITY)
+                .desired_rows(rows)
+                .lock_focus(true);
+            let response = ui.add(editor);
+            response.widget_info(|| {
+                egui::WidgetInfo::text_edit(true, "", &tab.input_text, "Input text")
+            });
+            if std::mem::take(&mut tab.focus_input) {
+                response.request_focus();
+            }
+            if response.changed() {
+                text_edited(tab, now);
+                changed = true;
+            }
+        });
     if let Some(t) = tab.input_edited_at {
         let remaining = (DEBOUNCE_SECONDS - (now - t)).max(0.01);
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
     }
     changed
 }
@@ -188,7 +218,9 @@ mod tests {
         apply_input(&mut tab);
         assert_eq!(
             tab.input_error.as_deref(),
-            Some("This doesn't look like DER, PEM, Base64 or hex. Check the input format, or paste the data as hex.")
+            Some(
+                "This doesn't look like DER, PEM, Base64 or hex. Check the input format, or paste the data as hex."
+            )
         );
         assert_eq!(tab.doc.as_ref().unwrap().bytes(), &GOOD);
     }
@@ -198,13 +230,19 @@ mod tests {
         let tab = parsed("1F");
         let msg = tab.input_error.unwrap();
         assert!(msg.starts_with("This doesn't look like ASN.1: "), "{msg}");
-        assert!(msg.ends_with(". Check the input format, or paste the data as hex."), "{msg}");
+        assert!(
+            msg.ends_with(". Check the input format, or paste the data as hex."),
+            "{msg}"
+        );
     }
 
     #[test]
     fn decode_failures_use_the_core_message() {
         use asn1_core::input::InputError;
-        assert_eq!(LoadFailure::Decode(InputError::Empty).message(), "There is nothing to decode.");
+        assert_eq!(
+            LoadFailure::Decode(InputError::Empty).message(),
+            "There is nothing to decode."
+        );
         let large = LoadFailure::Decode(InputError::TooLarge(20 << 20)).message();
         assert_eq!(large, InputError::TooLarge(20 << 20).to_string());
         assert!(!large.contains("paste the data"));
@@ -301,7 +339,11 @@ mod tests {
         let mut tab = parsed("MAMCAQE=");
         let id = tab.doc.as_ref().unwrap().tree().roots[0];
         let child = tab.doc.as_ref().unwrap().tree().node(id).children[0];
-        tab.doc.as_mut().unwrap().set_content(child, vec![5]).unwrap();
+        tab.doc
+            .as_mut()
+            .unwrap()
+            .set_content(child, vec![5])
+            .unwrap();
         tab.doc_changed();
         sync_input_text(&mut tab);
         assert_eq!(tab.input_text, "MAMCAQU=", "keeps the Base64 format");

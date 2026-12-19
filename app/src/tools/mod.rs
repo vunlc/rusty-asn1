@@ -53,7 +53,11 @@ pub fn sync_input(app: &mut RustyApp) {
         }
         _ => {
             app.tools.hashes.cache = None;
-            app.tools.input_anchor = Some(InputAnchor { seq: app.tool_input_seq, tab: now.0, selected: now.1 });
+            app.tools.input_anchor = Some(InputAnchor {
+                seq: app.tool_input_seq,
+                tab: now.0,
+                selected: now.1,
+            });
         }
     }
 }
@@ -68,7 +72,10 @@ const TOOLS: [(ToolKind, &str); 6] = [
 ];
 
 pub fn show_tool(ui: &mut Ui, app: &mut RustyApp, kind: ToolKind) {
-    egui::Panel::left("tool_list").exact_size(LIST_WIDTH).resizable(false).show(ui, |ui| tool_list(app, ui, kind));
+    egui::Panel::left("tool_list")
+        .exact_size(LIST_WIDTH)
+        .resizable(false)
+        .show(ui, |ui| tool_list(app, ui, kind));
     egui::CentralPanel::default().show(ui, |ui| {
         let mut st = std::mem::take(&mut app.tools);
         match kind {
@@ -126,8 +133,12 @@ pub(crate) fn empty_state(ui: &mut Ui, text: &str) {
 
 /// A small copy icon button; true when clicked. The caller copies and toasts.
 pub(crate) fn copy_icon(ui: &mut Ui, name: &str) -> bool {
-    let image = Image::new(icons::ui(ui.ctx(), "copy")).fit_to_exact_size(vec2(14.0, 14.0)).alt_text(name.to_owned());
-    ui.add(Button::image(image).frame(false)).on_hover_text("Copy").clicked()
+    let image = Image::new(icons::ui(ui.ctx(), "copy"))
+        .fit_to_exact_size(vec2(14.0, 14.0))
+        .alt_text(name.to_owned());
+    ui.add(Button::image(image).frame(false))
+        .on_hover_text("Copy")
+        .clicked()
 }
 
 /// A primary-looking button with an icon.
@@ -144,7 +155,11 @@ pub(crate) fn unique_names(names: &[&str]) -> Vec<String> {
         .map(|&n| {
             let count = seen.entry(n).or_insert(0);
             *count += 1;
-            if *count == 1 { n.to_owned() } else { format!("{n} ({count})") }
+            if *count == 1 {
+                n.to_owned()
+            } else {
+                format!("{n} ({count})")
+            }
         })
         .collect()
 }

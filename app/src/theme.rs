@@ -82,7 +82,10 @@ mod tests {
 
     #[test]
     fn tints_use_theme_alpha() {
-        assert_eq!(tlv_tints(false)[0], Color32::from_rgba_unmultiplied(0xC8, 0x51, 0x2B, 64));
+        assert_eq!(
+            tlv_tints(false)[0],
+            Color32::from_rgba_unmultiplied(0xC8, 0x51, 0x2B, 64)
+        );
         assert_eq!(tlv_tints(true)[2].a(), 90);
     }
 }

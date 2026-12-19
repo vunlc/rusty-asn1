@@ -2,9 +2,9 @@
 
 use crate::app::{RustyApp, Screen, TOAST_SECONDS, ToolKind};
 use crate::theme::ThemePref;
-use crate::workbench::{actions, details, hex_view, input_panel, open};
-use crate::workbench::tree_view::{self, ViewCtx};
 use crate::workbench::TabView;
+use crate::workbench::tree_view::{self, ViewCtx};
+use crate::workbench::{actions, details, hex_view, input_panel, open};
 use crate::{fonts, icons};
 use egui::{Align, Atom, Button, Image, Layout, RichText, Sense, Ui, vec2};
 
@@ -20,12 +20,10 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
         egui::Panel::top("tab_bar").show(ui, |ui| tab_bar(app, ui));
     }
     egui::CentralPanel::default().show(ui, |ui| match app.screen {
-        Screen::Workbench => {
-            match app.active {
-                None => empty_state(app, ui),
-                Some(i) => document(app, ui, i),
-            }
-        }
+        Screen::Workbench => match app.active {
+            None => empty_state(app, ui),
+            Some(i) => document(app, ui, i),
+        },
         Screen::Tool(kind) => crate::tools::show_tool(ui, app, kind),
         Screen::Settings => crate::settings_view::show(app, ui),
         Screen::About => crate::about::show(ui),
@@ -41,11 +39,16 @@ fn toasts(app: &mut RustyApp, ctx: &egui::Context) {
     for toast in &mut app.toasts {
         toast.shown_at.get_or_insert(now);
     }
-    app.toasts.retain(|t| now - t.shown_at.unwrap_or(now) < TOAST_SECONDS);
+    app.toasts
+        .retain(|t| now - t.shown_at.unwrap_or(now) < TOAST_SECONDS);
     if app.toasts.is_empty() {
         return;
     }
-    let next_expiry = app.toasts.iter().map(|t| TOAST_SECONDS - (now - t.shown_at.unwrap_or(now))).fold(f64::MAX, f64::min);
+    let next_expiry = app
+        .toasts
+        .iter()
+        .map(|t| TOAST_SECONDS - (now - t.shown_at.unwrap_or(now)))
+        .fold(f64::MAX, f64::min);
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(next_expiry.max(0.05)));
     egui::Area::new(egui::Id::NULL.with("toasts"))
         .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -32.0))
@@ -64,7 +67,11 @@ fn toasts(app: &mut RustyApp, ctx: &egui::Context) {
 
 fn strong_text(ui: &mut Ui, text: &str, size: f32) {
     let color = ui.visuals().strong_text_color();
-    ui.label(RichText::new(text).font(egui::FontId::new(size, fonts::semibold())).color(color));
+    ui.label(
+        RichText::new(text)
+            .font(egui::FontId::new(size, fonts::semibold()))
+            .color(color),
+    );
 }
 
 pub(crate) fn heading(ui: &mut Ui, text: &str) {
@@ -95,7 +102,8 @@ fn sidebar(app: &mut RustyApp, ui: &mut Ui) {
                 ("settings", "Settings", Screen::Settings),
             ];
             for (icon_name, label, target) in items {
-                let selected = std::mem::discriminant(&app.screen) == std::mem::discriminant(&target);
+                let selected =
+                    std::mem::discriminant(&app.screen) == std::mem::discriminant(&target);
                 if nav_item(ui, icon_name, label, selected).clicked() && !selected {
                     app.screen = target;
                 }
@@ -154,7 +162,8 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
             if ui.add(button).clicked() {
                 activate = Some(i);
             }
-            let image = icon(icons::ui(&ctx, "close"), 12.0).alt_text(format!("Close {}", tab.name));
+            let image =
+                icon(icons::ui(&ctx, "close"), 12.0).alt_text(format!("Close {}", tab.name));
             if ui.add(Button::image(image).frame(false)).clicked() {
                 close = Some(i);
             }
@@ -166,7 +175,11 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
         }
         if !app.tabs.is_empty() {
             let image = icon(icons::ui(&ctx, "open"), 16.0).alt_text("Open file…");
-            if ui.add(Button::image(image).frame(false)).on_hover_text("Open file…").clicked() {
+            if ui
+                .add(Button::image(image).frame(false))
+                .on_hover_text("Open file…")
+                .clicked()
+            {
                 open_file = true;
             }
             let image = icon(icons::ui(&ctx, "samples"), 16.0).alt_text("Samples");
@@ -187,7 +200,9 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
 /// The selection and size of the active document.
 fn status_bar(app: &mut RustyApp, ui: &mut Ui) {
     let text = match app.active.and_then(|i| app.tabs.get(i)) {
-        Some(tab) if app.screen == Screen::Workbench && tab.doc.is_some() => Some(hex_view::status_text(tab)),
+        Some(tab) if app.screen == Screen::Workbench && tab.doc.is_some() => {
+            Some(hex_view::status_text(tab))
+        }
         _ => None,
     };
     match text {
@@ -204,7 +219,10 @@ fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.5 - 170.0).max(0.0));
-        ui.add(Image::new(icons::illustration(&ctx, "empty-workbench")).fit_to_exact_size(vec2(240.0, 160.0)));
+        ui.add(
+            Image::new(icons::illustration(&ctx, "empty-workbench"))
+                .fit_to_exact_size(vec2(240.0, 160.0)),
+        );
         ui.add_space(12.0);
         strong_text(ui, "Open ASN.1 data", 20.0);
         ui.label("Drop a file here, paste PEM, Base64 or hex, or open a sample.");
@@ -229,7 +247,9 @@ fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
 /// The active document: its tree, or the input view with the decode error.
 fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
     let modal_open = app.modal_open();
-    let Some(tab) = app.tabs.get_mut(index) else { return };
+    let Some(tab) = app.tabs.get_mut(index) else {
+        return;
+    };
     let mut session_changed = false;
     egui::Panel::top("view_switch").show(ui, |ui| {
         session_changed |= input_panel::view_switch(ui, tab, &app.schemas);
@@ -246,13 +266,26 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
             let mut out = None;
             let mut details_out = None;
             let mut hex_selected = false;
-            egui::Panel::left("tree_pane").resizable(true).default_size(440.0).size_range(260.0..=1000.0).show(ui, |ui| {
-                out = Some(tree_view::show_tree(ui, tab, &ctx));
-            });
-            egui::Panel::bottom("details_pane").resizable(true).default_size(180.0).size_range(40.0..=600.0).show(ui, |ui| {
-                ui.set_min_height(ui.available_height());
-                details_out = Some(ui.push_id(("details", index), |ui| details::show_details(ui, tab, &ctx)).inner);
-            });
+            egui::Panel::left("tree_pane")
+                .resizable(true)
+                .default_size(440.0)
+                .size_range(260.0..=1000.0)
+                .show(ui, |ui| {
+                    out = Some(tree_view::show_tree(ui, tab, &ctx));
+                });
+            egui::Panel::bottom("details_pane")
+                .resizable(true)
+                .default_size(180.0)
+                .size_range(40.0..=600.0)
+                .show(ui, |ui| {
+                    ui.set_min_height(ui.available_height());
+                    details_out = Some(
+                        ui.push_id(("details", index), |ui| {
+                            details::show_details(ui, tab, &ctx)
+                        })
+                        .inner,
+                    );
+                });
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.push_id(index, |ui| hex_selected = hex_view::show_hex(ui, tab));
             });
@@ -277,7 +310,11 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
         TabView::Input => {
             let now = ui.input(|i| i.time);
             egui::CentralPanel::default().show(ui, |ui| {
-                session_changed |= ui.push_id(index, |ui| input_panel::show_input(ui, tab, now, &app.schemas)).inner;
+                session_changed |= ui
+                    .push_id(index, |ui| {
+                        input_panel::show_input(ui, tab, now, &app.schemas)
+                    })
+                    .inner;
             });
         }
     }

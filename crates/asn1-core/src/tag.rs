@@ -150,29 +150,56 @@ mod tests {
     use super::*;
 
     fn t(class: TagClass, number: u32) -> Tag {
-        Tag { class, constructed: false, number }
+        Tag {
+            class,
+            constructed: false,
+            number,
+        }
     }
 
-    #[test] fn display_names() {
+    #[test]
+    fn display_names() {
         assert_eq!(t(TagClass::Universal, 16).display_name(), "SEQUENCE");
-        assert_eq!(t(TagClass::Universal, 6).display_name(), "OBJECT IDENTIFIER");
+        assert_eq!(
+            t(TagClass::Universal, 6).display_name(),
+            "OBJECT IDENTIFIER"
+        );
         assert_eq!(t(TagClass::Universal, 23).display_name(), "UTCTime");
         assert_eq!(t(TagClass::Universal, 12).display_name(), "UTF8String");
         assert_eq!(t(TagClass::Context, 0).display_name(), "[0]");
-        assert_eq!(t(TagClass::Application, 1).display_name(), "[APPLICATION 1]");
+        assert_eq!(
+            t(TagClass::Application, 1).display_name(),
+            "[APPLICATION 1]"
+        );
         assert_eq!(t(TagClass::Private, 2).display_name(), "[PRIVATE 2]");
         assert_eq!(t(TagClass::Universal, 31).display_name(), "UNIVERSAL 31");
     }
-    #[test] fn families_and_icons_exist() {
+    #[test]
+    fn families_and_icons_exist() {
         assert_eq!(t(TagClass::Universal, 3).family().icon_name(), "bit-string");
         assert_eq!(t(TagClass::Universal, 24).family(), NodeFamily::Time);
         assert_eq!(t(TagClass::Universal, 8).family(), NodeFamily::Unknown);
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/icons/node/");
-        for f in [NodeFamily::Sequence, NodeFamily::Set, NodeFamily::Encapsulated, NodeFamily::Context,
-            NodeFamily::Application, NodeFamily::Private, NodeFamily::Integer, NodeFamily::Enumerated,
-            NodeFamily::Boolean, NodeFamily::Real, NodeFamily::Oid, NodeFamily::String, NodeFamily::Time,
-            NodeFamily::BitString, NodeFamily::OctetString, NodeFamily::Null, NodeFamily::Unknown,
-            NodeFamily::Malformed] {
+        for f in [
+            NodeFamily::Sequence,
+            NodeFamily::Set,
+            NodeFamily::Encapsulated,
+            NodeFamily::Context,
+            NodeFamily::Application,
+            NodeFamily::Private,
+            NodeFamily::Integer,
+            NodeFamily::Enumerated,
+            NodeFamily::Boolean,
+            NodeFamily::Real,
+            NodeFamily::Oid,
+            NodeFamily::String,
+            NodeFamily::Time,
+            NodeFamily::BitString,
+            NodeFamily::OctetString,
+            NodeFamily::Null,
+            NodeFamily::Unknown,
+            NodeFamily::Malformed,
+        ] {
             let p = format!("{dir}{}.svg", f.icon_name());
             assert!(std::path::Path::new(&p).exists(), "{p}");
         }

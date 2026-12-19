@@ -8,7 +8,10 @@ fn asn1viewer_fixtures_match() {
     let tsv = std::fs::read_to_string(manifest.join("tests/fixtures/samples.tsv")).unwrap();
     let mut failures = Vec::new();
     let mut rows = 0;
-    for line in tsv.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+    for line in tsv
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+    {
         rows += 1;
         let c: Vec<&str> = line.split('|').collect();
         let path = if let Some(f) = c[0].strip_prefix("samples/") {
@@ -27,12 +30,22 @@ fn asn1viewer_fixtures_match() {
                 total += 1;
                 stack.extend(t.node(id).children.iter().copied());
             }
-            Ok(vec![d.bytes.len(), d.bytes[r.start] as usize, r.children.len(), total, r.end])
+            Ok(vec![
+                d.bytes.len(),
+                d.bytes[r.start] as usize,
+                r.children.len(),
+                total,
+                r.end,
+            ])
         });
         if got.as_ref() != Ok(&want) {
             failures.push(format!("{}: want {want:?}, got {got:?}", c[0]));
         }
     }
     assert_eq!(rows, 22, "expected 22 fixture rows");
-    assert!(failures.is_empty(), "fixture mismatches:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "fixture mismatches:\n{}",
+        failures.join("\n")
+    );
 }

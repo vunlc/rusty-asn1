@@ -52,7 +52,13 @@ fn is_spoofing(c: char) -> bool {
 
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() || is_spoofing(c) { '.' } else { c })
+        .map(|c| {
+            if c.is_control() || is_spoofing(c) {
+                '.'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -424,7 +430,10 @@ mod tests {
         let t = crate::parse::parse(&b).unwrap();
         let r = OidRegistry::builtin();
         let c = dump_certutil(&t, &b, &r);
-        assert!(c.lines().all(|l| l.chars().count() <= 64 * 3 + 120), "line too long");
+        assert!(
+            c.lines().all(|l| l.chars().count() <= 64 * 3 + 120),
+            "line too long"
+        );
         assert!(dump_openssl(&t, &b, &r).contains("d=199"));
     }
 
@@ -443,10 +452,7 @@ mod tests {
         let t = crate::parse::parse(&b).unwrap();
         let r = OidRegistry::builtin();
         for d in [dump_openssl(&t, &b, &r), dump_certutil(&t, &b, &r)] {
-            assert!(
-                d.lines().any(|l| l.contains(" [error: ")),
-                "{d}"
-            );
+            assert!(d.lines().any(|l| l.contains(" [error: ")), "{d}");
         }
     }
 }

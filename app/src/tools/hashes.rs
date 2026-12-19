@@ -30,9 +30,12 @@ pub(super) struct HashCache {
 
 /// The bytes after the header of the element at the start of `element`; `None` if it can't be parsed.
 fn value_of(element: &[u8]) -> Option<Vec<u8>> {
-    Document::from_bytes(element.to_vec())
-        .ok()
-        .and_then(|doc| doc.tree().roots.first().map(|&r| doc.content_bytes(r).to_vec()))
+    Document::from_bytes(element.to_vec()).ok().and_then(|doc| {
+        doc.tree()
+            .roots
+            .first()
+            .map(|&r| doc.content_bytes(r).to_vec())
+    })
 }
 
 /// A key, a title, the whole element and (if it can be found) its value.
@@ -41,15 +44,30 @@ type Source = (HashKey, String, Vec<u8>, Option<Vec<u8>>);
 /// The element to hash: its title, whole bytes and value bytes, with the key they were taken under.
 fn source(app: &RustyApp) -> Option<Source> {
     if let Some((title, bytes)) = &app.tool_input {
-        let key = HashKey { uid: 0, generation: 0, path: None, title: title.clone() };
+        let key = HashKey {
+            uid: 0,
+            generation: 0,
+            path: None,
+            title: title.clone(),
+        };
         return Some((key, title.clone(), bytes.clone(), value_of(bytes)));
     }
     let tab = app.active.and_then(|i| app.tabs.get(i))?;
     let doc = tab.doc.as_ref()?;
     let id = tab.selected_id()?;
     let title = format!("{} › {}", tab.name, doc.tree().node(id).tag.display_name());
-    let key = HashKey { uid: tab.uid, generation: tab.doc_generation, path: tab.selected.clone(), title: String::new() };
-    Some((key, title, doc.element_bytes(id).to_vec(), Some(doc.content_bytes(id).to_vec())))
+    let key = HashKey {
+        uid: tab.uid,
+        generation: tab.doc_generation,
+        path: tab.selected.clone(),
+        title: String::new(),
+    };
+    Some((
+        key,
+        title,
+        doc.element_bytes(id).to_vec(),
+        Some(doc.content_bytes(id).to_vec()),
+    ))
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut HashesState) {
@@ -65,7 +83,16 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut HashesState) {
             empty_state(ui, "Select an element in the workbench to see its hashes.");
             return;
         };
-        let rows = HashAlg::ALL.iter().map(|&a| (a.name(), digest_hex(a, &whole), value.as_ref().map(|v| digest_hex(a, v)))).collect();
+        let rows = HashAlg::ALL
+            .iter()
+            .map(|&a| {
+                (
+                    a.name(),
+                    digest_hex(a, &whole),
+                    value.as_ref().map(|v| digest_hex(a, v)),
+                )
+            })
+            .collect();
         st.cache = Some(HashCache { key, title, rows });
     }
     let Some(cache) = &st.cache else { return };
@@ -109,9 +136,19 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut HashesState) {
 /// What the cache key would be for the current source, without hashing anything.
 fn wanted_key(app: &RustyApp) -> Option<HashKey> {
     if let Some((title, _)) = &app.tool_input {
-        return Some(HashKey { uid: 0, generation: 0, path: None, title: title.clone() });
+        return Some(HashKey {
+            uid: 0,
+            generation: 0,
+            path: None,
+            title: title.clone(),
+        });
     }
     let tab = app.active.and_then(|i| app.tabs.get(i))?;
     tab.selected_id()?;
-    Some(HashKey { uid: tab.uid, generation: tab.doc_generation, path: tab.selected.clone(), title: String::new() })
+    Some(HashKey {
+        uid: tab.uid,
+        generation: tab.doc_generation,
+        path: tab.selected.clone(),
+        title: String::new(),
+    })
 }

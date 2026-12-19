@@ -48,10 +48,14 @@ fn converter_hex_to_pem() {
     h.run();
     h.get_by_label("Converter input").click();
     h.run();
-    h.get_by_label("Converter input").type_text("30 03 02 01 01");
+    h.get_by_label("Converter input")
+        .type_text("30 03 02 01 01");
     h.run();
     h.run();
-    let output = h.get_by_label("Converter output").value().unwrap_or_default();
+    let output = h
+        .get_by_label("Converter output")
+        .value()
+        .unwrap_or_default();
     assert!(output.contains("MAMCAQE="), "output was {output:?}");
     assert!(output.contains("BEGIN TEST"));
 }
@@ -73,14 +77,23 @@ fn converter_invalid_pem_label_shows_an_error() {
     h.get_by_label("PEM label").type_text("X");
     h.run();
     h.get_by_label("The label can't contain dashes.");
-    assert_eq!(h.get_by_label("Converter output").value().unwrap_or_default(), "");
+    assert_eq!(
+        h.get_by_label("Converter output")
+            .value()
+            .unwrap_or_default(),
+        ""
+    );
 }
 
 #[test]
 fn converter_open_in_workbench_creates_a_tab() {
     let mut h = harness();
     tool(&mut h, ToolKind::Converter);
-    assert!(h.get_by_label("Open in workbench").accesskit_node().is_disabled());
+    assert!(
+        h.get_by_label("Open in workbench")
+            .accesskit_node()
+            .is_disabled()
+    );
     h.state_mut().tools.converter.input = "30 03 02 01 01".into();
     h.get_by_label("Converter input").click();
     h.get_by_label("Converter input").type_text(" ");
@@ -136,7 +149,10 @@ fn oid_delete_removes_a_user_entry() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = dir_harness(dir.path().to_path_buf());
     h.run();
-    h.state_mut().oids.set_user("1.2.3.4", "my test oid").unwrap();
+    h.state_mut()
+        .oids
+        .set_user("1.2.3.4", "my test oid")
+        .unwrap();
     tool(&mut h, ToolKind::OidDictionary);
     h.get_by_label("Delete 1.2.3.4").click();
     h.run();
@@ -170,7 +186,8 @@ fn hashes_without_a_selection_show_the_empty_state() {
 fn tool_input_is_dropped_when_the_selection_changes() {
     let mut h = harness();
     open(&mut h, "t", &SMALL);
-    h.state_mut().set_tool_input("t › INTEGER".into(), vec![0x02, 0x01, 0x01]);
+    h.state_mut()
+        .set_tool_input("t › INTEGER".into(), vec![0x02, 0x01, 0x01]);
     tool(&mut h, ToolKind::Hashes);
     h.get_by_label("t › INTEGER");
     h.state_mut().tabs[0].selected = Some(NodePath(vec![0]));
@@ -203,7 +220,10 @@ fn modules_apply_failure_toasts() {
 #[test]
 fn modules_apply_success_replaces_labels() {
     let mut h = harness();
-    let (_, cert) = rusty_asn1::workbench::open::SAMPLES.iter().find(|(n, _)| *n == "X509.cer").unwrap();
+    let (_, cert) = rusty_asn1::workbench::open::SAMPLES
+        .iter()
+        .find(|(n, _)| *n == "X509.cer")
+        .unwrap();
     open(&mut h, "X509.cer", cert);
     h.state_mut().tabs[0].labels = None;
     h.state_mut().tabs[0].selected = Some(NodePath(vec![0]));
@@ -212,7 +232,10 @@ fn modules_apply_success_replaces_labels() {
     h.get_by_label("Apply to selection").click();
     h.run();
     assert!(toast_texts(&h).contains(&"Applied Certificate".to_owned()));
-    assert_eq!(h.state().tabs[0].labels.as_ref().unwrap().type_name, "Certificate");
+    assert_eq!(
+        h.state().tabs[0].labels.as_ref().unwrap().type_name,
+        "Certificate"
+    );
 }
 
 fn select_type(h: &mut Harness, name: &str) {
@@ -223,7 +246,13 @@ fn select_type(h: &mut Harness, name: &str) {
         .modules
         .iter()
         .enumerate()
-        .find_map(|(m, module)| module.types.iter().position(|(n, _)| n == name).map(|t| (m, t)))
+        .find_map(|(m, module)| {
+            module
+                .types
+                .iter()
+                .position(|(n, _)| n == name)
+                .map(|t| (m, t))
+        })
         .unwrap();
     app.tools.modules.module = Some(m);
     app.tools.modules.ty = Some(t);
@@ -286,8 +315,14 @@ fn tool_converter_snapshot() {
 #[test]
 fn tool_compare_snapshot() {
     let mut h = harness();
-    let (_, a) = rusty_asn1::workbench::open::SAMPLES.iter().find(|(n, _)| *n == "X509.cer").unwrap();
-    let (_, b) = rusty_asn1::workbench::open::SAMPLES.iter().find(|(n, _)| *n == "Test_MultiBytesTag.crt").unwrap();
+    let (_, a) = rusty_asn1::workbench::open::SAMPLES
+        .iter()
+        .find(|(n, _)| *n == "X509.cer")
+        .unwrap();
+    let (_, b) = rusty_asn1::workbench::open::SAMPLES
+        .iter()
+        .find(|(n, _)| *n == "Test_MultiBytesTag.crt")
+        .unwrap();
     open(&mut h, "X509.cer", a);
     open(&mut h, "Test_MultiBytesTag.crt", b);
     tool(&mut h, ToolKind::Compare);
@@ -324,13 +359,20 @@ fn converted_private_key_stays_private_and_out_of_the_session() {
     h.run();
     assert!(h.state().tabs[0].holds_private_key());
     h.state_mut().save_session_now();
-    assert!(rusty_asn1::state::load_session(dir.path()).iter().all(|t| t.unsaved_b64.is_none()));
+    assert!(
+        rusty_asn1::state::load_session(dir.path())
+            .iter()
+            .all(|t| t.unsaved_b64.is_none())
+    );
 }
 
 #[test]
 fn applying_a_type_keeps_a_private_key_private() {
     let mut h = harness();
-    let (_, key) = rusty_asn1::workbench::open::SAMPLES.iter().find(|(n, _)| *n == "PKCS8_RSA_PRIVATE.pem").unwrap();
+    let (_, key) = rusty_asn1::workbench::open::SAMPLES
+        .iter()
+        .find(|(n, _)| *n == "PKCS8_RSA_PRIVATE.pem")
+        .unwrap();
     open(&mut h, "k.pem", key);
     assert!(h.state().tabs[0].holds_private_key());
     h.state_mut().tabs[0].selected = Some(NodePath(vec![0]));
@@ -345,7 +387,10 @@ fn applying_a_type_keeps_a_private_key_private() {
     let tab = &mut app.tabs[0];
     tab.pem_labels.clear();
     tab.input_text.clear();
-    tab.labels = Some(asn1_core::schema::Labels { type_name: "PrivateKeyInfo".into(), fields: Default::default() });
+    tab.labels = Some(asn1_core::schema::Labels {
+        type_name: "PrivateKeyInfo".into(),
+        fields: Default::default(),
+    });
     assert!(tab.holds_private_key());
     select_type(&mut h, "AlgorithmIdentifier");
     h.state_mut().tabs[0].selected = Some(NodePath(vec![0, 1]));
@@ -353,6 +398,9 @@ fn applying_a_type_keeps_a_private_key_private() {
     h.get_by_label("Apply to selection").click();
     h.run();
     assert!(toast_texts(&h).contains(&"Applied AlgorithmIdentifier".to_owned()));
-    assert_eq!(h.state().tabs[0].labels.as_ref().unwrap().type_name, "AlgorithmIdentifier");
+    assert_eq!(
+        h.state().tabs[0].labels.as_ref().unwrap().type_name,
+        "AlgorithmIdentifier"
+    );
     assert!(h.state().tabs[0].holds_private_key());
 }

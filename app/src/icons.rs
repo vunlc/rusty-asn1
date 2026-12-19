@@ -141,7 +141,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 fn lookup(set: &str, name: &str) -> Option<&'static [u8]> {
-    TABLE.iter().find(|(s, n, _)| *s == set && *n == name).map(|(_, _, b)| *b)
+    TABLE
+        .iter()
+        .find(|(s, n, _)| *s == set && *n == name)
+        .map(|(_, _, b)| *b)
 }
 
 /// Every embedded SVG as `(set, name, bytes)`.
@@ -163,7 +166,10 @@ fn themed(ctx: &egui::Context, set: &'static str, name: &str) -> ImageSource<'st
 fn themed_with(set: &'static str, name: &str, color: egui::Color32) -> ImageSource<'static> {
     let Some(raw) = lookup(set, name) else {
         debug_assert!(false, "unknown {set} icon: {name}");
-        return ImageSource::Bytes { uri: Cow::Borrowed("bytes://icon/missing.svg"), bytes: Bytes::Static(b"") };
+        return ImageSource::Bytes {
+            uri: Cow::Borrowed("bytes://icon/missing.svg"),
+            bytes: Bytes::Static(b""),
+        };
     };
     let rgb = rgb_hex(color);
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -174,7 +180,8 @@ fn themed_with(set: &'static str, name: &str, color: egui::Color32) -> ImageSour
         .unwrap()
         .entry(key)
         .or_insert_with(|| {
-            let text = String::from_utf8_lossy(raw).replace("currentColor", &format!("#{}", rgb.to_uppercase()));
+            let text = String::from_utf8_lossy(raw)
+                .replace("currentColor", &format!("#{}", rgb.to_uppercase()));
             Arc::from(text.into_bytes())
         })
         .clone();
@@ -194,7 +201,10 @@ fn plain(set: &'static str, name: &str) -> ImageSource<'static> {
         },
         None => {
             debug_assert!(false, "unknown {set} icon: {name}");
-            ImageSource::Bytes { uri: Cow::Borrowed("bytes://icon/missing.svg"), bytes: Bytes::Static(b"") }
+            ImageSource::Bytes {
+                uri: Cow::Borrowed("bytes://icon/missing.svg"),
+                bytes: Bytes::Static(b""),
+            }
         }
     }
 }
@@ -243,9 +253,13 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_theme(egui::ThemePreference::Light);
         let hex = rgb_hex(crate::theme::fg(&ctx));
-        let ImageSource::Bytes { uri, bytes } = ui(&ctx, "close") else { panic!("expected bytes") };
+        let ImageSource::Bytes { uri, bytes } = ui(&ctx, "close") else {
+            panic!("expected bytes")
+        };
         assert!(uri.contains(&hex), "{uri} should contain {hex}");
-        let Bytes::Shared(b) = bytes else { panic!("expected shared bytes") };
+        let Bytes::Shared(b) = bytes else {
+            panic!("expected shared bytes")
+        };
         assert!(!String::from_utf8_lossy(&b).contains("currentColor"));
     }
 
@@ -265,7 +279,8 @@ mod tests {
     fn every_table_entry_is_an_svg() {
         assert_eq!(all().count(), 76 + 11 + 18 + 11 + 7 + 1);
         for (set, name, bytes) in all() {
-            let text = std::str::from_utf8(bytes).unwrap_or_else(|_| panic!("{set}/{name} is not UTF-8"));
+            let text =
+                std::str::from_utf8(bytes).unwrap_or_else(|_| panic!("{set}/{name} is not UTF-8"));
             assert!(text.contains("<svg"), "{set}/{name} is not an SVG");
         }
     }
@@ -273,8 +288,26 @@ mod tests {
     #[test]
     fn every_node_family_has_a_chip() {
         use NodeFamily::*;
-        for f in [Sequence, Set, Encapsulated, Context, Application, Private, Integer, Enumerated, Boolean,
-            Real, Oid, String, Time, BitString, OctetString, Null, Unknown, Malformed] {
+        for f in [
+            Sequence,
+            Set,
+            Encapsulated,
+            Context,
+            Application,
+            Private,
+            Integer,
+            Enumerated,
+            Boolean,
+            Real,
+            Oid,
+            String,
+            Time,
+            BitString,
+            OctetString,
+            Null,
+            Unknown,
+            Malformed,
+        ] {
             assert!(lookup("node", f.icon_name()).is_some(), "{}", f.icon_name());
         }
     }

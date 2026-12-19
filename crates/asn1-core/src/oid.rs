@@ -49,7 +49,11 @@ pub fn decode_relative_oid(content: &[u8]) -> Result<String, OidError> {
         return Err(OidError::Empty);
     }
     let arcs = decode_arcs(content)?;
-    Ok(arcs.iter().map(u128::to_string).collect::<Vec<_>>().join("."))
+    Ok(arcs
+        .iter()
+        .map(u128::to_string)
+        .collect::<Vec<_>>()
+        .join("."))
 }
 
 fn decode_arcs(content: &[u8]) -> Result<Vec<u128>, OidError> {
@@ -141,7 +145,10 @@ impl OidRegistry {
                 }
             }
         }
-        Self { builtin, user: BTreeMap::new() }
+        Self {
+            builtin,
+            user: BTreeMap::new(),
+        }
     }
 
     /// User entries win over built-in ones.
@@ -154,7 +161,8 @@ impl OidRegistry {
 
     pub fn set_user(&mut self, dotted: &str, name: &str) -> Result<(), OidError> {
         encode_oid(dotted)?;
-        self.user.insert(dotted.trim().to_string(), name.to_string());
+        self.user
+            .insert(dotted.trim().to_string(), name.to_string());
         Ok(())
     }
 
@@ -202,9 +210,10 @@ impl OidRegistry {
 
     pub fn save_user(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent()
-            && !dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(dir)?;
-            }
+            && !dir.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(dir)?;
+        }
         let text = serde_json::to_string_pretty(&self.user)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         std::fs::write(path, text)
@@ -222,7 +231,9 @@ mod tests {
             encode_oid("1.2.840.113549.1.1.11").unwrap(),
             hex::decode("2a864886f70d01010b").unwrap()
         );
-        assert!(encode_oid("3.1").is_err() && encode_oid("1.40").is_err() && encode_oid("1").is_err());
+        assert!(
+            encode_oid("3.1").is_err() && encode_oid("1.40").is_err() && encode_oid("1").is_err()
+        );
     }
 
     #[test]
@@ -254,9 +265,15 @@ mod tests {
     fn registry_search_and_persistence() {
         let mut r = OidRegistry::builtin();
         let hits = r.search("COMMONNAME", 5);
-        assert!(hits.iter().any(|h| h.0 == "2.5.4.3" && h.2 == OidSource::Builtin));
+        assert!(
+            hits.iter()
+                .any(|h| h.0 == "2.5.4.3" && h.2 == OidSource::Builtin)
+        );
         r.set_user("1.2.3.4", "mine").unwrap();
-        assert_eq!(r.search("mine", 5), vec![("1.2.3.4".into(), "mine".into(), OidSource::User)]);
+        assert_eq!(
+            r.search("mine", 5),
+            vec![("1.2.3.4".into(), "mine".into(), OidSource::User)]
+        );
         assert!(r.search("", 3).len() == 3);
 
         let dir = std::env::temp_dir().join(format!("rusty-asn1-oid-{}", std::process::id()));

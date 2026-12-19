@@ -17,7 +17,11 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
     section(ui, "Theme");
     let mut pref = app.settings.theme;
     ui.horizontal(|ui| {
-        for (value, label) in [(ThemePref::System, "System"), (ThemePref::Light, "Light"), (ThemePref::Dark, "Dark")] {
+        for (value, label) in [
+            (ThemePref::System, "System"),
+            (ThemePref::Light, "Light"),
+            (ThemePref::Dark, "Dark"),
+        ] {
             ui.selectable_value(&mut pref, value, label);
         }
     });
@@ -47,4 +51,3 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
         app.screen = crate::app::Screen::About;
     }
 }
-

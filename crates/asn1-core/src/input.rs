@@ -52,7 +52,11 @@ pub fn decode_input(raw: &[u8]) -> Result<Decoded, InputError> {
         }
     }
     if crate::parse::is_plausible_der(raw) {
-        return Ok(Decoded { bytes: raw.to_vec(), format: InputFormat::Der, pem_labels: Vec::new() });
+        return Ok(Decoded {
+            bytes: raw.to_vec(),
+            format: InputFormat::Der,
+            pem_labels: Vec::new(),
+        });
     }
     Err(text_err)
 }
@@ -65,8 +69,16 @@ fn text_from_bom(raw: &[u8]) -> Option<Option<String>> {
             return None;
         }
         let units: Vec<u16> = body
-            .as_chunks::<2>().0.iter()
-            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
             .collect();
         String::from_utf16(&units).ok()
     };
@@ -91,10 +103,18 @@ pub fn decode_text(text: &str) -> Result<Decoded, InputError> {
         return decode_pem(text);
     }
     if let Some(bytes) = decode_hex(text) {
-        return Ok(Decoded { bytes, format: InputFormat::Hex, pem_labels: Vec::new() });
+        return Ok(Decoded {
+            bytes,
+            format: InputFormat::Hex,
+            pem_labels: Vec::new(),
+        });
     }
     if let Some(bytes) = decode_base64(text) {
-        return Ok(Decoded { bytes, format: InputFormat::Base64, pem_labels: Vec::new() });
+        return Ok(Decoded {
+            bytes,
+            format: InputFormat::Base64,
+            pem_labels: Vec::new(),
+        });
     }
     Err(InputError::NotRecognised)
 }
@@ -121,7 +141,11 @@ pub(crate) fn decode_pem(text: &str) -> Result<Decoded, InputError> {
     if labels.is_empty() {
         return Err(InputError::NotRecognised);
     }
-    Ok(Decoded { bytes, format: InputFormat::Pem, pem_labels: labels })
+    Ok(Decoded {
+        bytes,
+        format: InputFormat::Pem,
+        pem_labels: labels,
+    })
 }
 
 pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
@@ -152,76 +176,141 @@ pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    #[test] fn decode_text_hex_with_whitespace() {
-        assert_eq!(decode_text("30 03\r\n02\t01 01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+    #[test]
+    fn decode_text_hex_with_whitespace() {
+        assert_eq!(
+            decode_text("30 03\r\n02\t01 01").unwrap().bytes,
+            vec![0x30, 3, 2, 1, 1]
+        );
     }
-    #[test] fn decode_text_hex_with_colons_and_prefixes() {
-        assert_eq!(decode_text("30:03:02:01:01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
-        assert_eq!(decode_text("0x30, 0x03, 0x02, 0x01, 0x01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+    #[test]
+    fn decode_text_hex_with_colons_and_prefixes() {
+        assert_eq!(
+            decode_text("30:03:02:01:01").unwrap().bytes,
+            vec![0x30, 3, 2, 1, 1]
+        );
+        assert_eq!(
+            decode_text("0x30, 0x03, 0x02, 0x01, 0x01").unwrap().bytes,
+            vec![0x30, 3, 2, 1, 1]
+        );
     }
-    #[test] fn decode_text_strips_bom() {
-        assert_eq!(decode_text("\u{feff}30 03 02 01 01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+    #[test]
+    fn decode_text_strips_bom() {
+        assert_eq!(
+            decode_text("\u{feff}30 03 02 01 01").unwrap().bytes,
+            vec![0x30, 3, 2, 1, 1]
+        );
     }
-    #[test] fn decode_input_utf16_with_bom() {
-        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain("30 03 02 01 01".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    #[test]
+    fn decode_input_utf16_with_bom() {
+        let le: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain("30 03 02 01 01".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
         assert_eq!(decode_input(&le).unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
-        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain("30 03 02 01 01".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        let be: Vec<u8> = [0xfe, 0xff]
+            .into_iter()
+            .chain("30 03 02 01 01".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
         assert_eq!(decode_input(&be).unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
-        assert_eq!(decode_input(b"\xef\xbb\xbf30 03 02 01 01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+        assert_eq!(
+            decode_input(b"\xef\xbb\xbf30 03 02 01 01").unwrap().bytes,
+            vec![0x30, 3, 2, 1, 1]
+        );
     }
-    #[test] fn decode_text_bare_base64() {
+    #[test]
+    fn decode_text_bare_base64() {
         let d = decode_text("MAMCAQE=").unwrap();
         assert_eq!(d.bytes, vec![0x30, 3, 2, 1, 1]);
         assert!(matches!(d.format, InputFormat::Base64));
     }
-    #[test] fn decode_text_pem_crlf() {
-        let d = decode_text("-----BEGIN CERTIFICATE-----\r\nMAMCAQE=\r\n-----END CERTIFICATE-----\r\n").unwrap();
+    #[test]
+    fn decode_text_pem_crlf() {
+        let d =
+            decode_text("-----BEGIN CERTIFICATE-----\r\nMAMCAQE=\r\n-----END CERTIFICATE-----\r\n")
+                .unwrap();
         assert_eq!(d.bytes, vec![0x30, 3, 2, 1, 1]);
         assert_eq!(d.pem_labels, vec!["CERTIFICATE".to_string()]);
     }
-    #[test] fn decode_text_multiple_pem_blocks_concatenate() {
+    #[test]
+    fn decode_text_multiple_pem_blocks_concatenate() {
         let t = "-----BEGIN A-----\nMAMCAQE=\n-----END A-----\n-----BEGIN B-----\nMAMCAQI=\n-----END B-----\n";
         let d = decode_text(t).unwrap();
         assert_eq!(d.bytes, vec![0x30, 3, 2, 1, 1, 0x30, 3, 2, 1, 2]);
         assert_eq!(d.pem_labels, vec!["A".to_string(), "B".to_string()]);
     }
-    #[test] fn decode_text_rejects_invalid() {
-        for bad in ["0Z", "123", "%%invalid%%", "   "] { assert!(decode_text(bad).is_err(), "{bad}"); }
+    #[test]
+    fn decode_text_rejects_invalid() {
+        for bad in ["0Z", "123", "%%invalid%%", "   "] {
+            assert!(decode_text(bad).is_err(), "{bad}");
+        }
     }
-    #[test] fn decode_input_rejects_oversize() {
+    #[test]
+    fn decode_input_rejects_oversize() {
         let big = vec![0u8; MAX_INPUT_BYTES + 1];
         assert!(matches!(decode_input(&big), Err(InputError::TooLarge(_))));
     }
-    #[test] fn too_large_message() {
+    #[test]
+    fn too_large_message() {
         let e = InputError::TooLarge(20 * 1024 * 1024);
-        assert_eq!(e.to_string(), "This file is 20.0 MB. Rusty ASN.1 opens files up to 16 MiB.");
+        assert_eq!(
+            e.to_string(),
+            "This file is 20.0 MB. Rusty ASN.1 opens files up to 16 MiB."
+        );
     }
-    #[test] fn decode_input_falls_back_to_text() {
-        assert_eq!(decode_input(b"30 03 02 01 01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+    #[test]
+    fn decode_input_falls_back_to_text() {
+        assert_eq!(
+            decode_input(b"30 03 02 01 01").unwrap().bytes,
+            vec![0x30, 3, 2, 1, 1]
+        );
         assert_eq!(decode_input(&[0xff, 0xfe]), Err(InputError::NotRecognised));
     }
-    #[test] fn text_that_parses_as_asn1_is_still_text() {
+    #[test]
+    fn text_that_parses_as_asn1_is_still_text() {
         // Found by brute force: these ASCII bytes parse as error-free DER covering the input.
         let pem = "-----BEGIN X-----\nHLSUcfKQX40M\n-----END X-----\n";
         assert!(crate::parse::is_plausible_der(pem.as_bytes()));
         let d = decode_input(pem.as_bytes()).unwrap();
         assert_eq!(d.format, InputFormat::Pem);
     }
-    #[test] fn truncated_der_still_opens() {
+    #[test]
+    fn truncated_der_still_opens() {
         let d = decode_input(&[0x30, 0x82, 0x01, 0x00, 0x02, 0x01, 0x01, 0xff, 0x80]).unwrap();
         assert_eq!(d.format, InputFormat::Der);
         let t = crate::parse::parse(&d.bytes).unwrap();
-        assert!(t.node(t.roots[0]).error.as_deref().unwrap().contains("exceeds"));
+        assert!(
+            t.node(t.roots[0])
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("exceeds")
+        );
     }
-    #[test] fn binary_non_asn1_is_not_recognised() {
-        assert_eq!(decode_input(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), Err(InputError::NotRecognised));
-        assert_eq!(decode_input(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]), Err(InputError::NotRecognised));
+    #[test]
+    fn binary_non_asn1_is_not_recognised() {
+        assert_eq!(
+            decode_input(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+            Err(InputError::NotRecognised)
+        );
+        assert_eq!(
+            decode_input(&[
+                0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01
+            ]),
+            Err(InputError::NotRecognised)
+        );
     }
-    #[test] fn ordinary_non_asn1_files_are_not_recognised() {
-        assert_eq!(decode_input(b"{\n  \"a\": 1\n}\n"), Err(InputError::NotRecognised));
+    #[test]
+    fn ordinary_non_asn1_files_are_not_recognised() {
+        assert_eq!(
+            decode_input(b"{\n  \"a\": 1\n}\n"),
+            Err(InputError::NotRecognised)
+        );
         let prose = b"The quick brown fox jumps over the lazy dog, and then it wanders off into the forest to look for lunch.";
         assert_eq!(decode_input(prose), Err(InputError::NotRecognised));
-        let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0x3e, 0, 1, 0, 0, 0];
+        let mut elf = vec![
+            0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0x3e, 0, 1, 0, 0, 0,
+        ];
         elf.extend([0x40, 0x10, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0]);
         elf.extend([0u8; 24]);
         elf.extend([0x40, 0, 0x38, 0, 0x0d, 0, 0x40, 0, 0x1e, 0, 0x1d, 0]);

@@ -13,7 +13,8 @@ fn harness() -> egui_kittest::Harness<'static, RustyApp> {
 fn ensure_dark(h: &mut egui_kittest::Harness<'static, RustyApp>, dark: bool) {
     h.run();
     if h.ctx.global_style().visuals.dark_mode != dark {
-        h.get_by_label(if dark { "Dark mode" } else { "Light mode" }).click();
+        h.get_by_label(if dark { "Dark mode" } else { "Light mode" })
+            .click();
         h.run();
     }
     h.hover_at(egui::pos2(900.0, 700.0));
@@ -84,10 +85,14 @@ fn unsaved_tab_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = dir_harness(dir.path().to_path_buf());
     h.run();
-    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.state_mut()
+        .open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
     {
         let doc = h.state_mut().tabs[0].doc.as_mut().unwrap();
-        let id = doc.tree().by_path(&asn1_core::tree::NodePath(vec![0, 0])).unwrap();
+        let id = doc
+            .tree()
+            .by_path(&asn1_core::tree::NodePath(vec![0, 0]))
+            .unwrap();
         doc.set_content(id, vec![0x02]).unwrap();
     }
     h.state_mut().save_session_now();
@@ -95,7 +100,10 @@ fn unsaved_tab_survives_restart() {
     let app = h2.state();
     assert_eq!(app.tabs.len(), 1);
     assert!(app.tabs[0].is_dirty());
-    assert_eq!(app.tabs[0].doc.as_ref().unwrap().bytes(), &[0x30, 0x03, 0x02, 0x01, 0x02]);
+    assert_eq!(
+        app.tabs[0].doc.as_ref().unwrap().bytes(),
+        &[0x30, 0x03, 0x02, 0x01, 0x02]
+    );
 }
 
 #[test]
@@ -117,7 +125,10 @@ fn missing_file_tab_is_dropped_with_toast() {
     assert!(app.tabs.is_empty());
     assert_eq!(
         app.toasts[0].text,
-        format!("\"gone.der\" is no longer at {} and was not restored.", missing.display())
+        format!(
+            "\"gone.der\" is no longer at {} and was not restored.",
+            missing.display()
+        )
     );
 }
 
@@ -125,11 +136,20 @@ fn missing_file_tab_is_dropped_with_toast() {
 fn garbage_bytes_open_as_input_with_banner() {
     let mut h = harness();
     h.run();
-    h.state_mut().open_bytes("pic.png".into(), vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a], None);
+    h.state_mut().open_bytes(
+        "pic.png".into(),
+        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+        None,
+    );
     let tab = &h.state().tabs[0];
     assert_eq!(tab.view, rusty_asn1::workbench::TabView::Input);
     assert!(tab.doc.is_none());
-    assert!(tab.input_error.as_deref().unwrap().starts_with("This doesn't look like DER, PEM, Base64 or hex. Check"));
+    assert!(
+        tab.input_error
+            .as_deref()
+            .unwrap()
+            .starts_with("This doesn't look like DER, PEM, Base64 or hex. Check")
+    );
 }
 
 #[test]
@@ -138,16 +158,25 @@ fn theme_pref_persists() {
     let mut h = dir_harness(dir.path().to_path_buf());
     h.run();
     let was_dark = h.ctx.global_style().visuals.dark_mode;
-    h.get_by_label(if was_dark { "Light mode" } else { "Dark mode" }).click();
+    h.get_by_label(if was_dark { "Light mode" } else { "Dark mode" })
+        .click();
     h.run();
     drop(h);
-    let want = if was_dark { ThemePref::Light } else { ThemePref::Dark };
+    let want = if was_dark {
+        ThemePref::Light
+    } else {
+        ThemePref::Dark
+    };
     assert_eq!(rusty_asn1::state::Settings::load(dir.path()).theme, want);
     // The kittest harness overrides the theme after the app is built, so check the context directly.
     let ctx = egui::Context::default();
     let app = RustyApp::new_for_test(&ctx, dir.path().to_path_buf());
     assert_eq!(app.settings.theme, want);
-    let expected = if was_dark { egui::ThemePreference::Light } else { egui::ThemePreference::Dark };
+    let expected = if was_dark {
+        egui::ThemePreference::Light
+    } else {
+        egui::ThemePreference::Dark
+    };
     assert_eq!(ctx.options(|o| o.theme_preference), expected);
 }
 
@@ -156,11 +185,16 @@ fn too_large_file_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let big = dir.path().join("big.bin");
     let f = std::fs::File::create(&big).unwrap();
-    f.set_len(asn1_core::input::MAX_INPUT_BYTES as u64 + 1).unwrap();
+    f.set_len(asn1_core::input::MAX_INPUT_BYTES as u64 + 1)
+        .unwrap();
     let mut h = dir_harness(dir.path().join("cfg"));
     h.state_mut().open_path(&big);
     assert!(h.state().tabs.is_empty());
-    assert!(h.state().toasts[0].text.starts_with("This file is 16.0 MB."));
+    assert!(
+        h.state().toasts[0]
+            .text
+            .starts_with("This file is 16.0 MB.")
+    );
 }
 
 fn write_session(dir: &std::path::Path, tab: rusty_asn1::state::SessionTab) {
@@ -181,7 +215,12 @@ fn invalid_session_tab_is_kept_with_error() {
     let tab = &h.state().tabs[0];
     assert_eq!(tab.view, rusty_asn1::workbench::TabView::Input);
     assert!(tab.doc.is_none());
-    assert!(tab.input_error.as_deref().unwrap().starts_with("\"bad\" couldn't be restored: "));
+    assert!(
+        tab.input_error
+            .as_deref()
+            .unwrap()
+            .starts_with("\"bad\" couldn't be restored: ")
+    );
     h.state_mut().save_session_now();
     assert_eq!(rusty_asn1::state::load_session(dir.path()), vec![st]);
 }
@@ -192,12 +231,22 @@ fn oversized_unsaved_b64_is_refused() {
     let big = "A".repeat(asn1_core::input::MAX_INPUT_BYTES * 4 / 3 + 8);
     write_session(
         dir.path(),
-        rusty_asn1::state::SessionTab { name: "big".into(), path: None, unsaved_b64: Some(big), selected: None },
+        rusty_asn1::state::SessionTab {
+            name: "big".into(),
+            path: None,
+            unsaved_b64: Some(big),
+            selected: None,
+        },
     );
     let h = dir_harness(dir.path().to_path_buf());
     let tab = &h.state().tabs[0];
     assert!(tab.doc.is_none());
-    assert!(tab.input_error.as_deref().unwrap().contains("couldn't be restored"));
+    assert!(
+        tab.input_error
+            .as_deref()
+            .unwrap()
+            .contains("couldn't be restored")
+    );
 }
 
 #[test]
@@ -205,7 +254,8 @@ fn relative_path_is_stored_absolute() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = dir_harness(dir.path().join("cfg"));
     // Cargo runs integration tests from the package directory.
-    h.state_mut().open_path(std::path::Path::new("../assets/samples/X509.cer"));
+    h.state_mut()
+        .open_path(std::path::Path::new("../assets/samples/X509.cer"));
     let path = h.state().tabs[0].path.clone().unwrap();
     assert!(path.is_absolute());
     assert_eq!(h.state().settings.recent[0], path);
@@ -231,7 +281,8 @@ fn config_files_are_owner_only() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("cfg");
     let mut h = dir_harness(cfg.clone());
-    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.state_mut()
+        .open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
     h.state_mut().save_settings();
     h.state_mut().save_session_now();
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -259,7 +310,8 @@ fn opens_sample_and_shows_certificate() {
 fn garbage_input_shows_error_banner() {
     let mut h = harness();
     h.run();
-    h.state_mut().open_bytes("pic.png".into(), b"\x89PNG\r\n\x1a\n....".to_vec(), None);
+    h.state_mut()
+        .open_bytes("pic.png".into(), b"\x89PNG\r\n\x1a\n....".to_vec(), None);
     h.run();
     h.get_by_label_contains("This doesn't look like DER, PEM, Base64 or hex.");
 }
@@ -301,7 +353,8 @@ fn arrow_keys_navigate_the_tree() {
 fn left_on_a_leaf_selects_its_parent() {
     let mut h = harness();
     h.run();
-    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.state_mut()
+        .open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
     h.run();
     h.state_mut().tabs[0].select(1);
     h.run();
@@ -329,7 +382,10 @@ fn search_finds_and_cycles() {
     h.key_press(egui::Key::Enter);
     h.run();
     h.get_by_label(&format!("2 of {n}"));
-    assert_eq!(h.state().tabs[0].selected_id(), Some(h.state().tabs[0].search_hits[1]));
+    assert_eq!(
+        h.state().tabs[0].selected_id(),
+        Some(h.state().tabs[0].search_hits[1])
+    );
 }
 
 #[test]
@@ -376,7 +432,10 @@ fn missing_recent_file_toasts_and_disappears() {
     h.get_by_label("gone.cer").click();
     h.run();
     assert!(h.state().tabs.is_empty());
-    assert_eq!(h.state().toasts[0].text, format!("\"gone.cer\" is no longer at {}.", gone.display()));
+    assert_eq!(
+        h.state().toasts[0].text,
+        format!("\"gone.cer\" is no longer at {}.", gone.display())
+    );
     assert!(h.state().settings.recent.is_empty());
     assert!(h.query_by_label("gone.cer").is_none());
 }
@@ -429,7 +488,9 @@ fn very_deep_nesting_opens_and_renders() {
     h.state_mut().open_bytes("deep.der".into(), der, None);
     h.run();
     let tab = &mut h.state_mut().tabs[0];
-    let Some(doc) = &tab.doc else { panic!("deep file should parse") };
+    let Some(doc) = &tab.doc else {
+        panic!("deep file should parse")
+    };
     let deepest = doc.tree().count() - 1;
     tab.select(deepest);
     assert_eq!(tab.visible_rows().len(), deepest + 1);
@@ -485,7 +546,9 @@ fn doc_changed_clears_stale_search() {
     {
         let tab = &mut h.state_mut().tabs[0];
         tab.select(*tab.search_hits.last().unwrap());
-        tab.doc = Some(asn1_core::document::Document::from_bytes(vec![0x30, 0x03, 0x02, 0x01, 0x01]).unwrap());
+        tab.doc = Some(
+            asn1_core::document::Document::from_bytes(vec![0x30, 0x03, 0x02, 0x01, 0x01]).unwrap(),
+        );
         tab.doc_changed();
         assert!(tab.search_hits.is_empty());
         assert_eq!(tab.selected, None);
@@ -507,7 +570,12 @@ fn same_size_edit_refreshes_rows() {
     let key = tab.doc_generation;
     // Same node count and byte length, different shape: a sequence of two integers becomes one nested.
     tab.expanded.clear();
-    tab.doc = Some(asn1_core::document::Document::from_bytes(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]).unwrap());
+    tab.doc = Some(
+        asn1_core::document::Document::from_bytes(vec![
+            0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02,
+        ])
+        .unwrap(),
+    );
     tab.doc_changed();
     assert_ne!(tab.doc_generation, key);
     let rows = tab.visible_rows().to_vec();
@@ -519,7 +587,8 @@ fn same_size_edit_refreshes_rows() {
 fn clicking_tree_row_updates_status() {
     let mut h = harness();
     h.run();
-    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x2A], None);
+    h.state_mut()
+        .open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x2A], None);
     h.run();
     h.get_by_label("INTEGER").click();
     h.run();
@@ -564,7 +633,10 @@ fn hex_selection_snapshot() {
     // An OID deep in the tree, so the hex view highlights an inner element rather than a top-level one.
     let oid = {
         let tree = h.state().tabs[0].doc.as_ref().unwrap().tree();
-        tree.preorder().filter(|&id| tree.node(id).tag.number == 6).max_by_key(|&id| tree.node(id).depth).unwrap()
+        tree.preorder()
+            .filter(|&id| tree.node(id).tag.number == 6)
+            .max_by_key(|&id| tree.node(id).depth)
+            .unwrap()
     };
     h.state_mut().tabs[0].select(oid);
     h.run();
@@ -581,7 +653,10 @@ fn paste_text_opens_a_pasted_text_tab_in_input_view() {
     h.run();
     assert_eq!(h.state().tabs.len(), 1);
     assert_eq!(h.state().tabs[0].name, "Pasted text");
-    assert_eq!(h.state().tabs[0].view, rusty_asn1::workbench::TabView::Input);
+    assert_eq!(
+        h.state().tabs[0].view,
+        rusty_asn1::workbench::TabView::Input
+    );
     h.get_by_label("Input text");
     h.get_by_label("Structure");
 }
@@ -598,7 +673,10 @@ fn typed_text_is_parsed_after_the_debounce() {
         h.step();
     }
     let tab = &h.state().tabs[0];
-    assert_eq!(tab.doc.as_ref().map(|d| d.bytes().to_vec()), Some(vec![0x30, 3, 2, 1, 1]));
+    assert_eq!(
+        tab.doc.as_ref().map(|d| d.bytes().to_vec()),
+        Some(vec![0x30, 3, 2, 1, 1])
+    );
 }
 
 #[test]
@@ -658,7 +736,8 @@ fn clearing_the_editor_is_not_refilled() {
 
 fn open_small(h: &mut egui_kittest::Harness<'static, RustyApp>) {
     h.run();
-    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.state_mut()
+        .open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
     h.run();
 }
 
@@ -667,15 +746,28 @@ fn doc_bytes(h: &egui_kittest::Harness<'static, RustyApp>) -> Vec<u8> {
 }
 
 /// The tree row with this label (the details pane repeats the selected row's type).
-fn tree_row<'a>(h: &'a egui_kittest::Harness<'static, RustyApp>, label: &'a str) -> egui_kittest::Node<'a> {
-    h.get_all_by_label(label).find(|n| n.accesskit_node().role() == egui::Role::Button).unwrap()
+fn tree_row<'a>(
+    h: &'a egui_kittest::Harness<'static, RustyApp>,
+    label: &'a str,
+) -> egui_kittest::Node<'a> {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::Role::Button)
+        .unwrap()
 }
 
 /// The button with this label nearest the middle of the window: the one in a modal dialog.
-fn modal_button<'a>(h: &'a egui_kittest::Harness<'static, RustyApp>, label: &'a str) -> egui_kittest::Node<'a> {
+fn modal_button<'a>(
+    h: &'a egui_kittest::Harness<'static, RustyApp>,
+    label: &'a str,
+) -> egui_kittest::Node<'a> {
     let middle = egui::pos2(640.0, 400.0);
     h.get_all_by_label(label)
-        .min_by(|a, b| a.rect().center().distance(middle).total_cmp(&b.rect().center().distance(middle)))
+        .min_by(|a, b| {
+            a.rect()
+                .center()
+                .distance(middle)
+                .total_cmp(&b.rect().center().distance(middle))
+        })
         .unwrap()
 }
 
@@ -759,7 +851,10 @@ fn save_from_close_dialog_writes_the_file_and_closes() {
     h.run();
     modal_button(&h, "Save").click();
     h.run();
-    assert_eq!(std::fs::read(&path).unwrap(), vec![0x30, 0x03, 0x02, 0x01, 0x07]);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        vec![0x30, 0x03, 0x02, 0x01, 0x07]
+    );
     assert!(h.state().tabs.is_empty());
     assert!(h.state().toasts.iter().any(|t| t.text == "Saved t.der"));
 }
@@ -768,8 +863,15 @@ fn save_from_close_dialog_writes_the_file_and_closes() {
 fn delete_via_context_menu() {
     let mut h = harness();
     h.run();
-    h.state_mut().open_bytes("t".into(), vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00, 0x00], None);
-    h.state_mut().tabs[0].doc = Some(asn1_core::document::Document::from_bytes(vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x05, 0x00]).unwrap());
+    h.state_mut().open_bytes(
+        "t".into(),
+        vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00, 0x00],
+        None,
+    );
+    h.state_mut().tabs[0].doc = Some(
+        asn1_core::document::Document::from_bytes(vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x05, 0x00])
+            .unwrap(),
+    );
     h.state_mut().tabs[0].doc_changed();
     h.run();
     h.get_by_label("NULL").click_secondary();
@@ -781,8 +883,14 @@ fn delete_via_context_menu() {
     // Undo with the keyboard brings it back.
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     h.run();
-    assert_eq!(doc_bytes(&h), vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x05, 0x00]);
-    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    assert_eq!(
+        doc_bytes(&h),
+        vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x05, 0x00]
+    );
+    h.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
     h.run();
     assert_eq!(doc_bytes(&h), vec![0x30, 0x03, 0x02, 0x01, 0x01]);
 }
@@ -800,9 +908,19 @@ fn copy_element_and_paste_after_duplicates_a_node() {
     h.run();
     h.get_by_label("Paste after").click();
     h.run();
-    assert_eq!(doc_bytes(&h), vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
-    assert_eq!(h.query_all_by_label("INTEGER").count(), 3, "two rows and the details header");
-    assert_eq!(h.state().tabs[0].selected, Some(asn1_core::tree::NodePath(vec![0, 1])));
+    assert_eq!(
+        doc_bytes(&h),
+        vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]
+    );
+    assert_eq!(
+        h.query_all_by_label("INTEGER").count(),
+        3,
+        "two rows and the details header"
+    );
+    assert_eq!(
+        h.state().tabs[0].selected,
+        Some(asn1_core::tree::NodePath(vec![0, 1]))
+    );
 }
 
 #[test]
@@ -836,7 +954,10 @@ fn view_hashes_hands_the_element_to_the_tool() {
     h.run();
     let app = h.state();
     assert_eq!(app.screen, Screen::Tool(rusty_asn1::app::ToolKind::Hashes));
-    assert_eq!(app.tool_input, Some(("t › INTEGER".to_owned(), vec![0x02, 0x01, 0x01])));
+    assert_eq!(
+        app.tool_input,
+        Some(("t › INTEGER".to_owned(), vec![0x02, 0x01, 0x01]))
+    );
 }
 
 #[test]
@@ -844,7 +965,11 @@ fn parse_as_asn1_opens_a_new_tab() {
     let mut h = harness();
     h.run();
     // An OCTET STRING holding two elements, which isn't shown as encapsulated.
-    h.state_mut().open_bytes("t".into(), vec![0x30, 0x06, 0x04, 0x04, 0x05, 0x00, 0x05, 0x00], None);
+    h.state_mut().open_bytes(
+        "t".into(),
+        vec![0x30, 0x06, 0x04, 0x04, 0x05, 0x00, 0x05, 0x00],
+        None,
+    );
     h.run();
     tree_row(&h, "OCTET STRING").click_secondary();
     h.run();
@@ -854,7 +979,10 @@ fn parse_as_asn1_opens_a_new_tab() {
     assert_eq!(app.tabs.len(), 2);
     let title = &app.tabs[1].name;
     assert!(title.starts_with("t › "), "{title}");
-    assert_eq!(app.tabs[1].doc.as_ref().unwrap().bytes(), &[0x05, 0x00, 0x05, 0x00]);
+    assert_eq!(
+        app.tabs[1].doc.as_ref().unwrap().bytes(),
+        &[0x05, 0x00, 0x05, 0x00]
+    );
     assert_eq!(app.tabs[1].view, rusty_asn1::workbench::TabView::Tree);
     assert_eq!(app.active, Some(1));
 }
@@ -867,7 +995,13 @@ fn details_editor_snapshot() {
     h.state_mut().open_bytes("X509.cer".into(), bytes, None);
     h.run();
     // The serial number.
-    let id = h.state().tabs[0].doc.as_ref().unwrap().tree().by_path(&asn1_core::tree::NodePath(vec![0, 0, 1])).unwrap();
+    let id = h.state().tabs[0]
+        .doc
+        .as_ref()
+        .unwrap()
+        .tree()
+        .by_path(&asn1_core::tree::NodePath(vec![0, 0, 1]))
+        .unwrap();
     h.state_mut().tabs[0].select(id);
     h.run();
     retype(&mut h, "Value", "12a");
@@ -888,9 +1022,18 @@ fn add_element_inserts_after() {
     h.get_by_label("Add element");
     h.get_by_label("Insert after").click();
     h.run();
-    assert_eq!(doc_bytes(&h), vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x30, 0x00]);
-    assert!(h.query_by_label("Insert after").is_none(), "the form closes after inserting");
-    assert_eq!(h.state().tabs[0].selected, Some(asn1_core::tree::NodePath(vec![0, 1])));
+    assert_eq!(
+        doc_bytes(&h),
+        vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x30, 0x00]
+    );
+    assert!(
+        h.query_by_label("Insert after").is_none(),
+        "the form closes after inserting"
+    );
+    assert_eq!(
+        h.state().tabs[0].selected,
+        Some(asn1_core::tree::NodePath(vec![0, 1]))
+    );
 }
 
 #[test]
@@ -903,7 +1046,9 @@ fn large_value_is_not_editable() {
     h.state_mut().open_bytes("big".into(), bytes, None);
     h.state_mut().tabs[0].select(0);
     h.run();
-    h.get_by_label("This value is 70000 bytes, too large to edit here. Use Save element as… to export it.");
+    h.get_by_label(
+        "This value is 70000 bytes, too large to edit here. Use Save element as… to export it.",
+    );
     assert!(h.query_by_label("Apply").is_none());
 }
 
@@ -923,9 +1068,16 @@ fn shortcuts_are_ignored_while_the_close_prompt_is_open() {
     h.run();
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
     h.run();
-    assert_eq!(doc_bytes(&h), vec![0x30, 0x03, 0x02, 0x01, 0x02], "no undo behind the dialog");
+    assert_eq!(
+        doc_bytes(&h),
+        vec![0x30, 0x03, 0x02, 0x01, 0x02],
+        "no undo behind the dialog"
+    );
     assert!(h.state().close_prompt.is_some());
-    assert!(h.query_by_label("Save As").is_none(), "no Save As behind the dialog");
+    assert!(
+        h.query_by_label("Save As").is_none(),
+        "no Save As behind the dialog"
+    );
 }
 
 #[test]
@@ -993,7 +1145,10 @@ fn enter_on_a_disabled_command_does_nothing() {
     h.run();
     h.key_press(egui::Key::Enter);
     h.run();
-    assert!(h.state().palette.is_some(), "Enter on a disabled command leaves the palette as it is");
+    assert!(
+        h.state().palette.is_some(),
+        "Enter on a disabled command leaves the palette as it is"
+    );
     assert!(h.state().tabs.is_empty());
 }
 
@@ -1002,7 +1157,10 @@ fn shortcuts_do_not_run_behind_the_palette() {
     let mut h = harness();
     open_palette(&mut h);
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::N);
-    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::V);
+    h.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::V,
+    );
     h.run();
     assert!(h.state().tabs.is_empty());
     assert!(h.state().toasts.is_empty());
@@ -1026,8 +1184,18 @@ fn command_s_saves_a_dirty_tab_once() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
     h.run();
     h.run();
-    assert_eq!(std::fs::read(&path).unwrap(), vec![0x30, 0x03, 0x02, 0x01, 0x02]);
-    assert_eq!(h.state().toasts.iter().filter(|t| t.text.starts_with("Saved")).count(), 1);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        vec![0x30, 0x03, 0x02, 0x01, 0x02]
+    );
+    assert_eq!(
+        h.state()
+            .toasts
+            .iter()
+            .filter(|t| t.text.starts_with("Saved"))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -1085,7 +1253,8 @@ fn about_snapshot() {
 fn command_z_in_a_focused_text_field_undoes_the_text_not_the_document() {
     let mut h = harness();
     h.run();
-    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.state_mut()
+        .open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
     h.run();
     h.get_by_label("INTEGER").click();
     h.run();
@@ -1103,7 +1272,11 @@ fn command_z_in_a_focused_text_field_undoes_the_text_not_the_document() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     h.run();
     h.run();
-    assert_ne!(h.state().tabs[0].search, "abc", "the field undid its own text");
+    assert_ne!(
+        h.state().tabs[0].search,
+        "abc",
+        "the field undid its own text"
+    );
     assert_eq!(doc_bytes(&h), applied, "the document was not undone");
 }
 
@@ -1145,7 +1318,8 @@ fn settings_links_to_about() {
 #[test]
 fn paste_text_from_the_tools_screen_shows_the_workbench() {
     let mut h = harness();
-    h.state_mut().text_clipboard = rusty_asn1::workbench::actions::TextClipboard::Fake(Some("MAMCAQE=".into()));
+    h.state_mut().text_clipboard =
+        rusty_asn1::workbench::actions::TextClipboard::Fake(Some("MAMCAQE=".into()));
     h.run();
     h.state_mut().screen = Screen::Tool(rusty_asn1::app::ToolKind::Dump);
     h.run();

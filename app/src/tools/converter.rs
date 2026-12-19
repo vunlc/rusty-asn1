@@ -15,7 +15,13 @@ pub enum FormatKind {
 }
 
 impl FormatKind {
-    const ALL: [FormatKind; 5] = [Self::Hex, Self::HexSpaced, Self::Base64, Self::Pem, Self::Text];
+    const ALL: [FormatKind; 5] = [
+        Self::Hex,
+        Self::HexSpaced,
+        Self::Base64,
+        Self::Pem,
+        Self::Text,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -117,29 +123,47 @@ fn convert(st: &ConverterState) -> Converted {
         out.label_error = Some(e.to_owned());
         return out;
     }
-    match encode_as(&out.bytes, &format_of(st.output_kind, st.output_encoding, &st.label)) {
+    match encode_as(
+        &out.bytes,
+        &format_of(st.output_kind, st.output_encoding, &st.label),
+    ) {
         Ok(text) => out.output = text,
         Err(e) => out.output_error = Some(e.to_string()),
     }
     out
 }
 
-fn format_picker(ui: &mut Ui, id: &str, title: &str, kind: &mut FormatKind, encoding: &mut TextEncoding) -> bool {
+fn format_picker(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    kind: &mut FormatKind,
+    encoding: &mut TextEncoding,
+) -> bool {
     let mut changed = false;
-    let combo = ComboBox::from_id_salt(id).selected_text(kind.name()).show_ui(ui, |ui| {
-        for k in FormatKind::ALL {
-            changed |= ui.selectable_value(kind, k, k.name()).changed();
-        }
-    });
-    combo.response.accessible_name(format!("{title} format"));
-    if *kind == FormatKind::Text {
-        let shown = ENCODINGS.iter().find(|(e, _)| e == encoding).map_or("UTF-8", |(_, n)| n);
-        let combo = ComboBox::from_id_salt((id, "encoding")).selected_text(shown).show_ui(ui, |ui| {
-            for (e, name) in ENCODINGS {
-                changed |= ui.selectable_value(encoding, e, name).changed();
+    let combo = ComboBox::from_id_salt(id)
+        .selected_text(kind.name())
+        .show_ui(ui, |ui| {
+            for k in FormatKind::ALL {
+                changed |= ui.selectable_value(kind, k, k.name()).changed();
             }
         });
-        combo.response.accessible_name(format!("{title} text encoding"));
+    combo.response.accessible_name(format!("{title} format"));
+    if *kind == FormatKind::Text {
+        let shown = ENCODINGS
+            .iter()
+            .find(|(e, _)| e == encoding)
+            .map_or("UTF-8", |(_, n)| n);
+        let combo = ComboBox::from_id_salt((id, "encoding"))
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for (e, name) in ENCODINGS {
+                    changed |= ui.selectable_value(encoding, e, name).changed();
+                }
+            });
+        combo
+            .response
+            .accessible_name(format!("{title} text encoding"));
     }
     changed
 }
@@ -148,17 +172,26 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut ConverterState) {
     let mut open = false;
     let can_open = !st.result.bytes.is_empty();
     header(ui, "Converter", |ui| {
-        open = ui.add_enabled(can_open, icon_button(ui, "open", "Open in workbench")).clicked();
+        open = ui
+            .add_enabled(can_open, icon_button(ui, "open", "Open in workbench"))
+            .clicked();
     });
     let mut changed = false;
     let mut copy = false;
     let height = (ui.available_height() - 8.0).max(120.0);
-    let rows = (((height - 90.0) / ui.text_style_height(&egui::TextStyle::Monospace)) as usize).max(6);
+    let rows =
+        (((height - 90.0) / ui.text_style_height(&egui::TextStyle::Monospace)) as usize).max(6);
     ui.columns(2, |cols| {
         let ui = &mut cols[0];
         ui.horizontal(|ui| {
             ui.label(RichText::new("Input").strong());
-            changed |= format_picker(ui, "conv_in", "Input", &mut st.input_kind, &mut st.input_encoding);
+            changed |= format_picker(
+                ui,
+                "conv_in",
+                "Input",
+                &mut st.input_kind,
+                &mut st.input_encoding,
+            );
             if can_open {
                 ui.label(RichText::new(format!("{} bytes decoded", st.result.bytes.len())).weak());
             }
@@ -166,40 +199,63 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut ConverterState) {
         if let Some(e) = &st.result.input_error {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
-        egui::ScrollArea::vertical().id_salt("conv_in_scroll").max_height(height - 60.0).show(ui, |ui| {
-            let edit = TextEdit::multiline(&mut st.input)
-                .font(egui::TextStyle::Monospace)
-                .desired_width(f32::INFINITY)
-                .desired_rows(rows)
-                .hint_text("Paste or type the data to convert");
-            changed |= ui.add(edit).accessible_name("Converter input").changed();
-        });
+        egui::ScrollArea::vertical()
+            .id_salt("conv_in_scroll")
+            .max_height(height - 60.0)
+            .show(ui, |ui| {
+                let edit = TextEdit::multiline(&mut st.input)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(rows)
+                    .hint_text("Paste or type the data to convert");
+                changed |= ui.add(edit).accessible_name("Converter input").changed();
+            });
 
         let ui = &mut cols[1];
         ui.horizontal(|ui| {
             ui.label(RichText::new("Output").strong());
-            changed |= format_picker(ui, "conv_out", "Output", &mut st.output_kind, &mut st.output_encoding);
+            changed |= format_picker(
+                ui,
+                "conv_out",
+                "Output",
+                &mut st.output_kind,
+                &mut st.output_encoding,
+            );
             if st.output_kind == FormatKind::Pem {
                 ui.label("Label");
-                changed |= ui.add(TextEdit::singleline(&mut st.label).desired_width(140.0)).accessible_name("PEM label").changed();
+                changed |= ui
+                    .add(TextEdit::singleline(&mut st.label).desired_width(140.0))
+                    .accessible_name("PEM label")
+                    .changed();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                copy = ui.add_enabled(!st.result.output.is_empty(), icon_button(ui, "copy", "Copy")).clicked();
+                copy = ui
+                    .add_enabled(
+                        !st.result.output.is_empty(),
+                        icon_button(ui, "copy", "Copy"),
+                    )
+                    .clicked();
             });
         });
-        for e in [&st.result.label_error, &st.result.output_error].into_iter().flatten() {
+        for e in [&st.result.label_error, &st.result.output_error]
+            .into_iter()
+            .flatten()
+        {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
-        egui::ScrollArea::vertical().id_salt("conv_out_scroll").max_height(height - 60.0).show(ui, |ui| {
-            let mut shown = st.result.output.as_str();
-            let edit = TextEdit::multiline(&mut shown)
-                .font(egui::TextStyle::Monospace)
-                .desired_width(f32::INFINITY)
-                .desired_rows(rows);
-            egui::Frame::canvas(ui.style()).show(ui, |ui| {
-                ui.add(edit).accessible_name("Converter output");
+        egui::ScrollArea::vertical()
+            .id_salt("conv_out_scroll")
+            .max_height(height - 60.0)
+            .show(ui, |ui| {
+                let mut shown = st.result.output.as_str();
+                let edit = TextEdit::multiline(&mut shown)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(rows);
+                egui::Frame::canvas(ui.style()).show(ui, |ui| {
+                    ui.add(edit).accessible_name("Converter output");
+                });
             });
-        });
     });
     if changed || st.dirty {
         st.dirty = false;
@@ -216,7 +272,9 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut ConverterState) {
 
 /// Open the decoded bytes as a new tab. Key material stays marked as private, so it never reaches the session file.
 fn open_converted(app: &mut RustyApp, st: &ConverterState) {
-    let pem_labels = asn1_core::input::decode_input(st.input.as_bytes()).map(|d| d.pem_labels).unwrap_or_default();
+    let pem_labels = asn1_core::input::decode_input(st.input.as_bytes())
+        .map(|d| d.pem_labels)
+        .unwrap_or_default();
     let private = st.input.contains("PRIVATE KEY")
         || pem_labels.iter().any(|l| l.contains("PRIVATE KEY"))
         || (st.output_kind == FormatKind::Pem && st.label.contains("PRIVATE KEY"));

@@ -79,7 +79,12 @@ impl SchemaSet {
 
     /// Every bundled module; a module that fails to parse is skipped.
     pub fn bundled() -> Self {
-        Self::new(BUNDLED.iter().filter_map(|t| parse_module(t).ok()).collect())
+        Self::new(
+            BUNDLED
+                .iter()
+                .filter_map(|t| parse_module(t).ok())
+                .collect(),
+        )
     }
 
     /// Candidate root types in `Known_ASN1_Types.txt` order, then
@@ -106,14 +111,30 @@ impl SchemaSet {
     }
 
     /// Matches the node `root` against the named type.
-    pub fn match_type(&self, type_name: &str, tree: &Tree, _bytes: &[u8], root: NodeId) -> Option<Labels> {
+    pub fn match_type(
+        &self,
+        type_name: &str,
+        tree: &Tree,
+        _bytes: &[u8],
+        root: NodeId,
+    ) -> Option<Labels> {
         let (mi, ty) = self.resolve_in_module(type_name)?;
         if root >= tree.nodes.len() {
             return None;
         }
-        let mut m = Matcher { set: self, tree, root, fields: HashMap::new(), log: Vec::new(), steps: 0 };
+        let mut m = Matcher {
+            set: self,
+            tree,
+            root,
+            fields: HashMap::new(),
+            log: Vec::new(),
+            steps: 0,
+        };
         if m.matches(mi, ty, root, false, 0) && m.steps <= MAX_STEPS {
-            Some(Labels { type_name: type_name.to_string(), fields: m.fields })
+            Some(Labels {
+                type_name: type_name.to_string(),
+                fields: m.fields,
+            })
         } else {
             None
         }
@@ -121,7 +142,9 @@ impl SchemaSet {
 
     /// The first full match over `known_roots`.
     pub fn auto_label(&self, tree: &Tree, bytes: &[u8], root: NodeId) -> Option<Labels> {
-        self.known_roots().into_iter().find_map(|n| self.match_type(n, tree, bytes, root))
+        self.known_roots()
+            .into_iter()
+            .find_map(|n| self.match_type(n, tree, bytes, root))
     }
 }
 
@@ -169,7 +192,14 @@ impl<'a> Matcher<'a> {
         ok
     }
 
-    fn matches_inner(&mut self, mi: usize, ty: &'a Type, id: NodeId, tag_ok: bool, depth: usize) -> bool {
+    fn matches_inner(
+        &mut self,
+        mi: usize,
+        ty: &'a Type,
+        id: NodeId,
+        tag_ok: bool,
+        depth: usize,
+    ) -> bool {
         let tree = self.tree;
         let node = tree.node(id);
         let d = depth + 1;
@@ -180,19 +210,36 @@ impl<'a> Matcher<'a> {
                 None => true,
             },
             _ if node.error.is_some() => false,
-            Type::Builtin(t) => tag_ok || (node.tag.class == TagClass::Universal && node.tag.number == t.number),
+            Type::Builtin(t) => {
+                tag_ok || (node.tag.class == TagClass::Universal && node.tag.number == t.number)
+            }
             Type::Sequence(fields) | Type::Set(fields) => {
-                let want = if matches!(ty, Type::Sequence(_)) { 16 } else { 17 };
-                let tag_matches = tag_ok || (node.tag.class == TagClass::Universal && node.tag.number == want);
-                tag_matches && node.tag.constructed && !node.encapsulated && self.match_fields(mi, fields, id, d)
+                let want = if matches!(ty, Type::Sequence(_)) {
+                    16
+                } else {
+                    17
+                };
+                let tag_matches =
+                    tag_ok || (node.tag.class == TagClass::Universal && node.tag.number == want);
+                tag_matches
+                    && node.tag.constructed
+                    && !node.encapsulated
+                    && self.match_fields(mi, fields, id, d)
             }
             Type::SequenceOf(elem) | Type::SetOf(elem) => {
-                let want = if matches!(ty, Type::SequenceOf(_)) { 16 } else { 17 };
-                let tag_matches = tag_ok || (node.tag.class == TagClass::Universal && node.tag.number == want);
+                let want = if matches!(ty, Type::SequenceOf(_)) {
+                    16
+                } else {
+                    17
+                };
+                let tag_matches =
+                    tag_ok || (node.tag.class == TagClass::Universal && node.tag.number == want);
                 if !(tag_matches && node.tag.constructed && !node.encapsulated) {
                     return false;
                 }
-                node.children.iter().all(|&c| self.matches(mi, elem, c, false, d))
+                node.children
+                    .iter()
+                    .all(|&c| self.matches(mi, elem, c, false, d))
             }
             Type::Choice(alts) => {
                 for alt in alts {
@@ -203,7 +250,12 @@ impl<'a> Matcher<'a> {
                 }
                 false
             }
-            Type::Tagged { class, number, mode, inner } => {
+            Type::Tagged {
+                class,
+                number,
+                mode,
+                inner,
+            } => {
                 if !tag_ok && !(node.tag.class == *class && node.tag.number == *number) {
                     return false;
                 }
@@ -217,7 +269,8 @@ impl<'a> Matcher<'a> {
                 if *class == TagClass::Universal {
                     if explicit && node.encapsulated {
                         let mark = self.log.len();
-                        let ok = node.children.len() == 1 && self.matches(mi, inner, node.children[0], false, d);
+                        let ok = node.children.len() == 1
+                            && self.matches(mi, inner, node.children[0], false, d);
                         self.rollback(mark);
                         return ok;
                     }
@@ -277,7 +330,11 @@ mod tests {
     use super::*;
 
     fn load(name: &str) -> (Tree, Vec<u8>) {
-        let raw = std::fs::read(format!("{}/../../assets/samples/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let raw = std::fs::read(format!(
+            "{}/../../assets/samples/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
         let b = crate::input::decode_input(&raw).unwrap().bytes;
         (crate::parse::parse(&b).unwrap(), b)
     }
@@ -309,7 +366,11 @@ mod tests {
             ("X509_CRL.crl", "CertificateList"),
         ] {
             let (t, b) = load(f);
-            assert_eq!(s.auto_label(&t, &b, t.roots[0]).map(|l| l.type_name), Some(want.to_string()), "{f}");
+            assert_eq!(
+                s.auto_label(&t, &b, t.roots[0]).map(|l| l.type_name),
+                Some(want.to_string()),
+                "{f}"
+            );
         }
     }
 
@@ -325,7 +386,10 @@ mod tests {
         let (t, b) = load("X509.cer");
         let s = SchemaSet::bundled();
         let l = s.auto_label(&t, &b, t.roots[0]).unwrap();
-        let id = t.preorder().find(|&n| l.fields.get(&n).map(String::as_str) == Some("notBefore")).unwrap();
+        let id = t
+            .preorder()
+            .find(|&n| l.fields.get(&n).map(String::as_str) == Some("notBefore"))
+            .unwrap();
         assert_eq!(l.path(&t, id), "tbsCertificate.validity.notBefore");
         assert_eq!(l.path(&t, t.roots[0]), "");
     }
@@ -363,7 +427,9 @@ mod tests {
         END";
 
     fn names(l: &Labels, t: &Tree) -> Vec<String> {
-        t.preorder().filter_map(|n| l.fields.get(&n).cloned()).collect()
+        t.preorder()
+            .filter_map(|n| l.fields.get(&n).cloned())
+            .collect()
     }
 
     #[test]
@@ -371,8 +437,8 @@ mod tests {
         let s = custom(HAND);
         // a and b absent; [0] implicit, [1] explicit, CHOICE picks the SEQUENCE.
         let b = [
-            0x30, 0x10, 0x80, 0x01, 0x78, 0xa1, 0x03, 0x0c, 0x01, 0x79, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01,
-            0x02,
+            0x30, 0x10, 0x80, 0x01, 0x78, 0xa1, 0x03, 0x0c, 0x01, 0x79, 0x30, 0x06, 0x02, 0x01,
+            0x01, 0x02, 0x01, 0x02,
         ];
         let t = crate::parse::parse(&b).unwrap();
         let l = s.match_type("T", &t, &b, 0).unwrap();
@@ -380,8 +446,8 @@ mod tests {
 
         // a present (INTEGER), b present (BOOLEAN), CHOICE picks INTEGER.
         let b = [
-            0x30, 0x11, 0x02, 0x01, 0x05, 0x01, 0x01, 0xff, 0x80, 0x01, 0x78, 0xa1, 0x03, 0x0c, 0x01, 0x79, 0x02,
-            0x01, 0x07,
+            0x30, 0x11, 0x02, 0x01, 0x05, 0x01, 0x01, 0xff, 0x80, 0x01, 0x78, 0xa1, 0x03, 0x0c,
+            0x01, 0x79, 0x02, 0x01, 0x07,
         ];
         let t = crate::parse::parse(&b).unwrap();
         let l = s.match_type("T", &t, &b, 0).unwrap();
@@ -401,7 +467,9 @@ mod tests {
             END",
         );
         // INTEGER INTEGER BOOLEAN: `first` labels p and q before failing on r.
-        let b = [0x30, 0x09, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x01, 0x01, 0xff];
+        let b = [
+            0x30, 0x09, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x01, 0x01, 0xff,
+        ];
         let t = crate::parse::parse(&b).unwrap();
         let l = s.match_type("T", &t, &b, 0).unwrap();
         assert_eq!(names(&l, &t), ["u", "v", "w"]);
