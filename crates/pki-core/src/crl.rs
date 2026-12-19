@@ -186,7 +186,10 @@ fn parse_crl(der: &[u8]) -> Result<Crl, ParseError> {
         detail: "it lists too many revoked certificates".into(),
     })?;
     let mut index: Vec<u32> = (0..count).collect();
-    index.sort_by(|&a, &b| entries[a as usize].serial.cmp(&entries[b as usize].serial));
+    index.sort_by(|&a, &b| {
+        normalize_serial(&entries[a as usize].serial)
+            .cmp(normalize_serial(&entries[b as usize].serial))
+    });
 
     Ok(Crl {
         der: der.to_vec(),
@@ -227,18 +230,39 @@ impl Crl {
         Some(crl_number_text(t.value))
     }
 
-    /// Looks up a revoked serial (INTEGER content bytes as encoded) by binary search.
+    /// Looks up a revoked serial (INTEGER content bytes) by binary search.
+    /// Serials are compared in minimal two's-complement form, so redundant
+    /// leading 0x00 or 0xFF bytes on either side do not hide a revocation.
+    /// When a serial is listed more than once, the earliest revocation wins.
     pub fn find(&self, serial: &[u8]) -> Option<&CrlEntry> {
-        let pos = self
-            .index
-            .binary_search_by(|&i| self.entries[i as usize].serial.as_slice().cmp(serial))
-            .ok()?;
-        Some(&self.entries[self.index[pos] as usize])
+        let want = normalize_serial(serial);
+        let key = |i: &u32| normalize_serial(&self.entries[*i as usize].serial);
+        let start = self.index.partition_point(|i| key(i) < want);
+        self.index[start..]
+            .iter()
+            .take_while(|i| key(i) == want)
+            .map(|&i| &self.entries[i as usize])
+            .min_by_key(|e| e.revocation_date)
     }
 
     pub fn fingerprint_sha256(&self) -> [u8; 32] {
         Sha256::digest(&self.der).into()
     }
+}
+
+/// A serial's INTEGER content in minimal two's-complement form: redundant
+/// leading 0x00 (before a byte below 0x80) and 0xFF (before a byte of 0x80 or
+/// more) are dropped.
+pub fn normalize_serial(mut s: &[u8]) -> &[u8] {
+    while let [first, second, ..] = s {
+        let redundant =
+            (*first == 0x00 && second & 0x80 == 0) || (*first == 0xff && second & 0x80 != 0);
+        if !redundant {
+            break;
+        }
+        s = &s[1..];
+    }
+    s
 }
 
 /// RFC 5280 section 5.2.3 limits a CRLNumber to 20 octets.
@@ -317,6 +341,73 @@ mod tests {
             assert!(crl.find(&e.serial).is_some());
         }
         assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+    }
+
+    fn tlv(tag: u8, c: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        if c.len() < 0x80 {
+            v.push(c.len() as u8);
+        } else {
+            v.extend([0x82, (c.len() >> 8) as u8, c.len() as u8]);
+        }
+        v.extend_from_slice(c);
+        v
+    }
+
+    /// A v1 CRL listing `(serial bytes, UTCTime)` entries in the given order.
+    fn synthetic(entries: &[(&[u8], &str)]) -> Vec<u8> {
+        let alg = tlv(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]);
+        let name = crate::name::encode_for_test(&[&[("2.5.4.3", 0x0c, "x")]]);
+        let list: Vec<u8> = entries
+            .iter()
+            .flat_map(|(s, d)| tlv(0x30, &[tlv(0x02, s), tlv(0x17, d.as_bytes())].concat()))
+            .collect();
+        let tbs = tlv(
+            0x30,
+            &[
+                alg.clone(),
+                name,
+                tlv(0x17, b"250101000000Z"),
+                tlv(0x30, &list),
+            ]
+            .concat(),
+        );
+        tlv(
+            0x30,
+            &[tbs, alg, tlv(0x03, &[&[0u8][..], &[1u8; 64]].concat())].concat(),
+        )
+    }
+
+    #[test]
+    fn find_matches_serials_with_redundant_padding() {
+        let crl = Crl::from_der(&synthetic(&[
+            (&[0x00, 0x10, 0x01], "250101000000Z"),
+            (&[0xff, 0x80], "250101000000Z"),
+            (&[0x00, 0x00, 0x05], "250101000000Z"),
+        ]))
+        .unwrap();
+        assert!(crl.find(&[0x10, 0x01]).is_some());
+        assert!(crl.find(&[0x00, 0x00, 0x10, 0x01]).is_some());
+        assert!(crl.find(&[0x80]).is_some());
+        assert!(crl.find(&[0x05]).is_some());
+        // 128 and -128 are different serials.
+        assert!(crl.find(&[0x00, 0x80]).is_none());
+        assert!(crl.find(&[0x10, 0x02]).is_none());
+    }
+
+    #[test]
+    fn duplicate_serials_return_the_earliest_revocation() {
+        let crl = Crl::from_der(&synthetic(&[
+            (&[0x07], "260301000000Z"),
+            (&[0x00, 0x07], "250601000000Z"),
+            (&[0x07], "270101000000Z"),
+        ]))
+        .unwrap();
+        let e = crl.find(&[0x07]).unwrap();
+        assert_eq!(
+            crate::time::display(e.revocation_date),
+            "2025-06-01 00:00:00 UTC"
+        );
     }
 
     #[test]
