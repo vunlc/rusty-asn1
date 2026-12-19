@@ -186,7 +186,8 @@ impl DocTab {
     pub fn holds_private_key(&self) -> bool {
         const TYPES: [&str; 5] =
             ["RSAPrivateKey", "ECPrivateKey", "DSAPrivateKey", "PrivateKeyInfo", "EncryptedPrivateKeyInfo"];
-        self.pem_labels.iter().any(|l| l.contains("PRIVATE KEY"))
+        self.input_text.contains("PRIVATE KEY")
+            || self.pem_labels.iter().any(|l| l.contains("PRIVATE KEY"))
             || self.labels.as_ref().is_some_and(|l| TYPES.contains(&l.type_name.as_str()))
     }
 

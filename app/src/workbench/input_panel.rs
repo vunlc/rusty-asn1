@@ -115,6 +115,7 @@ pub fn view_switch(ui: &mut Ui, tab: &mut DocTab, schemas: &SchemaSet) -> bool {
         }
         if input.clicked() && tab.view != TabView::Input {
             tab.view = TabView::Input;
+            sync_input_text(tab);
             changed = true;
         }
     });
@@ -131,7 +132,6 @@ pub fn show_input(ui: &mut Ui, tab: &mut DocTab, now: f64, schemas: &SchemaSet) 
     if tab.input_edited_at.is_some_and(|t| now - t >= DEBOUNCE_SECONDS) {
         changed |= reparse(tab, schemas);
     }
-    sync_input_text(tab);
 
     if let Some(error) = &tab.input_error {
         let color = ui.visuals().error_fg_color;
@@ -263,6 +263,17 @@ mod tests {
         tab.doc_changed(); // as if edited in the tree
         sync_input_text(&mut tab);
         assert_eq!(tab.input_text, "%%");
+    }
+
+    #[test]
+    fn cleared_text_stays_empty_after_reparse() {
+        let schemas = asn1_core::schema::SchemaSet::bundled();
+        let mut tab = parsed("MAMCAQE=");
+        tab.input_text.clear();
+        text_edited(&mut tab, 0.0);
+        reparse(&mut tab, &schemas);
+        assert!(tab.input_text.is_empty());
+        assert!(tab.input_edited_at.is_none());
     }
 
     #[test]

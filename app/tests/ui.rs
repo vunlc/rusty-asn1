@@ -602,12 +602,51 @@ fn input_view_snapshot() {
     ensure_dark(&mut h, false);
     let bytes = std::fs::read("../assets/samples/X509.cer").unwrap();
     h.state_mut().open_bytes("X509.cer".into(), bytes, None);
-    h.state_mut().tabs[0].view = rusty_asn1::workbench::TabView::Input;
     h.run();
-    h.state_mut().tabs[0].input_text.push_str("\n%%");
-    h.state_mut().tabs[0].input_error = Some("This doesn't look like ASN.1: bad.".into());
+    h.get_by_label("Input text").click();
+    h.run();
+    // Text that is not ASN.1 input: the real parse error banner.
+    h.state_mut().tabs[0].input_text = "30 82 01 91 30 81 xyz!".into();
+    rusty_asn1::workbench::input_panel::apply_input(&mut h.state_mut().tabs[0]);
+    assert!(h.state().tabs[0].input_error.is_some());
     h.run();
     h.hover_at(egui::pos2(900.0, 700.0));
     h.run();
     h.snapshot("input_view");
+}
+
+#[test]
+fn unparsed_private_key_text_is_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    h.get_by_label("Paste text").click();
+    h.run();
+    h.state_mut().tabs[0].input_text = "-----BEGIN PRIVATE KEY-----\nnot yet parsed".into();
+    assert!(h.state().tabs[0].holds_private_key());
+    h.state_mut().save_session_now();
+    assert!(rusty_asn1::state::load_session(dir.path()).is_empty());
+    let text = std::fs::read_to_string(dir.path().join("session.json")).unwrap();
+    assert!(!text.contains("PRIVATE") && !text.contains("Pasted text"));
+}
+
+#[test]
+fn clearing_the_editor_is_not_refilled() {
+    let mut h = harness();
+    h.run();
+    open_sample(&mut h, "X509.cer");
+    h.get_by_label("Input text").click();
+    h.run();
+    assert!(!h.state().tabs[0].input_text.is_empty());
+    let editor = h.get_by_role(egui::Role::TextInput);
+    editor.click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.key_press(egui::Key::Backspace);
+    h.run();
+    for _ in 0..20 {
+        h.step();
+    }
+    assert!(h.state().tabs[0].input_text.is_empty());
 }
