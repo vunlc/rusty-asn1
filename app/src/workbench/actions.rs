@@ -7,7 +7,7 @@ use super::details::{AddForm, node_title};
 use super::input_panel;
 use super::save::{self, SaveFormat, file_name, original_format, save_element, save_tab};
 use super::tab::{DocTab, LoadFailure};
-use crate::app::{RustyApp, Screen, ToolKind};
+use crate::app::{RustyApp, Screen, ToolKind, same_file};
 use asn1_core::convert::{BinaryFormat, encode_as};
 use asn1_core::document::{Document, EditError, InsertPos};
 use asn1_core::encode::encode_tlv;
@@ -699,8 +699,15 @@ pub fn complete_save(app: &mut RustyApp, target: SaveTarget, path: &Path, format
             let Some(index) = tab_index(app, uid) else {
                 return;
             };
-            if write_tab(app, index, path, format) && close_after {
+            if !write_tab(app, index, path, format) {
+                return;
+            }
+            let saved = app.tabs[index].path.clone();
+            if close_after {
                 app.close_tab(index);
+            }
+            if let Some(saved) = saved {
+                settle_other_tabs_on(app, uid, &saved);
             }
         }
         SaveTarget::Element { bytes, private, .. } => {
@@ -713,6 +720,33 @@ pub fn complete_save(app: &mut RustyApp, target: SaveTarget, path: &Path, format
                 )),
             }
         }
+    }
+}
+
+/// After Save as onto `path`, a tab that already had the file open shows what was there before. A clean one is
+/// closed, so the file is open once; one with unsaved changes is kept, and a toast says so.
+fn settle_other_tabs_on(app: &mut RustyApp, uid: u64, path: &Path) {
+    let mut kept = false;
+    let mut i = 0;
+    while i < app.tabs.len() {
+        let tab = &mut app.tabs[i];
+        if tab.uid != uid && tab.path.as_deref().is_some_and(|p| same_file(p, path)) {
+            if tab.input_edited_at.is_some() {
+                input_panel::reparse(tab, &app.schemas);
+            }
+            if !tab.is_dirty() {
+                app.close_tab(i);
+                continue;
+            }
+            kept = true;
+        }
+        i += 1;
+    }
+    if kept {
+        app.toast(format!(
+            "\"{}\" is also open in another tab with unsaved changes.",
+            file_name(path)
+        ));
     }
 }
 
@@ -960,6 +994,41 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(app.tabs[0].name, "other");
         assert!(app.tabs[0].path.is_none());
+    }
+
+    /// Save as the untitled tab 0 onto `path`, which tab 1 already has open.
+    fn save_as_onto_an_open_file(dirty: bool) -> (RustyApp, std::path::PathBuf, tempfile::TempDir) {
+        let (mut app, ctx, dir) = app();
+        let path = dir.path().join("x.der");
+        std::fs::write(&path, [0x05, 0x00]).unwrap();
+        app.open_path(&path);
+        app.tabs[1].dirty_outside_history = dirty;
+        handle(&mut app, 0, NodeAction::SaveAs, &ctx);
+        let target = app.save_dialog.take().unwrap().target;
+        complete_save(&mut app, target, &path, SaveFormat::Der);
+        assert_eq!(std::fs::read(&path).unwrap(), GOOD);
+        (app, path, dir)
+    }
+
+    #[test]
+    fn save_as_onto_a_file_open_in_a_clean_tab_closes_that_tab() {
+        let (app, path, _dir) = save_as_onto_an_open_file(false);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].path.as_deref(), Some(path.as_path()));
+        assert_eq!(bytes(&app), GOOD);
+        assert_eq!(app.active, Some(0));
+        assert_eq!(app.toasts.last().unwrap().text, "Saved x.der");
+    }
+
+    #[test]
+    fn save_as_onto_a_file_open_in_a_dirty_tab_keeps_both_and_says_so() {
+        let (app, _path, _dir) = save_as_onto_an_open_file(true);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tabs[1].is_dirty());
+        assert_eq!(
+            app.toasts.last().unwrap().text,
+            "\"x.der\" is also open in another tab with unsaved changes."
+        );
     }
 
     #[test]

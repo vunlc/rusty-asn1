@@ -161,7 +161,7 @@ fn decode_unsaved(b64: &str) -> Result<Vec<u8>, ReadFailure> {
 }
 
 /// Whether two paths name the same file: equal, or equal once links and `.`/`..` are resolved.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     a == b
         || matches!(
             (std::fs::canonicalize(a), std::fs::canonicalize(b)),
