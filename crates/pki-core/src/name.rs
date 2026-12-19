@@ -82,11 +82,47 @@ impl Atv {
 
     fn display(&self) -> String {
         let value = match self.text() {
-            Some(t) => t,
+            Some(t) => escape_value(&t),
             None => format!("#{}", hex::encode(&self.value)),
         };
         format!("{}={}", short_name(&self.oid), value)
     }
+}
+
+fn is_spoofy(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+}
+
+/// Escapes a value for display per RFC 4514 section 2.4. Control and invisible
+/// formatting characters become `\XX` UTF-8 hex escapes. `=` is left as is.
+fn escape_value(s: &str) -> String {
+    let n = s.chars().count();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        match c {
+            '"' | '+' | ',' | ';' | '<' | '>' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '#' | ' ' if i == 0 => {
+                out.push('\\');
+                out.push(c);
+            }
+            ' ' if i == n - 1 => out.push_str("\\ "),
+            c if is_spoofy(c) => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("\\{b:02X}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A relative distinguished name: one or more attributes.
@@ -376,6 +412,27 @@ mod tests {
         assert!(bad(vec![1]).text().is_none());
         assert!(bad(vec![1]).matches(&bad(vec![1])));
         assert!(!bad(vec![1]).matches(&bad(vec![2])));
+    }
+
+    #[test]
+    fn display_escapes_rfc4514_specials() {
+        let one = |v: &str| n(&[&[(CN, 12, v)]]).display();
+        assert_eq!(one("evil, O=Trusted CA"), "CN=evil\\, O=Trusted CA");
+        assert_ne!(
+            one("evil, O=Trusted CA"),
+            n(&[&[(O, 12, "Trusted CA")], &[(CN, 12, "evil")]]).display()
+        );
+        for c in ['"', '+', ',', ';', '<', '>', '\\'] {
+            assert_eq!(one(&format!("a{c}b")), format!("CN=a\\{c}b"));
+        }
+        assert_eq!(one(" a b "), "CN=\\ a b\\ ");
+        assert_eq!(one("#a#"), "CN=\\#a#");
+        assert_eq!(one("a\0b"), "CN=a\\00b");
+        assert_eq!(one("a\nb\x7f"), "CN=a\\0Ab\\7F");
+        assert_eq!(one("a\u{202e}b"), "CN=a\\E2\\80\\AEb");
+        assert_eq!(one("a\u{200b}\u{feff}"), "CN=a\\E2\\80\\8B\\EF\\BB\\BF");
+        assert_eq!(one("a\u{85}"), "CN=a\\C2\\85");
+        assert_eq!(one("Zoë"), "CN=Zoë");
     }
 
     #[test]
