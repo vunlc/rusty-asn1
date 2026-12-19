@@ -1719,6 +1719,30 @@ mod tests {
     }
 
     #[test]
+    fn bit_strings_with_set_padding_bits_are_rejected() {
+        assert!(decode_key_usage(&[0x03, 0x02, 0x07, 0x80]).is_ok());
+        assert!(decode_key_usage(&[0x03, 0x02, 0x07, 0x81]).is_err());
+        let nt = ext(
+            oids::NETSCAPE_CERT_TYPE,
+            false,
+            vec![0x03, 0x02, 0x07, 0x81],
+        );
+        assert!(describe(&nt).error.is_some());
+        // reasons [1] in a CRL distribution point, 7 unused bits, padding bit set.
+        let dp = |bits: &[u8]| {
+            tlv(
+                0x30,
+                &tlv(
+                    0x30,
+                    &[tlv(0xa0, &tlv(0xa0, &dns("x.test"))), tlv(0x81, bits)].concat(),
+                ),
+            )
+        };
+        assert!(decode_crl_dps(&dp(&[7, 0x80])).is_ok());
+        assert!(decode_crl_dps(&dp(&[7, 0x81])).is_err());
+    }
+
+    #[test]
     fn key_usage_bits_and_labels() {
         // digitalSignature (0) and decipherOnly (8): 0x80, then 0x80 with 7 unused bits.
         let ku = decode_key_usage(&[0x03, 0x03, 0x07, 0x80, 0x80]).unwrap();

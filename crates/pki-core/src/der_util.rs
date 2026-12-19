@@ -171,6 +171,13 @@ pub fn bit_string<'a>(tlv: &Tlv<'a>) -> Result<(u8, &'a [u8]), ParseError> {
     if unused > 7 || (bytes.is_empty() && unused != 0) {
         return Err(err("a BIT STRING has an invalid unused-bits count"));
     }
+    // DER requires the unused padding bits to be zero. Reading them as data
+    // would let two parsers disagree about a flag.
+    if let Some(&last) = bytes.last()
+        && last & ((1u16 << unused) - 1) as u8 != 0
+    {
+        return Err(err("a BIT STRING has padding bits that are not zero"));
+    }
     Ok((unused, bytes))
 }
 
