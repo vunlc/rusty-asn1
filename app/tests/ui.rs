@@ -1,5 +1,6 @@
 use egui_kittest::kittest::Queryable;
 use rusty_asn1::app::{RustyApp, Screen};
+use rusty_asn1::theme::ThemePref;
 
 fn harness() -> egui_kittest::Harness<'static, RustyApp> {
     let dir = tempfile::tempdir().unwrap().keep();
@@ -70,4 +71,94 @@ fn theme_toggle_flips_theme() {
     h.get_by_label(label).click();
     h.run();
     assert_ne!(h.ctx.global_style().visuals.dark_mode, before);
+}
+
+fn dir_harness(dir: std::path::PathBuf) -> egui_kittest::Harness<'static, RustyApp> {
+    egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .build_eframe(|cc| RustyApp::new_for_test(&cc.egui_ctx, dir))
+}
+
+#[test]
+fn unsaved_tab_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    {
+        let doc = h.state_mut().tabs[0].doc.as_mut().unwrap();
+        let id = doc.tree().by_path(&asn1_core::tree::NodePath(vec![0, 0])).unwrap();
+        doc.set_content(id, vec![0x02]).unwrap();
+    }
+    h.state_mut().save_session_now();
+    let h2 = dir_harness(dir.path().to_path_buf());
+    let app = h2.state();
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.tabs[0].is_dirty());
+    assert_eq!(app.tabs[0].doc.as_ref().unwrap().bytes(), &[0x30, 0x03, 0x02, 0x01, 0x02]);
+}
+
+#[test]
+fn missing_file_tab_is_dropped_with_toast() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("gone.der");
+    rusty_asn1::state::save_session(
+        dir.path(),
+        &[rusty_asn1::state::SessionTab {
+            name: "gone.der".into(),
+            path: Some(missing.clone()),
+            unsaved_b64: None,
+            selected: None,
+        }],
+    )
+    .unwrap();
+    let h = dir_harness(dir.path().to_path_buf());
+    let app = h.state();
+    assert!(app.tabs.is_empty());
+    assert_eq!(
+        app.toasts[0].text,
+        format!("\"gone.der\" is no longer at {} and was not restored.", missing.display())
+    );
+}
+
+#[test]
+fn garbage_bytes_open_as_input_with_banner() {
+    let mut h = harness();
+    h.run();
+    h.state_mut().open_bytes("pic.png".into(), vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a], None);
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.view, rusty_asn1::workbench::TabView::Input);
+    assert!(tab.doc.is_none());
+    assert!(tab.input_error.as_deref().unwrap().starts_with("This doesn't look like ASN.1"));
+}
+
+#[test]
+fn theme_pref_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    let was_dark = h.ctx.global_style().visuals.dark_mode;
+    h.get_by_label(if was_dark { "Light mode" } else { "Dark mode" }).click();
+    h.run();
+    drop(h);
+    let want = if was_dark { ThemePref::Light } else { ThemePref::Dark };
+    assert_eq!(rusty_asn1::state::Settings::load(dir.path()).theme, want);
+    // The kittest harness overrides the theme after the app is built, so check the context directly.
+    let ctx = egui::Context::default();
+    let app = RustyApp::new_for_test(&ctx, dir.path().to_path_buf());
+    assert_eq!(app.settings.theme, want);
+    let expected = if was_dark { egui::ThemePreference::Light } else { egui::ThemePreference::Dark };
+    assert_eq!(ctx.options(|o| o.theme_preference), expected);
+}
+
+#[test]
+fn too_large_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.bin");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(asn1_core::input::MAX_INPUT_BYTES as u64 + 1).unwrap();
+    let mut h = dir_harness(dir.path().join("cfg"));
+    h.state_mut().open_path(&big);
+    assert!(h.state().tabs.is_empty());
+    assert!(h.state().toasts[0].text.starts_with("This file is 16.0 MB."));
 }

@@ -1,0 +1,119 @@
+//! User settings: theme, view toggles and the recent-files list.
+
+use crate::theme::ThemePref;
+use asn1_core::value::ViewOptions;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+const FILE: &str = "settings.json";
+const MAX_RECENT: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewToggles {
+    pub show_offset: bool,
+    pub show_length: bool,
+    pub show_tag_number: bool,
+    pub show_path: bool,
+    pub integer_as_hex: bool,
+    pub iso_dates: bool,
+    pub raw_hex: bool,
+}
+
+impl Default for ViewToggles {
+    fn default() -> Self {
+        Self {
+            show_offset: true,
+            show_length: true,
+            show_tag_number: false,
+            show_path: false,
+            integer_as_hex: false,
+            iso_dates: false,
+            raw_hex: false,
+        }
+    }
+}
+
+impl ViewToggles {
+    pub fn view_options(&self) -> ViewOptions {
+        ViewOptions {
+            integer_as_hex: self.integer_as_hex,
+            iso_dates: self.iso_dates,
+            raw_hex: self.raw_hex,
+            ..ViewOptions::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemePref,
+    pub view: ViewToggles,
+    pub recent: Vec<PathBuf>,
+}
+
+impl Settings {
+    /// Falls back to the defaults when the file is missing or unreadable.
+    pub fn load(dir: &Path) -> Settings {
+        std::fs::read_to_string(dir.join(FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self).map_err(super::to_io)?;
+        super::write_atomic(dir, FILE, text.as_bytes())
+    }
+
+    /// Newest first, no duplicates, at most ten entries.
+    pub fn push_recent(&mut self, p: PathBuf) {
+        self.recent.retain(|r| *r != p);
+        self.recent.insert(0, p);
+        self.recent.truncate(MAX_RECENT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_recent_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        for i in 0..12 {
+            s.push_recent(format!("/f{i}").into());
+        }
+        s.push_recent("/f5".into());
+        assert_eq!(s.recent.len(), 10);
+        assert_eq!(s.recent[0], PathBuf::from("/f5"));
+        s.save(d.path()).unwrap();
+        assert_eq!(Settings::load(d.path()).recent, s.recent);
+    }
+
+    #[test]
+    fn corrupt_settings_fall_back_to_default() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("settings.json"), "{nope").unwrap();
+        assert!(Settings::load(d.path()).recent.is_empty());
+    }
+
+    #[test]
+    fn view_toggle_defaults_and_options() {
+        let v = ViewToggles::default();
+        assert!(v.show_offset && v.show_length && !v.show_tag_number && !v.show_path);
+        let o = ViewToggles { raw_hex: true, ..v }.view_options();
+        assert!(o.raw_hex && !o.integer_as_hex && !o.iso_dates);
+    }
+
+    #[test]
+    fn save_creates_missing_dir_and_leaves_no_temp() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("a/b");
+        Settings::default().save(&sub).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&sub).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("settings.json")]);
+    }
+}

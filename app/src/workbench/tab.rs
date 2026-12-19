@@ -1,16 +1,95 @@
-//! An open document in the workbench. Extended by later tasks.
+//! An open document in the workbench.
+
+use asn1_core::document::Document;
+use asn1_core::input::{InputFormat, decode_input};
+use asn1_core::schema::{Labels, SchemaSet};
+use asn1_core::tree::{NodeId, NodePath};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabView {
+    Tree,
+    Input,
+}
 
 pub struct DocTab {
     pub name: String,
+    pub path: Option<PathBuf>,
+    pub doc: Option<Document>,
+    pub view: TabView,
+    pub selected: Option<NodePath>,
+    pub expanded: HashSet<NodePath>,
+    pub labels: Option<Labels>,
+    pub input_text: String,
+    pub input_error: Option<String>,
+    pub search: String,
+    pub search_hits: Vec<NodeId>,
+    pub search_index: usize,
+    pub format: InputFormat,
+    pub pem_labels: Vec<String>,
+    /// Restored from unsaved bytes at startup; cleared when the tab is saved.
+    pub restored_dirty: bool,
 }
 
 impl DocTab {
     /// A new, empty input-text document.
     pub fn new_input(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
+        Self {
+            name: name.into(),
+            path: None,
+            doc: None,
+            view: TabView::Input,
+            selected: None,
+            expanded: HashSet::new(),
+            labels: None,
+            input_text: String::new(),
+            input_error: None,
+            search: String::new(),
+            search_hits: Vec::new(),
+            search_index: 0,
+            format: InputFormat::Der,
+            pem_labels: Vec::new(),
+            restored_dirty: false,
+        }
+    }
+
+    /// Decode and parse `bytes`. On failure the tab opens in the input view with a message.
+    pub fn from_bytes(name: impl Into<String>, bytes: Vec<u8>, path: Option<PathBuf>, schemas: &SchemaSet) -> Self {
+        let mut tab = Self::new_input(name);
+        tab.path = path;
+        let failure = match decode_input(&bytes) {
+            Ok(decoded) => {
+                let (format, pem_labels) = (decoded.format, decoded.pem_labels);
+                match Document::from_bytes(decoded.bytes) {
+                    Ok(doc) => {
+                        tab.labels = doc
+                            .tree()
+                            .roots
+                            .first()
+                            .and_then(|&root| schemas.auto_label(doc.tree(), doc.bytes(), root));
+                        tab.format = format;
+                        tab.pem_labels = pem_labels;
+                        tab.doc = Some(doc);
+                        tab.view = TabView::Tree;
+                        None
+                    }
+                    Err(e) => Some(e.message),
+                }
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(detail) = failure {
+            let detail = detail.trim_end_matches('.');
+            tab.input_text = String::from_utf8_lossy(&bytes).into_owned();
+            tab.input_error = Some(format!(
+                "This doesn't look like ASN.1: {detail}. Check the input format, or paste the data as hex."
+            ));
+        }
+        tab
     }
 
     pub fn is_dirty(&self) -> bool {
-        false
+        self.restored_dirty || self.doc.as_ref().is_some_and(|d| d.is_dirty())
     }
 }

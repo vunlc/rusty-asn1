@@ -1,11 +1,29 @@
 //! Application state and the `eframe::App` implementation.
 
+use crate::state::{self, Settings};
 use crate::theme::ThemePref;
 use crate::workbench::DocTab;
 use crate::{Args, fonts, shell, theme};
 use asn1_core::oid::OidRegistry;
 use asn1_core::schema::SchemaSet;
-use std::path::PathBuf;
+use asn1_core::input::{InputError, MAX_INPUT_BYTES};
+use asn1_core::tree::NodePath;
+use base64ct::{Base64, Encoding};
+use std::path::{Path, PathBuf};
+
+/// Seconds a session change waits before it is autosaved.
+const AUTOSAVE_DELAY: f64 = 2.0;
+/// Seconds a toast stays on screen.
+pub const TOAST_SECONDS: f64 = 6.0;
+/// Minimum seconds between repeated save-failure toasts.
+const SAVE_ERROR_INTERVAL: f64 = 60.0;
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub text: String,
+    /// Set the first time the toast is drawn.
+    pub shown_at: Option<f64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -44,11 +62,15 @@ pub struct RustyApp {
     pub active: Option<usize>,
     pub oids: OidRegistry,
     pub schemas: SchemaSet,
-    pub theme: ThemePref,
+    pub settings: Settings,
+    pub toasts: Vec<Toast>,
     /// Files from the command line or the open dialog, opened by the tree view task.
     pub pending_files: Vec<PathBuf>,
     pub config_dir: PathBuf,
     pub(crate) untitled_counter: usize,
+    session_pending: bool,
+    session_since: Option<f64>,
+    last_save_error: Option<std::time::Instant>,
 }
 
 impl RustyApp {
@@ -58,24 +80,158 @@ impl RustyApp {
             .unwrap_or_default();
         let mut app = Self::new_for_test(&cc.egui_ctx, config_dir);
         app.pending_files = args.files;
+        for path in std::mem::take(&mut app.pending_files) {
+            app.open_path(&path);
+        }
         app
     }
 
     pub fn new_for_test(ctx: &egui::Context, config_dir: PathBuf) -> Self {
         egui_extras::install_image_loaders(ctx);
         fonts::install(ctx);
-        let pref = ThemePref::System;
-        theme::apply(ctx, pref);
-        Self {
+        let settings = Settings::load(&config_dir);
+        theme::apply(ctx, settings.theme);
+        let mut app = Self {
             screen: Screen::Workbench,
             tabs: Vec::new(),
             active: None,
             oids: OidRegistry::builtin(),
             schemas: SchemaSet::bundled(),
-            theme: pref,
+            settings,
+            toasts: Vec::new(),
             pending_files: Vec::new(),
             config_dir,
             untitled_counter: 0,
+            session_pending: false,
+            session_since: None,
+            last_save_error: None,
+        };
+        app.load_user_oids();
+        app.restore_session();
+        app
+    }
+
+    fn load_user_oids(&mut self) {
+        if self.oids.load_user(&self.config_dir.join("oids.user.json")).is_err() {
+            self.toast("Your saved OID names couldn't be read and were not loaded.");
+        }
+    }
+
+    fn restore_session(&mut self) {
+        for st in state::load_session(&self.config_dir) {
+            let selected = st.selected.map(NodePath);
+            let mut tab = if let Some(b64) = st.unsaved_b64 {
+                let Ok(bytes) = Base64::decode_vec(&b64) else { continue };
+                let mut tab = DocTab::from_bytes(st.name, bytes, st.path, &self.schemas);
+                tab.restored_dirty = true;
+                tab
+            } else if let Some(path) = st.path.clone().filter(|p| p.is_file()) {
+                match std::fs::read(&path) {
+                    Ok(bytes) => DocTab::from_bytes(st.name, bytes, Some(path), &self.schemas),
+                    Err(_) => continue,
+                }
+            } else {
+                let location = st.path.map(|p| p.display().to_string()).unwrap_or_default();
+                self.toast(format!("\"{}\" is no longer at {location} and was not restored.", st.name));
+                continue;
+            };
+            tab.selected = selected.filter(|p| tab.doc.as_ref().is_some_and(|d| d.tree().by_path(p).is_some()));
+            self.tabs.push(tab);
+        }
+        if !self.tabs.is_empty() {
+            self.active = Some(0);
+        }
+    }
+
+    /// Add a toast; it is shown for a few seconds at the bottom right.
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast { text: text.into(), shown_at: None });
+    }
+
+    /// Record that the open tabs changed, so the session is autosaved shortly.
+    pub fn mark_session_changed(&mut self) {
+        self.session_pending = true;
+        self.session_since = None;
+    }
+
+    fn session_tabs(&self) -> Vec<state::SessionTab> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| {
+                let selected = tab.selected.as_ref().map(|p| p.0.clone());
+                let unsaved = tab.path.is_none() || tab.is_dirty();
+                let bytes = match &tab.doc {
+                    Some(doc) => Some(doc.bytes().to_vec()),
+                    None if tab.input_text.is_empty() => None,
+                    None => Some(tab.input_text.clone().into_bytes()),
+                };
+                let unsaved_b64 = if unsaved { Some(Base64::encode_string(&bytes?)) } else { None };
+                Some(state::SessionTab { name: tab.name.clone(), path: tab.path.clone(), unsaved_b64, selected })
+            })
+            .collect()
+    }
+
+    pub fn save_session_now(&mut self) {
+        self.session_pending = false;
+        self.session_since = None;
+        if let Err(e) = state::save_session(&self.config_dir, &self.session_tabs()) {
+            self.toast_save_error(format!("Couldn't save your session: {e}."));
+        }
+    }
+
+    pub fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save(&self.config_dir) {
+            self.toast_save_error(format!("Couldn't save settings: {e}."));
+        }
+    }
+
+    /// Save failures toast at most once a minute, so a read-only disk doesn't spam.
+    fn toast_save_error(&mut self, text: String) {
+        let due = self.last_save_error.is_none_or(|t| t.elapsed().as_secs_f64() >= SAVE_ERROR_INTERVAL);
+        if due {
+            self.last_save_error = Some(std::time::Instant::now());
+            self.toast(text);
+        }
+    }
+
+    /// Open decoded-or-not bytes as a new tab and activate it.
+    pub fn open_bytes(&mut self, name: String, bytes: Vec<u8>, path: Option<PathBuf>) {
+        self.tabs.push(DocTab::from_bytes(name, bytes, path, &self.schemas));
+        self.active = Some(self.tabs.len() - 1);
+        self.screen = Screen::Workbench;
+        self.mark_session_changed();
+    }
+
+    /// Read a file and open it, or explain with a toast why it can't be opened.
+    pub fn open_path(&mut self, path: &Path) {
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.len() > MAX_INPUT_BYTES as u64
+        {
+            self.toast(InputError::TooLarge(usize::try_from(meta.len()).unwrap_or(usize::MAX)).to_string());
+            return;
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                self.settings.push_recent(path.to_path_buf());
+                self.save_settings();
+                self.open_bytes(name, bytes, Some(path.to_path_buf()));
+            }
+            Err(e) => self.toast(format!("Couldn't open {name}: {e}.")),
+        }
+    }
+
+    /// Autosave once the session has been quiet for a moment.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        if !self.session_pending {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let since = *self.session_since.get_or_insert(now);
+        if now - since >= AUTOSAVE_DELAY {
+            self.save_session_now();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(AUTOSAVE_DELAY - (now - since)));
         }
     }
 
@@ -93,6 +249,7 @@ impl RustyApp {
             return;
         }
         self.tabs.remove(index);
+        self.mark_session_changed();
         self.active = match self.active {
             _ if self.tabs.is_empty() => None,
             Some(a) if a > index => Some(a - 1),
@@ -102,13 +259,20 @@ impl RustyApp {
     }
 
     pub fn set_theme(&mut self, ctx: &egui::Context, pref: ThemePref) {
-        self.theme = pref;
+        self.settings.theme = pref;
         theme::apply(ctx, pref);
+        self.save_settings();
     }
 }
 
 impl eframe::App for RustyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         shell::show(self, ui);
+        let ctx = ui.ctx().clone();
+        self.autosave(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.save_session_now();
     }
 }

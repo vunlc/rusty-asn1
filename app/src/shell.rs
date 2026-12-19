@@ -1,6 +1,6 @@
 //! Window chrome: sidebar, document tab bar, status bar and the screens' frames.
 
-use crate::app::{RustyApp, Screen, ToolKind};
+use crate::app::{RustyApp, Screen, TOAST_SECONDS, ToolKind};
 use crate::theme::ThemePref;
 use crate::{fonts, icons};
 use egui::{Align, Atom, Button, Image, Layout, RichText, Sense, Ui, vec2};
@@ -23,6 +23,34 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
         Screen::Settings => heading(ui, "Settings"),
         Screen::About => heading(ui, "About"),
     });
+    toasts(app, ui.ctx());
+}
+
+/// Stack the toasts at the bottom right and drop each after a few seconds.
+fn toasts(app: &mut RustyApp, ctx: &egui::Context) {
+    let now = ctx.input(|i| i.time);
+    for toast in &mut app.toasts {
+        toast.shown_at.get_or_insert(now);
+    }
+    app.toasts.retain(|t| now - t.shown_at.unwrap_or(now) < TOAST_SECONDS);
+    if app.toasts.is_empty() {
+        return;
+    }
+    let next_expiry = app.toasts.iter().map(|t| TOAST_SECONDS - (now - t.shown_at.unwrap_or(now))).fold(f64::MAX, f64::min);
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(next_expiry.max(0.05)));
+    egui::Area::new(egui::Id::NULL.with("toasts"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -32.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
+                for toast in app.toasts.iter().rev() {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(360.0);
+                        ui.label(&toast.text);
+                    });
+                }
+            });
+        });
 }
 
 fn strong_text(ui: &mut Ui, text: &str, size: f32) {
