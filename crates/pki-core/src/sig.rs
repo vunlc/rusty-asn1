@@ -428,7 +428,7 @@ fn verify_ecdsa(
         Curve::P256 | Curve::Secp256k1 | Curve::BrainpoolP256r1 => 256,
         Curve::P384 | Curve::BrainpoolP384r1 => 384,
         Curve::P521 => 521,
-        Curve::BrainpoolP512r1 | Curve::Other(_) => {
+        Curve::P224 | Curve::BrainpoolP512r1 | Curve::Other(_) => {
             return SigOutcome::Unsupported(format!(
                 "Rusty ASN.1 can't check signatures on the {} curve.",
                 curve.name()
@@ -452,7 +452,9 @@ fn verify_ecdsa(
         Curve::Secp256k1 => ecdsa_check!(k256::Secp256k1, k, s, d, true),
         Curve::BrainpoolP256r1 => ecdsa_check!(bp256::BrainpoolP256r1, k, s, d, false),
         Curve::BrainpoolP384r1 => ecdsa_check!(bp384::BrainpoolP384r1, k, s, d, false),
-        Curve::BrainpoolP512r1 | Curve::Other(_) => unreachable!("rejected above"),
+        Curve::P224 | Curve::BrainpoolP512r1 | Curve::Other(_) => {
+            unreachable!("rejected above")
+        }
     }
 }
 
@@ -658,20 +660,40 @@ mod tests {
     fn pss_params(
         hash: &ObjectIdentifier,
         mgf_hash: &ObjectIdentifier,
-        salt: u8,
+        salt: u32,
         trailer: u8,
     ) -> Vec<u8> {
         let mgf = tlv(0x30, &[oid_tlv(&oids::MGF1), hash_alg(mgf_hash)].concat());
+        pss_params_raw(
+            hash_alg(hash),
+            mgf,
+            tlv(0x02, &uint(&salt.to_be_bytes())),
+            trailer,
+        )
+    }
+
+    /// RSASSA-PSS-params from already encoded hashAlgorithm, maskGenAlgorithm and saltLength.
+    fn pss_params_raw(hash: Vec<u8>, mgf: Vec<u8>, salt: Vec<u8>, trailer: u8) -> Vec<u8> {
         tlv(
             0x30,
             &[
-                tlv(0xa0, &hash_alg(hash)),
+                tlv(0xa0, &hash),
                 tlv(0xa1, &mgf),
-                tlv(0xa2, &tlv(0x02, &[salt])),
+                tlv(0xa2, &salt),
                 tlv(0xa3, &tlv(0x02, &[trailer])),
             ]
             .concat(),
         )
+    }
+
+    /// INTEGER content octets for an unsigned big-endian number.
+    fn uint(be: &[u8]) -> Vec<u8> {
+        let mag = magnitude(be).unwrap_or(&[0]);
+        if mag[0] & 0x80 != 0 {
+            [&[0u8][..], mag].concat()
+        } else {
+            mag.to_vec()
+        }
     }
 
     fn rsa_spki(key: Vec<u8>) -> Spki {
@@ -771,6 +793,74 @@ mod tests {
     }
 
     #[test]
+    fn p256_high_s_accepted() {
+        use p256::ecdsa::Signature;
+        use p256::elliptic_curve::scalar::IsHigh;
+        let c = cert("sig-p256.pem");
+        let sig = Signature::from_der(&c.signature).unwrap();
+        let (r, s) = sig.split_scalars();
+        let flipped = Signature::from_scalars(r.to_bytes(), (-*s).to_bytes()).unwrap();
+        assert_ne!(
+            bool::from(sig.s().is_high()),
+            bool::from(flipped.s().is_high())
+        );
+        let der = flipped.to_der().as_bytes().to_vec();
+        assert_ne!(der, c.signature);
+        assert_eq!(
+            verify(&c.signature_alg, c.tbs(), &der, &c.spki, None),
+            SigOutcome::Valid
+        );
+    }
+
+    /// A DSA signature made in the test with the private key `x` over the
+    /// fixture's domain parameters: (y, Dss-Sig-Value).
+    fn dsa_sign(params: &DsaParams, x: u64, message: &[u8]) -> (BoxedUint, Vec<u8>) {
+        use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
+        use crypto_bigint::{NonZero, Odd};
+        let big = |b: &[u8]| BoxedUint::from_be_slice(magnitude(b).unwrap(), 2048).unwrap();
+        let (p, q, g) = (big(&params.p), big(&params.q), big(&params.g));
+        let mont = BoxedMontyParams::new(Odd::new(p).into_option().unwrap());
+        let qn = NonZero::new(q).into_option().unwrap();
+        let pow = |e: &BoxedUint| BoxedMontyForm::new(g.clone(), &mont).pow(e).retrieve();
+        let x = BoxedUint::from_be_slice(&x.to_be_bytes(), 2048).unwrap();
+        let k = x.wrapping_add(BoxedUint::from_be_slice(&[0x10, 0x01], 2048).unwrap());
+        let y = pow(&x);
+        let r = pow(&k).rem(&qn);
+        let z = big(&Sha256::digest(message)).rem(&qn);
+        let k_inv = k.invert_mod(&qn).into_option().unwrap();
+        let s = k_inv.mul_mod(&z.add_mod(&x.mul_mod(&r, &qn), &qn), &qn);
+        let int = |v: &BoxedUint| tlv(0x02, &uint(&v.to_be_bytes()));
+        (y, tlv(0x30, &[int(&r), int(&s)].concat()))
+    }
+
+    #[test]
+    fn dsa_unreduced_public_value_is_invalid() {
+        let c = cert("sig-dsa.pem");
+        let params = crate::key::dsa_params(&c.spki).unwrap();
+        let p = BoxedUint::from_be_slice(magnitude(&params.p).unwrap(), 2048).unwrap();
+        let message = b"Rusty ASN.1 DSA test";
+        // Find a key whose y + p still fits in 2048 bits.
+        let (y, sig, y_plus_p) = (2u64..200)
+            .find_map(|x| {
+                let (y, sig) = dsa_sign(&params, x, message);
+                let (sum, carry) = y.carrying_add(&p, crypto_bigint::Limb::ZERO);
+                (carry == crypto_bigint::Limb::ZERO).then_some((y, sig, sum))
+            })
+            .expect("a key with y + p < 2^2048");
+        let mut key = c.spki.clone();
+        key.algorithm.params = None;
+        let alg = alg(oids::DSA_WITH_SHA256, None);
+        let check = |key: &Spki, y: &BoxedUint| {
+            let mut key = key.clone();
+            key.key = tlv(0x02, &uint(&y.to_be_bytes()));
+            verify(&alg, message, &sig, &key, Some(&params))
+        };
+        // The signature is good with y, so only the unreduced encoding fails.
+        assert_eq!(check(&key, &y), SigOutcome::Valid);
+        assert_eq!(check(&key, &y_plus_p), SigOutcome::Invalid);
+    }
+
+    #[test]
     fn dsa_parameter_inheritance() {
         let c = cert("sig-dsa.pem");
         let params = crate::key::dsa_params(&c.spki).unwrap();
@@ -837,10 +927,24 @@ mod tests {
         let params = crate::key::dsa_params(&c.spki).unwrap();
         let mut bare = c.spki.clone();
         bare.algorithm.params = None;
+        let want = unsupported(
+            "Rusty ASN.1 can check DSA keys only in the standard sizes \
+             (1024/160, 2048/224, 2048/256 and 3072/256 bits).",
+        );
+        // A 4096-bit p.
         let mut big = params.clone();
         big.p = [&[0u8][..], &[0xff; 512]].concat();
-        let out = verify(&c.signature_alg, c.tbs(), &c.signature, &bare, Some(&big));
-        assert!(matches!(out, SigOutcome::Unsupported(_)), "{out:?}");
+        assert_eq!(
+            verify(&c.signature_alg, c.tbs(), &c.signature, &bare, Some(&big)),
+            want
+        );
+        // 2048/160: both sizes exist, but not as a pair.
+        let mut mixed = params.clone();
+        mixed.q = [&[0u8][..], &[0xff; 20]].concat();
+        assert_eq!(
+            verify(&c.signature_alg, c.tbs(), &c.signature, &bare, Some(&mixed)),
+            want
+        );
     }
 
     #[test]
@@ -973,7 +1077,7 @@ mod tests {
     fn other_curves_and_explicit_parameters_are_unsupported() {
         let c = cert("sig-p256.pem");
         for (curve, name) in [
-            (oids::CURVE_P224, "1.3.132.0.33"),
+            (oids::CURVE_P224, "P-224"),
             (oids::CURVE_BRAINPOOL_P512R1, "brainpoolP512r1"),
         ] {
             let mut k = c.spki.clone();
@@ -1075,10 +1179,51 @@ mod tests {
         );
         // An unknown hash is unsupported.
         let md5: ObjectIdentifier = "1.2.840.113549.2.5".parse().unwrap();
-        assert!(matches!(
+        assert_eq!(
             with_alg(&c, &pss(pss_params(&md5, &md5, 32, 1))),
-            SigOutcome::Unsupported(_)
-        ));
+            unsupported("Rusty ASN.1 can't check RSASSA-PSS (1.2.840.113549.2.5) signatures.")
+        );
+        // MGF1 without its hash parameter is malformed.
+        let bare_mgf = tlv(0x30, &oid_tlv(&oids::MGF1));
+        let salt = tlv(0x02, &[32]);
+        assert_eq!(
+            with_alg(
+                &c,
+                &pss(pss_params_raw(hash_alg(&sha256), bare_mgf, salt.clone(), 1))
+            ),
+            SigOutcome::Invalid
+        );
+        // A malformed hashAlgorithm: not a SEQUENCE, or with parameters other than NULL.
+        let mgf = tlv(0x30, &[oid_tlv(&oids::MGF1), hash_alg(&sha256)].concat());
+        for hash in [
+            oid_tlv(&sha256),
+            tlv(0x30, &[oid_tlv(&sha256), tlv(0x04, &[1])].concat()),
+            [hash_alg(&sha256), vec![5, 0]].concat(),
+        ] {
+            assert_eq!(
+                with_alg(&c, &pss(pss_params_raw(hash, mgf.clone(), salt.clone(), 1))),
+                SigOutcome::Invalid
+            );
+        }
+    }
+
+    #[test]
+    fn pss_salt_longer_than_any_accepted_key_is_invalid() {
+        let c = cert("sig-rsa-pss.pem");
+        let sha256 = oids::SHA256;
+        for salt in [2049, 4096, u32::MAX] {
+            assert_eq!(
+                with_alg(
+                    &c,
+                    &alg(
+                        oids::RSASSA_PSS,
+                        Some(pss_params(&sha256, &sha256, salt, 1))
+                    )
+                ),
+                SigOutcome::Invalid,
+                "salt {salt}"
+            );
+        }
     }
 
     #[test]

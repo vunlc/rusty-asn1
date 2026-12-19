@@ -16,6 +16,8 @@ fn err(detail: &str) -> ParseError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Curve {
+    /// Named for display only; signatures on it are unsupported.
+    P224,
     P256,
     P384,
     P521,
@@ -28,7 +30,9 @@ pub enum Curve {
 
 impl Curve {
     pub fn from_oid(oid: &ObjectIdentifier) -> Curve {
-        if *oid == oids::CURVE_P256 {
+        if *oid == oids::CURVE_P224 {
+            Curve::P224
+        } else if *oid == oids::CURVE_P256 {
             Curve::P256
         } else if *oid == oids::CURVE_P384 {
             Curve::P384
@@ -49,6 +53,7 @@ impl Curve {
 
     pub fn name(&self) -> String {
         match self {
+            Curve::P224 => "P-224".into(),
             Curve::P256 => "P-256".into(),
             Curve::P384 => "P-384".into(),
             Curve::P521 => "P-521".into(),
