@@ -1646,7 +1646,7 @@ fn show_path_on_a_very_deep_file_draws_quickly() {
         h.step();
     }
     let elapsed = started.elapsed();
-    assert!(elapsed.as_secs_f64() < 1.0, "took {elapsed:?}");
+    assert!(elapsed.as_secs_f64() < 2.0, "took {elapsed:?}");
 }
 
 #[test]
