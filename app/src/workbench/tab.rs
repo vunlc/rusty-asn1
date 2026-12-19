@@ -356,30 +356,43 @@ impl DocTab {
         path: Option<PathBuf>,
         schemas: &SchemaSet,
     ) -> Self {
-        let mut tab = Self::new_input(name);
-        tab.path = path;
+        let name = name.into();
         let failure = match decode_input(&bytes) {
             Ok(decoded) => {
                 let (format, pem_labels) = (decoded.format, decoded.pem_labels);
                 match Document::from_bytes(decoded.bytes) {
                     Ok(doc) => {
-                        tab.format = format;
-                        tab.pem_labels = pem_labels;
-                        tab.doc = Some(doc);
-                        tab.expand_default();
-                        tab.relabel(schemas);
-                        tab.view = TabView::Tree;
-                        None
+                        return Self::from_document(name, doc, path, format, pem_labels, schemas);
                     }
-                    Err(e) => Some(LoadFailure::Parse(e.message)),
+                    Err(e) => LoadFailure::Parse(e.message),
                 }
             }
-            Err(e) => Some(LoadFailure::Decode(e)),
+            Err(e) => LoadFailure::Decode(e),
         };
-        if let Some(failure) = failure {
-            tab.input_text = String::from_utf8_lossy(&bytes).into_owned();
-            tab.input_error = Some(failure.message());
-        }
+        let mut tab = Self::new_input(name);
+        tab.path = path;
+        tab.input_text = String::from_utf8_lossy(&bytes).into_owned();
+        tab.input_error = Some(failure.message());
+        tab
+    }
+
+    /// A tree tab for a parsed document that `Save` writes in `format` with `pem_labels`.
+    pub fn from_document(
+        name: impl Into<String>,
+        doc: Document,
+        path: Option<PathBuf>,
+        format: InputFormat,
+        pem_labels: Vec<String>,
+        schemas: &SchemaSet,
+    ) -> Self {
+        let mut tab = Self::new_input(name);
+        tab.path = path;
+        tab.format = format;
+        tab.pem_labels = pem_labels;
+        tab.doc = Some(doc);
+        tab.expand_default();
+        tab.relabel(schemas);
+        tab.view = TabView::Tree;
         tab
     }
 

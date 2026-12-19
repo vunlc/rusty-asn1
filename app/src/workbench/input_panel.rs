@@ -275,9 +275,7 @@ mod tests {
         let mut tab = DocTab::new_input("t");
         tab.restore_failed = Some(crate::state::SessionTab {
             name: "t".into(),
-            path: None,
-            unsaved_b64: None,
-            selected: None,
+            ..Default::default()
         });
         text_edited(&mut tab, 1.0);
         assert!(tab.restore_failed.is_none());

@@ -3,7 +3,7 @@
 pub mod session;
 pub mod settings;
 
-pub use session::{SessionTab, load_session, save_session};
+pub use session::{SessionTab, StoredFormat, load_session, save_session};
 pub use settings::{Settings, ViewToggles};
 
 use std::path::Path;

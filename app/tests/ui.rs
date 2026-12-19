@@ -117,6 +117,7 @@ fn missing_file_tab_is_dropped_with_toast() {
             path: Some(missing.clone()),
             unsaved_b64: None,
             selected: None,
+            ..Default::default()
         }],
     )
     .unwrap();
@@ -209,6 +210,7 @@ fn invalid_session_tab_is_kept_with_error() {
         path: None,
         unsaved_b64: Some("!!!not base64".into()),
         selected: None,
+        ..Default::default()
     };
     write_session(dir.path(), st.clone());
     let mut h = dir_harness(dir.path().to_path_buf());
@@ -236,6 +238,7 @@ fn oversized_unsaved_b64_is_refused() {
             path: None,
             unsaved_b64: Some(big),
             selected: None,
+            ..Default::default()
         },
     );
     let h = dir_harness(dir.path().to_path_buf());

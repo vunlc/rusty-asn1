@@ -202,7 +202,7 @@ fn milestone_smoke() {
     let unsaved = bytes_of(&h, 0);
     assert!(h.state().tabs[0].is_dirty());
     h.state_mut().save_session_now();
-    let h2 = dir_harness(config.path().to_path_buf());
+    let mut h2 = dir_harness(config.path().to_path_buf());
     let restored = h2.state();
     assert_eq!(restored.tabs.len(), 2);
     assert_eq!(restored.tabs[0].name, "edited.pem");
@@ -211,5 +211,16 @@ fn milestone_smoke() {
         restored.tabs[0].doc.as_ref().unwrap().bytes(),
         unsaved.as_slice()
     );
+    // The restored tab still saves as the PEM file it came from.
+    assert_eq!(restored.tabs[0].format, asn1_core::input::InputFormat::Pem);
+    assert_eq!(restored.tabs[0].pem_labels, vec!["CERTIFICATE".to_owned()]);
     assert_eq!(restored.oids.name("1.2.3.4"), Some("smoke test oid"));
+    h2.state_mut().active = Some(0);
+    rusty_asn1::commands::run(h2.state_mut(), "save");
+    let written = std::fs::read_to_string(&pem_path).unwrap();
+    assert!(
+        written.starts_with("-----BEGIN CERTIFICATE-----"),
+        "{written}"
+    );
+    assert!(!h2.state().tabs[0].is_dirty());
 }

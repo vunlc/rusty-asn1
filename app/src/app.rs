@@ -4,7 +4,7 @@ use crate::state::{self, Settings};
 use crate::theme::ThemePref;
 use crate::workbench::DocTab;
 use crate::{Args, fonts, shell, theme};
-use asn1_core::input::{InputError, MAX_INPUT_BYTES};
+use asn1_core::input::{InputError, InputFormat, MAX_INPUT_BYTES};
 use asn1_core::oid::OidRegistry;
 use asn1_core::schema::SchemaSet;
 use asn1_core::tree::NodePath;
@@ -217,12 +217,7 @@ impl RustyApp {
             let mut tab = if let Some(b64) = &st.unsaved_b64 {
                 match decode_unsaved(b64) {
                     Ok(bytes) => {
-                        let mut tab = DocTab::from_bytes(
-                            st.name.clone(),
-                            bytes,
-                            st.path.clone(),
-                            &self.schemas,
-                        );
+                        let mut tab = self.restore_unsaved(&st, bytes);
                         tab.dirty_outside_history = true;
                         tab
                     }
@@ -256,6 +251,23 @@ impl RustyApp {
         }
         if !self.tabs.is_empty() {
             self.active = Some(0);
+        }
+    }
+
+    /// A tab for unsaved bytes from the session. They are the document's DER, so they are parsed as they are,
+    /// never sniffed for text, and Save keeps writing the stored format. Sessions from before the bytes were
+    /// always DER may hold input text instead: that is decoded as on open.
+    fn restore_unsaved(&self, st: &state::SessionTab, bytes: Vec<u8>) -> DocTab {
+        match asn1_core::document::Document::from_bytes(bytes.clone()) {
+            Ok(doc) => DocTab::from_document(
+                st.name.clone(),
+                doc,
+                st.path.clone(),
+                st.format.map_or(InputFormat::Der, Into::into),
+                st.pem_labels.clone(),
+                &self.schemas,
+            ),
+            Err(_) => DocTab::from_bytes(st.name.clone(), bytes, st.path.clone(), &self.schemas),
         }
     }
 
@@ -296,8 +308,8 @@ impl RustyApp {
                     return Some(state::SessionTab {
                         name: tab.name.clone(),
                         path: tab.path.clone(),
-                        unsaved_b64: None,
                         selected,
+                        ..Default::default()
                     });
                 }
                 let bytes = match &tab.doc {
@@ -305,17 +317,18 @@ impl RustyApp {
                     None if tab.input_text.is_empty() => None,
                     None => Some(tab.input_text.clone().into_bytes()),
                 };
-                let unsaved_b64 = if unsaved {
-                    Some(Base64::encode_string(&bytes?))
-                } else {
-                    None
-                };
-                Some(state::SessionTab {
+                let mut stored = state::SessionTab {
                     name: tab.name.clone(),
                     path: tab.path.clone(),
-                    unsaved_b64,
                     selected,
-                })
+                    ..Default::default()
+                };
+                if unsaved {
+                    stored.unsaved_b64 = Some(Base64::encode_string(&bytes?));
+                    stored.format = Some(tab.format.into());
+                    stored.pem_labels = tab.pem_labels.clone();
+                }
+                Some(stored)
             })
             .collect()
     }
