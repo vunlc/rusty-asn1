@@ -73,6 +73,8 @@ pub struct RustyApp {
     pub clipboard_private: bool,
     /// Where Paste and Paste text read text from.
     pub text_clipboard: crate::workbench::actions::TextClipboard,
+    /// What the Hide command hides.
+    pub hider: crate::commands::AppHider,
     /// Input for a tool opened from the workbench: a title and the bytes (View hashes).
     pub tool_input: Option<(String, Vec<u8>)>,
     /// Bumped by `set_tool_input`, so the tools can tell a new input apart without comparing bytes.
@@ -189,6 +191,7 @@ impl RustyApp {
             .unwrap_or_default();
         let mut app = Self::new_for_test(&cc.egui_ctx, config_dir);
         app.text_clipboard = crate::workbench::actions::TextClipboard::System;
+        app.hider = crate::commands::AppHider::System;
         app.pending_files = args.files;
         for path in std::mem::take(&mut app.pending_files) {
             app.open_path(&path);
@@ -216,6 +219,7 @@ impl RustyApp {
             clipboard: None,
             clipboard_private: false,
             text_clipboard: crate::workbench::actions::TextClipboard::Fake(None),
+            hider: crate::commands::AppHider::Fake(0),
             tool_input: None,
             tool_input_seq: 0,
             tools: Default::default(),

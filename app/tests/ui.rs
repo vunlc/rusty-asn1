@@ -1643,3 +1643,37 @@ fn an_untitled_tab_whose_text_never_parsed_asks_before_closing_before_and_after_
     h.run();
     h.get_by_label_contains("Save changes to blob");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn command_m_minimises_the_window() {
+    let mut h = harness();
+    h.run();
+    let commands = shortcut_commands(&mut h, egui::Modifiers::COMMAND, egui::Key::M);
+    assert!(
+        commands.contains(&egui::ViewportCommand::Minimized(true)),
+        "{commands:?}"
+    );
+    // Not behind the palette.
+    open_palette(&mut h);
+    let commands = shortcut_commands(&mut h, egui::Modifiers::COMMAND, egui::Key::M);
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Minimized(true)),
+        "{commands:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn command_h_hides_the_app() {
+    use rusty_asn1::commands::AppHider;
+    let mut h = harness();
+    open_private_key(&mut h, true);
+    shortcut_commands(&mut h, egui::Modifiers::COMMAND, egui::Key::H);
+    assert!(matches!(h.state().hider, AppHider::Fake(1)));
+    // Not behind a dialog.
+    request_quit(&mut h);
+    h.get_by_label_contains("Save changes to key.pem");
+    shortcut_commands(&mut h, egui::Modifiers::COMMAND, egui::Key::H);
+    assert!(matches!(h.state().hider, AppHider::Fake(1)));
+}

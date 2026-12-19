@@ -3274,6 +3274,8 @@ dependencies = [
  "egui",
  "egui_extras",
  "egui_kittest",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "rfd",
  "serde",
  "serde_json",

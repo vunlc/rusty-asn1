@@ -24,6 +24,9 @@ arboard = { version = "3.7.0", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 # The version eframe uses, for turning off its default menu (lib.rs).
 winit = { version = "0.30.13", default-features = false }
+# The versions winit 0.30.13 already uses, for Hide (commands.rs).
+objc2-foundation = { version = "0.2.2", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
 
 [dev-dependencies]
 egui_kittest.workspace = true

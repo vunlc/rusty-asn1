@@ -45,7 +45,7 @@ const CMD_SHIFT: Modifiers = Modifiers {
     ..Modifiers::NONE
 };
 
-static COMMANDS: [Command; 21] = [
+static COMMANDS: [Command; 23] = [
     cmd("open", "Open file", "open", key(CMD, Key::O)),
     cmd("save", "Save", "save", key(CMD, Key::S)),
     cmd("save-as", "Save as", "save-as", key(CMD_SHIFT, Key::S)),
@@ -74,11 +74,44 @@ static COMMANDS: [Command; 21] = [
     // The window's own close request, so the quit prompt for unsaved private keys runs (lib.rs turns off
     // the macOS default menu, whose Quit would end the app without one).
     cmd("quit", "Quit", "close", key(CMD, Key::Q)),
+    // macOS only, last (see `all`): the window keys the system menu would give, which lib.rs turns off.
+    cmd("minimise", "Minimise window", "minus", key(CMD, Key::M)),
+    cmd("hide", "Hide Rusty ASN.1", "eye", key(CMD, Key::H)),
 ];
 
-/// Every command, in registry order.
+/// How many commands at the end of the registry exist on macOS only.
+const MACOS_ONLY: usize = 2;
+
+/// Every command on this platform, in registry order.
 pub fn all() -> &'static [Command] {
-    &COMMANDS
+    if cfg!(target_os = "macos") {
+        &COMMANDS
+    } else {
+        &COMMANDS[..COMMANDS.len() - MACOS_ONLY]
+    }
+}
+
+/// How Hide reaches the system: the real app, or a count of requests so tests never hide anything.
+#[derive(Debug, Clone)]
+pub enum AppHider {
+    System,
+    Fake(u32),
+}
+
+impl AppHider {
+    /// Hide the app, as the macOS app menu's Hide does.
+    pub fn hide(&mut self) {
+        match self {
+            Self::System =>
+            {
+                #[cfg(target_os = "macos")]
+                if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                    objc2_app_kit::NSApplication::sharedApplication(mtm).hide(None);
+                }
+            }
+            Self::Fake(count) => *count += 1,
+        }
+    }
 }
 
 /// 0 for a label that starts with the query, 1 when a word does, 2 for any other subsequence match.
@@ -194,6 +227,8 @@ pub fn run(app: &mut RustyApp, id: &str) {
         "settings" => app.screen = Screen::Settings,
         "about" => app.screen = Screen::About,
         "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        "minimise" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+        "hide" => app.hider.hide(),
         _ => {}
     }
 }
@@ -370,6 +405,18 @@ mod tests {
             let command = all().iter().find(|c| c.id == id).unwrap();
             assert_eq!(command.label, kind.title());
         }
+    }
+
+    #[test]
+    fn window_commands_are_only_on_macos() {
+        for id in ["minimise", "hide"] {
+            assert_eq!(
+                all().iter().any(|c| c.id == id),
+                cfg!(target_os = "macos"),
+                "{id}"
+            );
+        }
+        assert!(all().iter().any(|c| c.id == "quit"));
     }
 
     #[test]
