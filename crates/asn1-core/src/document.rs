@@ -111,7 +111,7 @@ impl Document {
             new: content,
         }];
         let mut delta = new_len as isize - old_len as isize;
-        if !n.indefinite && self.declared_len(id) != new_len {
+        if !n.indefinite && self.declared_len(id).is_some_and(|declared| declared != new_len) {
             let new_header = encode_length(new_len);
             delta += new_header.len() as isize - (n.content_start - n.tag_bytes.end) as isize;
             splices.push(self.length_splice(id, new_header));
@@ -226,14 +226,19 @@ impl Document {
     }
 
     /// The length written in a definite-length header, which for a truncated
-    /// element is larger than the content actually present.
-    fn declared_len(&self, id: NodeId) -> usize {
+    /// element is larger than the content actually present. `None` when the
+    /// node has no length bytes (malformed placeholder), the header is shorter
+    /// than its long form claims, or the length doesn't fit a usize.
+    fn declared_len(&self, id: NodeId) -> Option<usize> {
         let n = self.tree.node(id);
-        let len = &self.bytes[n.tag_bytes.end..n.content_start];
-        match len[0] {
-            b if b < 0x80 => b as usize,
-            b => len[1..1 + (b & 0x7F) as usize].iter().fold(0, |acc, &x| (acc << 8) | x as usize),
+        let len = self.bytes.get(n.tag_bytes.end..n.content_start)?;
+        let first = *len.first()?;
+        if first < 0x80 {
+            return Some(first as usize);
         }
+        len.get(1..1 + (first & 0x7F) as usize)?
+            .iter()
+            .try_fold(0usize, |acc, &x| acc.checked_mul(256)?.checked_add(x as usize))
     }
 
     fn length_splice(&self, id: NodeId, new_header: Vec<u8>) -> Splice {
@@ -404,6 +409,29 @@ mod tests {
         assert_eq!(d.tree().roots.len(), 1);
         assert!(d.undo());
         assert_eq!(d.bytes(), hx("04 05 41 42"));
+    }
+    #[test] fn set_content_on_malformed_placeholder_does_not_panic() {
+        let mut d = doc("30 02 02 82");
+        let bad = d.tree().preorder().find(|&i| d.tree().node(i).error.is_some()).unwrap();
+        assert!(d.tree().node(bad).tag_bytes.is_empty());
+        assert!(d.set_content(bad, hx("05 00")).unwrap());
+        assert_eq!(d.bytes(), hx("30 02 05 00"));
+    }
+    #[test] fn set_content_never_panics_on_malformed_inputs() {
+        let inputs = ["30 02 02 82", "30 05 02 01", "30 80 02 01 01", "04 84 FF FF FF FF 00", "02 89 01 02 03 04 05 06 07 08 09 00"];
+        for h in inputs {
+            let original = hx(h);
+            let Ok(base) = Document::from_bytes(original.clone()) else { continue };
+            for id in base.tree().preorder().filter(|&i| !base.tree().node(i).tag.constructed) {
+                for content in [vec![], vec![0x41], vec![0x42; 200]] {
+                    let mut d = base.clone();
+                    if let Ok(true) = d.set_content(id, content) {
+                        assert!(d.undo(), "{h} node {id}");
+                        assert_eq!(d.bytes(), original, "{h} node {id}");
+                    }
+                }
+            }
+        }
     }
     #[test] fn replace_element_and_undo() {
         let original = hx("30 06 02 01 01 04 01 41");
