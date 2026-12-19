@@ -978,6 +978,10 @@ pub(crate) fn ext_name(oid: &ObjectIdentifier) -> Option<&'static str> {
         (oids::CT_PRECERT_SCTS, "Certificate transparency"),
         (oids::OCSP_NO_CHECK, "OCSP no check"),
         (oids::PRIVATE_KEY_USAGE_PERIOD, "Private key usage period"),
+        (
+            oids::SUBJECT_DIRECTORY_ATTRIBUTES,
+            "Subject directory attributes",
+        ),
         (oids::CRL_NUMBER, "CRL number"),
         (oids::DELTA_CRL_INDICATOR, "Delta CRL indicator"),
         (

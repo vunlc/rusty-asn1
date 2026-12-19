@@ -25,26 +25,36 @@ use super::{
     ValidityState, Verdict, revocation,
 };
 
-/// Extensions the validator processes; any other critical extension fails.
-const PROCESSED: [const_oid::ObjectIdentifier; 18] = [
+/// Extensions the validator enforces (or, for the policy extensions, reports
+/// as Unsupported). Only these may be critical without a check of their own.
+const ENFORCED: [const_oid::ObjectIdentifier; 10] = [
     oids::BASIC_CONSTRAINTS,
     oids::KEY_USAGE,
     oids::EXT_KEY_USAGE,
     oids::SUBJECT_ALT_NAME,
-    oids::ISSUER_ALT_NAME,
     oids::NAME_CONSTRAINTS,
     oids::CERTIFICATE_POLICIES,
     oids::POLICY_MAPPINGS,
     oids::POLICY_CONSTRAINTS,
     oids::INHIBIT_ANY_POLICY,
     oids::CRL_DISTRIBUTION_POINTS,
+];
+
+/// Extensions RFC 5280 says MUST be non-critical; marked critical, they fail.
+const NEVER_CRITICAL: [const_oid::ObjectIdentifier; 3] = [
+    oids::AUTHORITY_KEY_IDENTIFIER,
+    oids::SUBJECT_KEY_IDENTIFIER,
+    oids::SUBJECT_DIRECTORY_ATTRIBUTES,
+];
+
+/// Extensions that are read but not enforced; marked critical, they make
+/// the certificate Unsupported.
+const NOT_ENFORCED: [const_oid::ObjectIdentifier; 5] = [
     oids::FRESHEST_CRL,
+    oids::ISSUER_ALT_NAME,
     oids::AUTHORITY_INFO_ACCESS,
     oids::SUBJECT_INFO_ACCESS,
-    oids::SUBJECT_KEY_IDENTIFIER,
-    oids::AUTHORITY_KEY_IDENTIFIER,
     oids::PRIVATE_KEY_USAGE_PERIOD,
-    oids::SUBJECT_DIRECTORY_ATTRIBUTES,
 ];
 
 /// Policy extensions whose processing Rusty ASN.1 doesn't implement.
@@ -184,7 +194,7 @@ pub(crate) fn validate_path_at(
     reports.reverse();
 
     if let Some(a) = anchor {
-        let checks = vec![
+        let mut checks = vec![
             validity_check(a, input.time),
             Check::new(
                 CheckKind::TrustAnchor,
@@ -195,6 +205,16 @@ pub(crate) fn validate_path_at(
                 ),
             ),
         ];
+        if n == 0 {
+            // The target is itself an anchor: trusting it says nothing about
+            // what it may be used for, so it still gets the target checks.
+            extension_checks(a, &mut checks);
+            target_checks(a, input, &mut checks);
+            state.policy.apply(a.policies().ok().flatten().as_deref());
+            if let Some(check) = state.policy.finish() {
+                checks.push(check);
+            }
+        }
         reports.push(report(a, anchors_label, true, checks, None, input.time));
     }
 
@@ -426,7 +446,10 @@ fn extension_checks(c: &Certificate, checks: &mut Vec<Check>) -> bool {
     let mut policy_unsupported = false;
     for e in &c.extensions {
         let label = ext_name(&e.oid).map_or_else(|| e.oid.to_string(), str::to_string);
-        if !PROCESSED.contains(&e.oid) {
+        let known = ENFORCED.contains(&e.oid)
+            || NEVER_CRITICAL.contains(&e.oid)
+            || NOT_ENFORCED.contains(&e.oid);
+        if !known {
             if e.critical {
                 checks.push(fail(format!(
                     "Has a critical {label} extension that Rusty ASN.1 doesn't understand."
@@ -434,14 +457,27 @@ fn extension_checks(c: &Certificate, checks: &mut Vec<Check>) -> bool {
             }
             continue;
         }
+        // A known extension must decode, critical or not.
         if !readable(c, e) {
             checks.push(fail(format!("The {label} extension can't be read.")));
             continue;
         }
-        if e.oid == oids::AUTHORITY_KEY_IDENTIFIER && e.critical {
+        if e.critical && NEVER_CRITICAL.contains(&e.oid) {
             checks.push(fail(format!(
                 "The {label} extension is marked critical, which RFC 5280 doesn't allow."
             )));
+        } else if e.critical && e.oid == oids::FRESHEST_CRL {
+            checks.push(Check::new(
+                CheckKind::CriticalExtensions,
+                Status::Unsupported,
+                format!("Rusty ASN.1 can't check delta CRLs, which the critical {label} extension points to."),
+            ));
+        } else if e.critical && NOT_ENFORCED.contains(&e.oid) {
+            checks.push(Check::new(
+                CheckKind::CriticalExtensions,
+                Status::Unsupported,
+                format!("Rusty ASN.1 doesn't check the critical {label} extension."),
+            ));
         }
         if UNSUPPORTED_POLICY.contains(&e.oid) {
             policy_unsupported = true;

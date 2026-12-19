@@ -290,7 +290,7 @@ impl CertReport {
     }
 
     pub fn badge(&self) -> CertBadge {
-        if self.is_anchor && !self.any(Status::Fail) {
+        if self.is_anchor && !self.any(Status::Fail) && !self.any(Status::Unsupported) {
             CertBadge::Trusted
         } else if self.fails(CheckKind::Revocation) {
             CertBadge::Revoked
@@ -386,10 +386,14 @@ impl ValidationResult {
                     s
                 }
             }
+            Verdict::Invalid if n == 1 => "The certificate has a problem.".to_string(),
             Verdict::Invalid => {
                 let k = self.problems();
                 let verb = if k == 1 { "has" } else { "have" };
                 format!("{k} of {n} certificates {verb} a problem.")
+            }
+            Verdict::Unsupported if n == 1 => {
+                "The certificate uses something Rusty ASN.1 can't check.".to_string()
             }
             Verdict::Unsupported => {
                 let k = self.problems();
@@ -419,7 +423,13 @@ pub fn validate(input: &ValidationInput) -> ValidationResult {
         input.time,
         &BuildOptions::default(),
     );
-    let results: Vec<ValidationResult> = paths.iter().map(|p| validate_path(p, input)).collect();
+    validate_paths(paths, input)
+}
+
+/// Picks the best result among `paths` (see [`validate`]).
+fn validate_paths(paths: Vec<CandidatePath>, input: &ValidationInput) -> ValidationResult {
+    let mut results: Vec<ValidationResult> =
+        paths.iter().map(|p| validate_path(p, input)).collect();
     let pick = |pred: &dyn Fn(&ValidationResult) -> bool| results.iter().position(pred);
     let signatures_pass = |r: &ValidationResult| {
         r.certs
@@ -428,15 +438,22 @@ pub fn validate(input: &ValidationInput) -> ValidationResult {
             .filter(|c| c.kind == CheckKind::Signature)
             .all(|c| c.status == Status::Pass)
     };
+    if results.is_empty() {
+        // Path building always offers at least the target; should it ever
+        // not, explain a missing issuer rather than fail silently.
+        let alone = CandidatePath {
+            certs: vec![input.target.clone()],
+            sources: vec!["target".to_string()],
+            anchor: None,
+        };
+        return validate_path(&alone, input);
+    }
     let index = pick(&|r| r.verdict == Verdict::Valid)
         .or_else(|| pick(&|r| r.verdict == Verdict::Unsupported))
         .or_else(|| pick(&|r| r.anchored && signatures_pass(r)))
         .or_else(|| pick(&|r| r.anchored))
         .unwrap_or(0);
-    results
-        .into_iter()
-        .nth(index)
-        .expect("build_paths always returns at least one path")
+    results.swap_remove(index)
 }
 
 /// Validates one candidate path (RFC 5280 §6.1).
@@ -861,6 +878,7 @@ mod tests {
             "The issuer wasn't found, so the signature can't be checked."
         );
         assert_eq!(r.certs[0].badge(), CertBadge::Invalid);
+        assert_eq!(r.body(), "The certificate has a problem.");
     }
 
     #[test]
@@ -892,22 +910,60 @@ mod tests {
         assert_eq!(r.body(), "The certificate passed every check.");
     }
 
+    /// An input with no CRLs or OCSP, revocation off and default policies.
+    fn input_with<'a>(
+        target: Arc<Certificate>,
+        anchors: &'a TrustAnchors,
+        pool: &'a CertPool,
+        purpose: Purpose,
+    ) -> ValidationInput<'a> {
+        ValidationInput {
+            target,
+            anchors,
+            sources: vec![pool],
+            crls: Vec::new(),
+            ocsp: Vec::new(),
+            time: t("2026-06-01"),
+            purpose,
+            hostname: None,
+            revocation: RevocationMode::Off,
+            policy: PolicyInput::default(),
+        }
+    }
+
     /// Validates `target` (already modified by the test) under root and int.
     fn run_cert(target: Certificate, anchors: Vec<Arc<Certificate>>) -> ValidationResult {
         let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
         let anchors = TrustAnchors::new("Test anchors", anchors);
-        validate(&ValidationInput {
-            target: Arc::new(target),
-            anchors: &anchors,
-            sources: vec![&pool],
-            crls: Vec::new(),
-            ocsp: Vec::new(),
-            time: t("2026-06-01"),
-            purpose: Purpose::Any,
-            hostname: None,
-            revocation: RevocationMode::Off,
-            policy: PolicyInput::default(),
-        })
+        validate(&input_with(Arc::new(target), &anchors, &pool, Purpose::Any))
+    }
+
+    /// Validates leaf.pem under `int` (int.pem modified by the test) and root.
+    fn run_under_int(int: Certificate, purpose: Purpose) -> ValidationResult {
+        let pool = CertPool::new("bundle.pem", vec![Arc::new(int)]);
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
+        validate(&input_with(cert("leaf.pem"), &anchors, &pool, purpose))
+    }
+
+    fn ext(oid: ObjectIdentifier, critical: bool, value: &[u8]) -> crate::cert::Extension {
+        crate::cert::Extension {
+            oid,
+            critical,
+            value: value.to_vec(),
+            range: 0..0,
+        }
+    }
+
+    fn set_critical(c: &mut Certificate, oid: ObjectIdentifier) {
+        c.extensions
+            .iter_mut()
+            .find(|e| e.oid == oid)
+            .unwrap()
+            .critical = true;
+    }
+
+    fn int() -> Certificate {
+        Certificate::from_der(&fixture("int.pem")).unwrap()
     }
 
     fn leaf() -> Certificate {
@@ -927,18 +983,7 @@ mod tests {
             vec![cert("root.pem"), Arc::new(impostor.clone())],
         ] {
             let anchors = TrustAnchors::new("Test anchors", anchors);
-            let input = ValidationInput {
-                target: cert("leaf.pem"),
-                anchors: &anchors,
-                sources: vec![&pool],
-                crls: Vec::new(),
-                ocsp: Vec::new(),
-                time: t("2026-06-01"),
-                purpose: Purpose::Any,
-                hostname: None,
-                revocation: RevocationMode::Off,
-                policy: PolicyInput::default(),
-            };
+            let input = input_with(cert("leaf.pem"), &anchors, &pool, Purpose::Any);
             let paths = build_paths(
                 &input.target,
                 &anchors,
@@ -970,18 +1015,8 @@ mod tests {
         let mut target = (*anchor).clone();
         target.der.push(2);
         let anchors = TrustAnchors::new("Test anchors", vec![anchor.clone()]);
-        let input = ValidationInput {
-            target: Arc::new(target),
-            anchors: &anchors,
-            sources: Vec::new(),
-            crls: Vec::new(),
-            ocsp: Vec::new(),
-            time: t("2026-06-01"),
-            purpose: Purpose::Any,
-            hostname: None,
-            revocation: RevocationMode::Off,
-            policy: PolicyInput::default(),
-        };
+        let pool = CertPool::new("bundle.pem", Vec::new());
+        let input = input_with(Arc::new(target), &anchors, &pool, Purpose::Any);
         let path = CandidatePath {
             certs: vec![input.target.clone(), Arc::new(ca)],
             sources: vec!["target".into(), "bundle.pem".into()],
@@ -1080,45 +1115,304 @@ mod tests {
 
     #[test]
     fn ca_without_basic_constraints_or_cert_sign_fails() {
-        let mut int = Certificate::from_der(&fixture("int.pem")).unwrap();
-        int.extensions.retain(|e| e.oid != oids::BASIC_CONSTRAINTS);
-        let int = Arc::new(int);
-        let pool = CertPool::new("bundle.pem", vec![int]);
-        let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
-        let mut input = ValidationInput {
-            target: cert("leaf.pem"),
-            anchors: &anchors,
-            sources: vec![&pool],
-            crls: Vec::new(),
-            ocsp: Vec::new(),
-            time: t("2026-06-01"),
-            purpose: Purpose::Any,
-            hostname: None,
-            revocation: RevocationMode::Off,
-            policy: PolicyInput::default(),
-        };
-        let r = validate(&input);
+        let mut no_bc = int();
+        no_bc
+            .extensions
+            .retain(|e| e.oid != oids::BASIC_CONSTRAINTS);
+        let r = run_under_int(no_bc, Purpose::Any);
         assert_eq!(
             expl(&r, 1, CheckKind::BasicConstraints),
             "Rusty Test Issuing CA issues certificates but has no basic constraints extension saying it is a CA."
         );
 
-        let mut int = Certificate::from_der(&fixture("int.pem")).unwrap();
-        let ku = int
+        let mut no_cert_sign = int();
+        let ku = no_cert_sign
             .extensions
             .iter_mut()
             .find(|e| e.oid == oids::KEY_USAGE)
             .unwrap();
         // keyUsage BIT STRING with only digitalSignature.
         ku.value = vec![0x03, 0x02, 0x07, 0x80];
-        let pool = CertPool::new("bundle.pem", vec![Arc::new(int)]);
-        input.sources = vec![&pool];
-        let r = validate(&input);
+        let r = run_under_int(no_cert_sign, Purpose::Any);
         assert_eq!(
             expl(&r, 1, CheckKind::KeyUsage),
             "Rusty Test Issuing CA isn't allowed to sign certificates: its key usage lacks certificate signing."
         );
         assert_eq!(r.verdict, Verdict::Invalid);
+    }
+
+    #[test]
+    fn intermediate_eku_limits_the_purpose() {
+        let mut limited = int();
+        // ExtKeyUsageSyntax with only codeSigning.
+        let code_signing = [
+            0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03,
+        ];
+        limited
+            .extensions
+            .push(ext(oids::EXT_KEY_USAGE, false, &code_signing));
+        let r = run_under_int(limited.clone(), Purpose::TlsServer);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(status(&r, 1, CheckKind::ExtendedKeyUsage), Status::Fail);
+        assert_eq!(
+            expl(&r, 1, CheckKind::ExtendedKeyUsage),
+            "Rusty Test Issuing CA limits the certificates below it to Code signing, which doesn't include TLS server."
+        );
+        // anyPurpose skips the check.
+        assert_eq!(run_under_int(limited, Purpose::Any).verdict, Verdict::Valid);
+    }
+
+    #[test]
+    fn self_issued_intermediate_does_not_use_up_path_length() {
+        // root -> int (pathLenConstraint 0) -> CA -> leaf. The CA reuses int's
+        // name and key, so every signature verifies (it is int2's TBS, signed
+        // by int's key) and only its name decides whether it counts.
+        let path_with = |self_issued: bool| {
+            let mut ca = Certificate::from_der(&fixture("int2.pem")).unwrap();
+            ca.spki = int().spki;
+            if self_issued {
+                ca.subject = int().subject;
+            }
+            ca.der.push(9);
+            let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
+            let pool = CertPool::new("bundle.pem", Vec::new());
+            let mut target = leaf();
+            target.issuer = ca.subject.clone();
+            let input = input_with(Arc::new(target), &anchors, &pool, Purpose::Any);
+            let path = CandidatePath {
+                certs: vec![input.target.clone(), Arc::new(ca), cert("int.pem")],
+                sources: vec!["target".into(), "bundle.pem".into(), "bundle.pem".into()],
+                anchor: Some(cert("root.pem")),
+            };
+            validate_path(&path, &input)
+        };
+        let r = path_with(true);
+        assert!(r.certs[1].cert.is_self_issued());
+        assert_eq!(r.verdict, Verdict::Valid, "{:#?}", r.certs);
+        assert_eq!(
+            expl(&r, 2, CheckKind::BasicConstraints),
+            "CA, pathLenConstraint 0, and no CA below it."
+        );
+        let r = path_with(false);
+        assert_eq!(
+            expl(&r, 1, CheckKind::PathLength),
+            "Rusty Test Issuing CA has pathLenConstraint 0 but issues another CA."
+        );
+    }
+
+    #[test]
+    fn v1_intermediate_is_rejected() {
+        let mut v1 = int();
+        v1.version = 1;
+        let r = run_under_int(v1, Purpose::Any);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(status(&r, 1, CheckKind::CriticalExtensions), Status::Fail);
+    }
+
+    #[test]
+    fn policy_constraints_and_inhibit_any_policy_are_unsupported() {
+        for (oid, value, name) in [
+            (
+                oids::POLICY_CONSTRAINTS,
+                &[0x30, 0x03, 0x80, 0x01, 0x00][..],
+                "Policy constraints",
+            ),
+            (
+                oids::INHIBIT_ANY_POLICY,
+                &[0x02, 0x01, 0x00][..],
+                "Inhibit any policy",
+            ),
+        ] {
+            let mut ca = int();
+            ca.extensions.push(ext(oid, true, value));
+            let r = run_under_int(ca, Purpose::Any);
+            assert_eq!(r.verdict, Verdict::Unsupported, "{name}");
+            assert_eq!(status(&r, 1, CheckKind::Policies), Status::Unsupported);
+            assert_eq!(
+                expl(&r, 1, CheckKind::Policies),
+                format!("Uses {name}, which Rusty ASN.1 doesn't check.")
+            );
+        }
+    }
+
+    #[test]
+    fn name_constraints_in_force_are_unsupported() {
+        let mut ca = int();
+        // permittedSubtrees: dNSName example.test
+        let mut nc = vec![0x30, 0x12, 0xa0, 0x10, 0x30, 0x0e, 0x82, 0x0c];
+        nc.extend_from_slice(b"example.test");
+        ca.extensions.push(ext(oids::NAME_CONSTRAINTS, true, &nc));
+        let r = run_under_int(ca, Purpose::Any);
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(
+            status(&r, 0, CheckKind::NameConstraints),
+            Status::Unsupported
+        );
+        // The constraints apply below the CA, not to the CA itself.
+        assert!(
+            r.certs[1]
+                .checks
+                .iter()
+                .all(|c| c.kind != CheckKind::NameConstraints)
+        );
+    }
+
+    #[test]
+    fn extensions_that_must_not_be_critical_fail() {
+        let mut c = leaf();
+        set_critical(&mut c, oids::SUBJECT_KEY_IDENTIFIER);
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::CriticalExtensions),
+            "The Subject key identifier extension is marked critical, which RFC 5280 doesn't allow."
+        );
+
+        let mut c = leaf();
+        // One Attribute: countryOfCitizenship-like OID with an empty SET.
+        let sda = [0x30, 0x07, 0x30, 0x05, 0x06, 0x01, 0x2a, 0x31, 0x00];
+        c.extensions
+            .push(ext(oids::SUBJECT_DIRECTORY_ATTRIBUTES, true, &sda));
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::CriticalExtensions),
+            "The Subject directory attributes extension is marked critical, which RFC 5280 doesn't allow."
+        );
+    }
+
+    #[test]
+    fn critical_freshest_crl_is_unsupported() {
+        let mut c = leaf();
+        let dp = c
+            .extension(&oids::CRL_DISTRIBUTION_POINTS)
+            .unwrap()
+            .value
+            .clone();
+        c.extensions.push(ext(oids::FRESHEST_CRL, true, &dp));
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(
+            status(&r, 0, CheckKind::CriticalExtensions),
+            Status::Unsupported
+        );
+        assert_eq!(
+            expl(&r, 0, CheckKind::CriticalExtensions),
+            "Rusty ASN.1 can't check delta CRLs, which the critical Freshest CRL extension points to."
+        );
+    }
+
+    #[test]
+    fn critical_extensions_that_are_not_enforced_are_unsupported() {
+        let mut c = leaf();
+        set_critical(&mut c, oids::AUTHORITY_INFO_ACCESS);
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(
+            expl(&r, 0, CheckKind::CriticalExtensions),
+            "Rusty ASN.1 doesn't check the critical Authority info access extension."
+        );
+
+        let mut c = leaf();
+        let mut ian = vec![0x30, 0x0e, 0x82, 0x0c];
+        ian.extend_from_slice(b"example.test");
+        c.extensions.push(ext(oids::ISSUER_ALT_NAME, true, &ian));
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(
+            expl(&r, 0, CheckKind::CriticalExtensions),
+            "Rusty ASN.1 doesn't check the critical Issuer alternative name extension."
+        );
+
+        // Non-critical, they change nothing.
+        let mut c = leaf();
+        c.extensions.push(ext(oids::ISSUER_ALT_NAME, false, &ian));
+        assert_eq!(run_cert(c, vec![cert("root.pem")]).verdict, Verdict::Valid);
+    }
+
+    #[test]
+    fn anchor_target_gets_the_target_checks() {
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("leaf.pem")]);
+        let pool = CertPool::new("bundle.pem", Vec::new());
+        let mut input = input_with(cert("leaf.pem"), &anchors, &pool, Purpose::TlsServer);
+        input.hostname = Some("wrong.example".into());
+        let r = validate(&input);
+        assert_eq!(r.certs.len(), 1);
+        assert!(r.certs[0].is_anchor);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(status(&r, 0, CheckKind::Hostname), Status::Fail);
+        assert_eq!(status(&r, 0, CheckKind::TrustAnchor), Status::Pass);
+        assert_eq!(r.certs[0].badge(), CertBadge::Invalid);
+
+        input.hostname = Some("api.example.test".into());
+        let r = validate(&input);
+        assert_eq!(r.verdict, Verdict::Valid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::ExtendedKeyUsage),
+            "TLS server is allowed."
+        );
+        assert_eq!(r.certs[0].badge(), CertBadge::Trusted);
+
+        input.purpose = Purpose::CodeSigning;
+        assert_eq!(validate(&input).verdict, Verdict::Invalid);
+    }
+
+    #[test]
+    fn root_as_tls_server_target_fails_on_key_usage() {
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
+        let pool = CertPool::new("bundle.pem", Vec::new());
+        let r = validate(&input_with(
+            cert("root.pem"),
+            &anchors,
+            &pool,
+            Purpose::TlsServer,
+        ));
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::KeyUsage),
+            "Key usage doesn't allow TLS server: it has Certificate signing, CRL signing."
+        );
+    }
+
+    #[test]
+    fn anchor_target_gets_extension_checks() {
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("leaf-critical-unknown.pem")]);
+        let pool = CertPool::new("bundle.pem", Vec::new());
+        let r = validate(&input_with(
+            cert("leaf-critical-unknown.pem"),
+            &anchors,
+            &pool,
+            Purpose::Any,
+        ));
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(status(&r, 0, CheckKind::CriticalExtensions), Status::Fail);
+    }
+
+    #[test]
+    fn unsupported_anchor_target_is_not_shown_as_trusted() {
+        let mut c = leaf();
+        set_critical(&mut c, oids::AUTHORITY_INFO_ACCESS);
+        let c = Arc::new(c);
+        let anchors = TrustAnchors::new("Test anchors", vec![c.clone()]);
+        let pool = CertPool::new("bundle.pem", Vec::new());
+        let r = validate(&input_with(c, &anchors, &pool, Purpose::Any));
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(r.certs[0].badge(), CertBadge::Unsupported);
+        assert_eq!(
+            r.body(),
+            "The certificate uses something Rusty ASN.1 can't check."
+        );
+    }
+
+    #[test]
+    fn no_candidate_path_is_an_explained_failure() {
+        let s = Setup::new(&["root.pem"], &[]);
+        let input = s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01"));
+        let r = validate_paths(Vec::new(), &input);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(r.certs.len(), 1);
+        assert_eq!(r.certs[0].link, Some(LinkStatus::IssuerNotFound));
+        assert_eq!(r.certs[0].source, "target");
     }
 
     #[test]
@@ -1153,7 +1447,7 @@ mod tests {
              Purpose: Any purpose\n\
              Hostname: (none)\n\
              Trust anchors: Test anchors\n\
-             Result: Validation failed. 1 of 1 certificates has a problem.\n\
+             Result: Validation failed. The certificate has a problem.\n\
              \n\
              [1] api.example.test (Leaf)\n    \
              Subject: CN=api.example.test, O=Rusty ASN.1 Tests, C=US\n    \
