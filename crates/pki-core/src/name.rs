@@ -156,6 +156,38 @@ pub struct UndecodableValue {
     pub value: Vec<u8>,
 }
 
+/// A hashable form of a name: two keys are equal exactly when the names
+/// `matches` (RFC 5280 §7.1). Used to index certificates by name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct NameKey(Vec<Vec<AtvKey>>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct AtvKey {
+    oid: Vec<u8>,
+    value: AtvValueKey,
+}
+
+/// `Atv::matches` compares normalised text when both values decode, and the
+/// raw tag and bytes otherwise. A decodable value never equals an undecodable
+/// one byte for byte, so the two kinds of key never need to meet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum AtvValueKey {
+    Text(String),
+    Raw(u8, Vec<u8>),
+}
+
+impl Atv {
+    fn match_key(&self) -> AtvKey {
+        AtvKey {
+            oid: self.oid.as_bytes().to_vec(),
+            value: match self.normalised() {
+                Some(t) => AtvValueKey::Text(t),
+                None => AtvValueKey::Raw(self.tag, self.value.clone()),
+            },
+        }
+    }
+}
+
 /// A relative distinguished name: one or more attributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rdn(pub Vec<Atv>);
@@ -257,6 +289,21 @@ impl Name {
     /// RFC 5280 section 7.1 comparison.
     pub fn matches(&self, other: &Name) -> bool {
         self.rdns.len() == other.rdns.len() && self.has_prefix(other)
+    }
+
+    /// See [`NameKey`]. Attributes within an RDN are unordered, so each RDN's
+    /// keys are sorted.
+    pub(crate) fn match_key(&self) -> NameKey {
+        NameKey(
+            self.rdns
+                .iter()
+                .map(|rdn| {
+                    let mut keys: Vec<AtvKey> = rdn.0.iter().map(Atv::match_key).collect();
+                    keys.sort();
+                    keys
+                })
+                .collect(),
+        )
     }
 
     /// Whether `base`'s RDNs are a prefix of this name's RDNs.
@@ -440,6 +487,56 @@ mod tests {
         let b = n(&[&[(CN, 28, "ZOË")]]);
         assert_eq!(a.common_name().as_deref(), Some("Zoë"));
         assert!(a.matches(&b));
+    }
+
+    #[test]
+    fn match_key_is_equal_exactly_when_names_match() {
+        let atv = |tag: u8, value: &[u8]| Atv {
+            oid: oids::AT_COMMON_NAME,
+            tag,
+            value: value.to_vec(),
+        };
+        let raw = |atvs: Vec<Vec<Atv>>| Name {
+            rdns: atvs.into_iter().map(Rdn).collect(),
+            der: Vec::new(),
+        };
+        let names = [
+            n(&[&[(C, 19, "US")], &[(CN, 19, "Good  CA ")]]),
+            n(&[&[(C, 19, "us")], &[(CN, 12, "good ca")]]),
+            n(&[&[(C, 19, "US")], &[(CN, 12, "Other CA")]]),
+            n(&[&[(CN, 12, "Good CA")], &[(C, 19, "US")]]),
+            n(&[&[(C, 19, "US"), (O, 19, "X")]]),
+            n(&[&[(O, 19, "x"), (C, 12, "us")]]),
+            n(&[&[(C, 19, "US")], &[(O, 19, "X")]]),
+            n(&[&[(C, 19, "US")]]),
+            n(&[]),
+            n(&[&[(CN, 30, "Zoë")]]),
+            n(&[&[(CN, 28, "ZOË")]]),
+            n(&[&[(EMAIL, 22, "A@B.test")]]),
+            n(&[&[(CN, 22, "A@B.test")]]),
+            raw(vec![vec![atv(30, &[1])]]),
+            raw(vec![vec![atv(30, &[1])]]),
+            raw(vec![vec![atv(30, &[2])]]),
+            raw(vec![vec![atv(4, &[1])]]),
+            raw(vec![vec![atv(12, b"a"), atv(12, b"a")]]),
+            raw(vec![vec![atv(12, b"A"), atv(19, b"a")]]),
+            raw(vec![vec![atv(12, b"a"), atv(12, b"b")]]),
+        ];
+        let mut matched = 0;
+        for a in &names {
+            for b in &names {
+                assert_eq!(
+                    a.match_key() == b.match_key(),
+                    a.matches(b),
+                    "{} vs {}",
+                    a.display(),
+                    b.display()
+                );
+                matched += usize::from(a.matches(b));
+            }
+        }
+        // Not only the diagonal: several distinct encodings match.
+        assert!(matched > names.len() + 6, "{matched}");
     }
 
     #[test]

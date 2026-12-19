@@ -41,12 +41,18 @@ impl RootsProvider for FixedRoots {
 }
 
 /// Every certificate in an anchor file (PEM, Base64 or DER; bundles and
-/// PKCS#7 included). Each one becomes a trust anchor.
+/// PKCS#7 included). Each one becomes a trust anchor. When none can be read,
+/// the error is the first problem found reading the file, if any.
 pub fn anchors_from_bytes(raw: &[u8]) -> Result<Vec<Arc<Certificate>>, String> {
     let extracted = extract_input(raw).map_err(|e| e.to_string())?;
     let certs: Vec<Arc<Certificate>> = extracted.certificates().cloned().collect();
     if certs.is_empty() {
-        return Err("This file has no certificates.".to_string());
+        // A damaged file says why, not just that nothing was found.
+        return Err(extracted
+            .problems
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "This file has no certificates.".to_string()));
     }
     Ok(certs)
 }
@@ -82,6 +88,16 @@ mod tests {
             anchors_from_bytes(b"\x01not a certificate at all\x02").unwrap_err(),
             "This doesn't look like DER, PEM, Base64 or hex."
         );
+    }
+
+    #[test]
+    fn damaged_anchor_file_says_why_nothing_was_read() {
+        let der = fixture("root.pem");
+        let truncated = &der[..der.len() / 2];
+        let problems = crate::source::extract(truncated).problems;
+        assert!(!problems.is_empty());
+        assert_eq!(anchors_from_bytes(truncated).unwrap_err(), problems[0]);
+        assert_ne!(problems[0], "This file has no certificates.");
     }
 
     #[test]

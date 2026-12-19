@@ -6,6 +6,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use crate::cert::Certificate;
+use crate::name::NameKey;
 
 /// A place path building can look for issuers. M3's workspace becomes one more
 /// source next to the pools built from open documents and fetched files.
@@ -20,11 +21,13 @@ pub trait CertSource: Send + Sync {
 
 /// Certificates deduplicated by SHA-256 fingerprint, in insertion order. Two
 /// certificates that share a key (and so a subject key identifier) are still
-/// two certificates.
+/// two certificates. Indexed by subject name, so finding issuers costs the
+/// number of matches, not the size of the set.
 #[derive(Default)]
 struct Deduped {
     certs: Vec<Arc<Certificate>>,
     index: HashMap<[u8; 32], usize>,
+    by_subject: HashMap<NameKey, Vec<usize>>,
 }
 
 impl Deduped {
@@ -39,6 +42,10 @@ impl Deduped {
     fn push(&mut self, cert: Arc<Certificate>) {
         if let Entry::Vacant(slot) = self.index.entry(cert.fingerprint_sha256()) {
             slot.insert(self.certs.len());
+            self.by_subject
+                .entry(cert.subject.match_key())
+                .or_default()
+                .push(self.certs.len());
             self.certs.push(cert);
         }
     }
@@ -47,9 +54,15 @@ impl Deduped {
         self.index.get(fingerprint).map(|&i| &self.certs[i])
     }
 
+    /// In insertion order. The index only narrows the search; `matches`
+    /// still decides.
     fn issuers_of(&self, cert: &Certificate) -> Vec<Arc<Certificate>> {
-        self.certs
+        let Some(indices) = self.by_subject.get(&cert.issuer.match_key()) else {
+            return Vec::new();
+        };
+        indices
             .iter()
+            .map(|&i| &self.certs[i])
             .filter(|c| c.subject.matches(&cert.issuer))
             .cloned()
             .collect()
@@ -204,6 +217,26 @@ mod tests {
             ["Rusty Test Root CA"]
         );
         assert!(pool.issuers_of(&c("old-1950.pem")).is_empty());
+    }
+
+    #[test]
+    fn pushed_certificates_are_found_as_issuers_in_order() {
+        let mut pool = CertPool::new("p", vec![c("int-nc.pem")]);
+        assert!(pool.issuers_of(&c("leaf.pem")).is_empty());
+        pool.push(c("int.pem"));
+        pool.push(c("old-1950.pem"));
+        // Named like the issuing CA, but a different certificate.
+        let int = c("int.pem");
+        let mut twin = (*c("int2.pem")).clone();
+        twin.subject = int.subject.clone();
+        pool.push(Arc::new(twin));
+        let found = pool.issuers_of(&c("leaf.pem"));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].fingerprint_sha256(), int.fingerprint_sha256());
+        assert_eq!(
+            found[1].fingerprint_sha256(),
+            pool.certs()[3].fingerprint_sha256()
+        );
     }
 
     #[test]

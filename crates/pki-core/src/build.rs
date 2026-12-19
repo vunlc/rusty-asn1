@@ -7,6 +7,7 @@
 //! candidates. Duplicates and loops are detected by SHA-256 fingerprint, since
 //! distinct certificates often share a key.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,16 +15,20 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use crate::cert::Certificate;
+use crate::name::{Name, NameKey};
 use crate::store::{CertSource, TrustAnchors};
 
 /// The longest path built, counted in certificates below the anchor.
 pub const DEFAULT_MAX_DEPTH: usize = 10;
 /// The most complete paths returned.
 pub const DEFAULT_MAX_PATHS: usize = 64;
-/// The most work one build does, in candidates: each issuer a lookup returns
-/// costs one step, and so does each candidate tried. Many certificates
-/// sharing one name, or cross-signing loops, make the number of paths grow
-/// exponentially; this bounds the work whatever the input.
+/// The step budget of one build. Each issuer a lookup returns costs one step,
+/// and so does each candidate tried. A lookup only starts while budget is
+/// left. So the builder's own work stays within a few touches per step plus
+/// the size of the largest single lookup, whatever the input: many
+/// certificates sharing one name, cross-signing loops, or the same name in
+/// many encodings. (Lookups are shared by every certificate whose issuer
+/// names match, and a source finds issuers through a name index.)
 pub const DEFAULT_MAX_STEPS: usize = 10_000;
 
 /// Limits that keep path building bounded.
@@ -69,13 +74,25 @@ pub fn build_paths(
     time: DateTime<Utc>,
     opts: &BuildOptions,
 ) -> Vec<CandidatePath> {
+    build(target, anchors, sources, time, opts).0
+}
+
+/// `build_paths`, plus how much work the builder did, for tests.
+fn build(
+    target: &Arc<Certificate>,
+    anchors: &TrustAnchors,
+    sources: &[&dyn CertSource],
+    time: DateTime<Utc>,
+    opts: &BuildOptions,
+) -> (Vec<CandidatePath>, usize) {
     let target_fp = target.fingerprint_sha256();
     if let Some(anchor) = anchors.get(&target_fp) {
-        return vec![CandidatePath {
+        let only = CandidatePath {
             certs: Vec::new(),
             sources: Vec::new(),
             anchor: Some(anchor.clone()),
-        }];
+        };
+        return (vec![only], 0);
     }
     let start = Link {
         cert: target.clone(),
@@ -87,19 +104,21 @@ pub fn build_paths(
         sources,
         time,
         opts,
-        lookups: HashMap::new(),
-        expansions: HashMap::new(),
+        anchor_lookups: LookupCache::default(),
+        source_lookups: LookupCache::default(),
         path: vec![start.clone()],
         in_path: HashSet::from([target_fp]),
         steps: 0,
+        work: Rc::new(Cell::new(0)),
         found: Vec::new(),
         longest: vec![start],
     };
     b.search();
+    let work = b.work.get();
     if b.found.is_empty() {
-        return vec![b.candidate(&b.longest, None)];
+        return (vec![b.candidate(&b.longest, None)], work);
     }
-    b.found
+    (b.found, work)
 }
 
 /// One certificate of a path being built.
@@ -111,43 +130,126 @@ struct Link {
     source: Option<usize>,
 }
 
-/// A candidate issuer with what ranking reads, worked out once.
 struct Candidate {
     link: Link,
-    subject_key_id: Option<Vec<u8>>,
-    valid_at_time: bool,
+    /// Candidates with the same subject key id share a group.
+    key_group: Option<usize>,
 }
 
-/// Every issuer offered for one issuer name, in discovery order.
+/// Every candidate offered for one issuer name, in rank order for any
+/// authority key id without materialising one list per key id: `list` is in
+/// (valid at the build time first, then discovery) order, and `groups` holds,
+/// per subject key id, its members' positions in `list`, ascending. Ranking
+/// for a key id is then that group's members, then the rest of `list`.
 struct Lookup {
-    anchors: Vec<Candidate>,
-    /// Never an anchor, no duplicates (the first source wins).
-    intermediates: Vec<Candidate>,
+    /// The issuer name this lookup answered, checked on every reuse.
+    issuer: Name,
+    list: Vec<Candidate>,
+    group_ids: HashMap<Vec<u8>, usize>,
+    groups: Vec<Vec<usize>>,
 }
 
-/// The candidates of one lookup, ranked for one authority key id. May hold
-/// the certificate being expanded; the in-path check skips it.
-struct Expansion {
-    anchors: Vec<Arc<Certificate>>,
-    intermediates: Vec<Link>,
+impl Lookup {
+    fn new(issuer: &Name, described: Vec<(Link, Option<Vec<u8>>, bool)>) -> Lookup {
+        let mut described = described;
+        // Stable: discovery order breaks ties.
+        described.sort_by_key(|(_, _, valid)| !valid);
+        let mut group_ids: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut list = Vec::with_capacity(described.len());
+        for (pos, (link, ski, _)) in described.into_iter().enumerate() {
+            let key_group = ski.map(|ski| {
+                let next = groups.len();
+                let id = *group_ids.entry(ski).or_insert(next);
+                if id == next {
+                    groups.push(Vec::new());
+                }
+                groups[id].push(pos);
+                id
+            });
+            list.push(Candidate { link, key_group });
+        }
+        Lookup {
+            issuer: issuer.clone(),
+            list,
+            group_ids,
+            groups,
+        }
+    }
+
+    /// The candidates in rank order for a certificate with this authority key
+    /// id. A missing or unreadable key id only ranks; it never links.
+    /// Every candidate looked at, skipped ones included, counts as work.
+    fn ranked<'a>(
+        &'a self,
+        aki: Option<&[u8]>,
+        work: &Rc<Cell<usize>>,
+    ) -> impl Iterator<Item = &'a Link> + 'a {
+        let group = aki.and_then(|k| self.group_ids.get(k)).copied();
+        let first = group
+            .map(|g| self.groups[g].as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|&i| &self.list[i]);
+        let (w1, w2) = (work.clone(), work.clone());
+        let rest = self
+            .list
+            .iter()
+            .inspect(move |_| w2.set(w2.get() + 1))
+            .filter(move |c| group.is_none() || c.key_group != group);
+        first
+            .inspect(move |_| w1.set(w1.get() + 1))
+            .chain(rest)
+            .map(|c| &c.link)
+    }
 }
 
-/// Sources answer by issuer name, so lookups are shared by every certificate
-/// with the same issuer encoding, and rankings by those that also share an
-/// authority key id. Many certificates with one name then cost one lookup.
-type IssuerDer = Vec<u8>;
+/// Lookups shared by every certificate whose issuer names match. The exact
+/// issuer encoding is tried first (no allocation on a hit), then the name's
+/// match key (equal exactly when names match), which every reuse re-checks.
+#[derive(Default)]
+struct LookupCache {
+    by_der: HashMap<Vec<u8>, Rc<Lookup>>,
+    by_name: HashMap<NameKey, Rc<Lookup>>,
+}
+
+impl LookupCache {
+    fn get(&mut self, issuer: &Name) -> Result<Rc<Lookup>, NameKey> {
+        if let Some(l) = self.by_der.get(issuer.der.as_slice()) {
+            return Ok(l.clone());
+        }
+        let key = issuer.match_key();
+        match self.by_name.get(&key) {
+            Some(l) if l.issuer.matches(issuer) => {
+                let l = l.clone();
+                self.by_der.insert(issuer.der.clone(), l.clone());
+                Ok(l)
+            }
+            _ => Err(key),
+        }
+    }
+
+    fn insert(&mut self, issuer: &Name, key: NameKey, lookup: Rc<Lookup>) {
+        self.by_der.insert(issuer.der.clone(), lookup.clone());
+        self.by_name.insert(key, lookup);
+    }
+}
 
 struct Builder<'a> {
     anchors: &'a TrustAnchors,
     sources: &'a [&'a dyn CertSource],
     time: DateTime<Utc>,
     opts: &'a BuildOptions,
-    lookups: HashMap<IssuerDer, Rc<Lookup>>,
-    expansions: HashMap<(IssuerDer, Option<Vec<u8>>), Rc<Expansion>>,
+    anchor_lookups: LookupCache,
+    source_lookups: LookupCache,
     path: Vec<Link>,
     in_path: HashSet<[u8; 32]>,
-    /// Work done so far, against `max_steps`.
+    /// Budget spent so far, against `max_steps`.
     steps: usize,
+    /// Candidates the builder touched: described by a lookup, or looked at
+    /// while ranking. Tests hold it to the bound documented on
+    /// `DEFAULT_MAX_STEPS`.
+    work: Rc<Cell<usize>>,
     found: Vec<CandidatePath>,
     /// The longest path explored; the first one found wins ties.
     longest: Vec<Link>,
@@ -159,23 +261,35 @@ impl Builder<'_> {
     }
 
     fn search(&mut self) {
-        let last = self.path.last().expect("the path starts with the target");
-        let expansion = self.expansion(&last.cert.clone());
+        if self.done() {
+            return;
+        }
+        self.work.set(self.work.get() + 1);
+        let cert = self
+            .path
+            .last()
+            .expect("the path starts with the target")
+            .cert
+            .clone();
+        let aki = cert.authority_key_id();
         // The certificate being expanded is never an anchor (the target is
         // checked up front, intermediates exclude anchors), so no anchor
         // candidate is that certificate itself.
-        for anchor in &expansion.anchors {
+        let anchors = self.lookup(&cert, true);
+        for anchor in anchors.ranked(aki.as_deref(), &self.work) {
             if self.done() {
                 return;
             }
             self.steps += 1;
-            let complete = self.candidate(&self.path, Some(anchor.clone()));
+            let complete = self.candidate(&self.path, Some(anchor.cert.clone()));
             self.found.push(complete);
         }
-        if self.path.len() >= self.opts.max_depth {
+        // Nothing is looked up for a certificate whose issuers can't be added.
+        if self.path.len() >= self.opts.max_depth || self.done() {
             return;
         }
-        for link in &expansion.intermediates {
+        let intermediates = self.lookup(&cert, false);
+        for link in intermediates.ranked(aki.as_deref(), &self.work) {
             if self.done() {
                 return;
             }
@@ -193,79 +307,55 @@ impl Builder<'_> {
         }
     }
 
-    fn expansion(&mut self, cert: &Certificate) -> Rc<Expansion> {
-        let aki = cert.authority_key_id();
-        let key = (cert.issuer.der.clone(), aki);
-        if let Some(e) = self.expansions.get(&key) {
-            return e.clone();
-        }
-        let lookup = self.lookup(cert);
-        // Key identifiers are a hint: a missing or unreadable one only ranks
-        // lower, and a match never links certificates whose names differ.
-        let rank = |c: &Candidate| {
-            let key_match = key.1.is_some() && c.subject_key_id == key.1;
-            (!key_match, !c.valid_at_time)
+    /// The anchors, or the intermediates from the sources, whose subject
+    /// matches `cert`'s issuer. Intermediates never include an anchor and
+    /// have no duplicates (the first source wins the label). They may include
+    /// `cert` itself; the in-path check skips it.
+    fn lookup(&mut self, cert: &Certificate, anchors: bool) -> Rc<Lookup> {
+        let cache = if anchors {
+            &mut self.anchor_lookups
+        } else {
+            &mut self.source_lookups
         };
-        let ranked = |list: &[Candidate]| {
-            let mut refs: Vec<&Candidate> = list.iter().collect();
-            refs.sort_by_key(|c| rank(c));
-            refs.into_iter().map(|c| c.link.clone()).collect::<Vec<_>>()
+        let key = match cache.get(&cert.issuer) {
+            Ok(l) => return l,
+            Err(key) => key,
         };
-        let e = Rc::new(Expansion {
-            anchors: ranked(&lookup.anchors)
-                .into_iter()
-                .map(|l| l.cert)
-                .collect(),
-            intermediates: ranked(&lookup.intermediates),
-        });
-        self.expansions.insert(key, e.clone());
-        e
-    }
-
-    fn lookup(&mut self, cert: &Certificate) -> Rc<Lookup> {
-        if let Some(l) = self.lookups.get(&cert.issuer.der) {
-            return l.clone();
-        }
-        let anchors: Vec<Candidate> = self
-            .anchors
-            .issuers_of(cert)
-            .into_iter()
-            .map(|a| self.describe(a, None))
-            .collect();
-        let mut seen = HashSet::new();
-        let mut intermediates = Vec::new();
-        for (i, source) in self.sources.iter().enumerate() {
-            for issuer in source.issuers_of(cert) {
-                let c = self.describe(issuer, Some(i));
-                if self.anchors.get(&c.link.fingerprint).is_none()
-                    && seen.insert(c.link.fingerprint)
-                {
-                    intermediates.push(c);
-                }
+        let mut offered: Vec<(Arc<Certificate>, Option<usize>)> = Vec::new();
+        if anchors {
+            offered.extend(self.anchors.issuers_of(cert).into_iter().map(|a| (a, None)));
+        } else {
+            for (i, source) in self.sources.iter().enumerate() {
+                offered.extend(source.issuers_of(cert).into_iter().map(|c| (c, Some(i))));
             }
         }
-        self.steps = self
-            .steps
-            .saturating_add(anchors.len())
-            .saturating_add(intermediates.len());
-        let l = Rc::new(Lookup {
-            anchors,
-            intermediates,
-        });
-        self.lookups.insert(cert.issuer.der.clone(), l.clone());
-        l
-    }
-
-    fn describe(&self, cert: Arc<Certificate>, source: Option<usize>) -> Candidate {
-        Candidate {
-            subject_key_id: cert.subject_key_id(),
-            valid_at_time: cert.not_before <= self.time && self.time <= cert.not_after,
-            link: Link {
-                fingerprint: cert.fingerprint_sha256(),
-                cert,
-                source,
-            },
+        self.steps = self.steps.saturating_add(offered.len());
+        self.work.set(self.work.get() + offered.len());
+        let mut seen = HashSet::new();
+        let mut described = Vec::new();
+        for (c, source) in offered {
+            let fingerprint = c.fingerprint_sha256();
+            let keep =
+                anchors || (self.anchors.get(&fingerprint).is_none() && seen.insert(fingerprint));
+            if keep {
+                let ski = c.subject_key_id();
+                let valid = c.not_before <= self.time && self.time <= c.not_after;
+                let link = Link {
+                    cert: c,
+                    fingerprint,
+                    source,
+                };
+                described.push((link, ski, valid));
+            }
         }
+        let l = Rc::new(Lookup::new(&cert.issuer, described));
+        let cache = if anchors {
+            &mut self.anchor_lookups
+        } else {
+            &mut self.source_lookups
+        };
+        cache.insert(&cert.issuer, key, l.clone());
+        l
     }
 
     fn candidate(&self, path: &[Link], anchor: Option<Arc<Certificate>>) -> CandidatePath {
@@ -679,25 +769,30 @@ mod tests {
         assert_ne!(certs[0].authority_key_id(), certs[1].authority_key_id());
         assert!(certs[0].authority_key_id().is_some());
         let pool = CertPool::new("loop", certs);
+        let opts = BuildOptions::default();
         let start = Instant::now();
-        let paths = build(
+        let (paths, work) = super::build(
             &c("leaf2.pem"),
             &TrustAnchors::new("none", vec![]),
             &[&pool],
+            at(),
+            &opts,
         );
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "{:?}",
             start.elapsed()
         );
+        assert!(work <= work_bound(&opts, 1000), "{work}");
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].certs.len(), DEFAULT_MAX_DEPTH);
     }
 
     #[test]
     fn same_name_with_distinct_issuer_encodings_is_bounded() {
-        // The issuer names all match, but no two are encoded alike, so every
-        // certificate needs its own lookup; each lookup is charged.
+        // The issuer names all match, but no two are encoded alike. Lookups
+        // are shared by name, not encoding, so this costs exactly what the
+        // same flood with one encoding costs, and reaches the same depth.
         let base = c("int2.pem");
         let certs: Vec<_> = (0..1000u16)
             .map(|i| {
@@ -710,12 +805,10 @@ mod tests {
         assert!(certs[0].issuer.matches(&certs[1].issuer));
         assert_ne!(certs[0].issuer.der, certs[1].issuer.der);
         let pool = CertPool::new("loop", certs);
+        let none = TrustAnchors::new("none", vec![]);
+        let opts = BuildOptions::default();
         let start = Instant::now();
-        let paths = build(
-            &c("leaf2.pem"),
-            &TrustAnchors::new("none", vec![]),
-            &[&pool],
-        );
+        let (paths, work) = super::build(&c("leaf2.pem"), &none, &[&pool], at(), &opts);
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "{:?}",
@@ -723,18 +816,98 @@ mod tests {
         );
         assert_eq!(paths.len(), 1);
         assert!(paths[0].anchor.is_none());
-        assert!(paths[0].certs.len() >= 2);
+        assert_eq!(paths[0].certs.len(), DEFAULT_MAX_DEPTH);
+        let one_encoding = CertPool::new("loop", same_name_loop(1000));
+        let (same, same_work) = super::build(&c("leaf2.pem"), &none, &[&one_encoding], at(), &opts);
+        assert_eq!(work, same_work);
+        assert_eq!(same[0].certs.len(), DEFAULT_MAX_DEPTH);
+        assert!(work <= work_bound(&opts, 1000), "{work}");
+    }
+
+    /// The documented bound on the builder's own work (see `DEFAULT_MAX_STEPS`).
+    /// Every lookup starts with budget left, so lookups describe at most
+    /// `max_steps + largest_lookup` candidates. Each candidate tried costs a
+    /// step; each loop may look at one more after the budget runs out; a
+    /// key-id group's members, skipped in the second pass, were all tried in
+    /// the first; there is one `search` call per candidate tried, plus one.
+    fn work_bound(opts: &BuildOptions, largest_lookup: usize) -> usize {
+        6 * opts.max_steps + largest_lookup + 3
     }
 
     #[test]
-    fn large_same_name_pool_is_bounded() {
-        let pool = CertPool::new("loop", same_name_loop(1000));
+    fn many_same_name_distinct_key_ids_do_bounded_work() {
+        let n = 5000;
+        let pool = CertPool::new("flood", same_name_distinct_aki(n));
+        let opts = BuildOptions::default();
+        let start = Instant::now();
+        let (paths, work) = super::build(
+            &c("leaf2.pem"),
+            &TrustAnchors::new("none", vec![]),
+            &[&pool],
+            at(),
+            &opts,
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            work <= work_bound(&opts, n.into()),
+            "work {work} over the bound {}",
+            work_bound(&opts, n.into())
+        );
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].anchor.is_none());
+        assert_eq!(paths[0].certs.len(), DEFAULT_MAX_DEPTH);
+    }
+
+    #[test]
+    fn unrelated_fillers_do_not_slow_issuer_lookups() {
+        // leaf2's issuer name is offered by 3000 certificates, each issued by
+        // its own name that nothing else has: 3000 dead ends, each needing a
+        // lookup. 10 000 certificates with other names share the pool.
+        let name = |cn: &str| {
+            crate::name::Name::from_der(&crate::name::encode_for_test(&[
+                &[("2.5.4.6", 19, "US")],
+                &[("2.5.4.10", 19, "Rusty ASN.1 Tests")],
+                &[("2.5.4.3", 12, cn)],
+            ]))
+            .unwrap()
+        };
+        let base = c("int2.pem");
+        let mut certs: Vec<_> = (0..3000u16)
+            .map(|i| variant(&base, i, |x| x.issuer = name(&format!("dead end {i}"))))
+            .collect();
+        certs.extend((0..10_000u16).map(|i| {
+            variant(&base, 3000 + i, |x| {
+                x.subject = name(&format!("filler {i}"));
+                x.issuer = x.subject.clone();
+            })
+        }));
+        let pool = CertPool::new("crowd", certs);
         let start = Instant::now();
         let paths = build(
             &c("leaf2.pem"),
             &TrustAnchors::new("none", vec![]),
             &[&pool],
         );
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].certs.len(), 2);
+    }
+
+    #[test]
+    fn large_same_name_pool_is_bounded() {
+        let pool = CertPool::new("loop", same_name_loop(1000));
+        let opts = BuildOptions::default();
+        let start = Instant::now();
+        let (paths, work) = super::build(
+            &c("leaf2.pem"),
+            &TrustAnchors::new("none", vec![]),
+            &[&pool],
+            at(),
+            &opts,
+        );
+        assert!(work <= work_bound(&opts, 1000), "{work}");
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "{:?}",
