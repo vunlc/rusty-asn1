@@ -1165,6 +1165,33 @@ mod tests {
     }
 
     #[test]
+    fn opening_an_open_file_focuses_its_tab() {
+        let (mut app, ctx, dir) = app();
+        let path = dir.path().join("x.der");
+        std::fs::write(&path, GOOD).unwrap();
+        app.open_path(&path);
+        handle(
+            &mut app,
+            1,
+            NodeAction::Apply {
+                path: NodePath(vec![0, 0]),
+                tag: None,
+                content: vec![5],
+            },
+            &ctx,
+        );
+        app.active = Some(0);
+        // The same file by another spelling of its path.
+        app.open_path(&dir.path().join(".").join("x.der"));
+        assert_eq!(app.tabs.len(), 2, "no second tab for the same file");
+        assert_eq!(app.active, Some(1));
+        assert!(
+            app.tabs[1].is_dirty(),
+            "the open tab and its edits are kept"
+        );
+    }
+
+    #[test]
     fn untitled_text_adopts_the_typed_format() {
         let (mut app, _ctx, _dir) = app();
         app.new_input_tab();

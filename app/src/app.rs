@@ -160,6 +160,15 @@ fn decode_unsaved(b64: &str) -> Result<Vec<u8>, ReadFailure> {
     }
 }
 
+/// Whether two paths name the same file: equal, or equal once links and `.`/`..` are resolved.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
 /// An empty input tab standing in for a session entry that couldn't be restored.
 fn failed_tab(st: &state::SessionTab, reason: &ReadFailure) -> DocTab {
     let mut tab = DocTab::new_input(st.name.clone());
@@ -430,6 +439,18 @@ impl RustyApp {
             |n| n.to_string_lossy().into_owned(),
         );
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        // A second tab on the same file would let each overwrite the other's saves: focus the open one.
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref().is_some_and(|p| same_file(p, &path)))
+        {
+            self.active = Some(index);
+            self.screen = Screen::Workbench;
+            self.settings.push_recent(path);
+            self.save_settings();
+            return;
+        }
         match read_capped(&path) {
             Ok(bytes) => {
                 self.settings.push_recent(path.clone());

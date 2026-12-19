@@ -141,7 +141,14 @@ fn milestone_smoke() {
             .unwrap()
             .starts_with("-----BEGIN CERTIFICATE-----")
     );
+    // The saved file is already open in tab 0: opening it again focuses that tab.
     h.state_mut().open_path(&pem_path);
+    h.run();
+    assert_eq!(h.state().tabs.len(), 1);
+    assert_eq!(h.state().active, Some(0));
+    let reopened = std::fs::read(&pem_path).unwrap();
+    h.state_mut()
+        .open_bytes("reopened.pem".into(), reopened, None);
     h.run();
     assert_eq!(h.state().tabs.len(), 2);
     assert_eq!(
