@@ -248,7 +248,15 @@ impl RustyApp {
     fn restore_session(&mut self) {
         for st in state::load_session(&self.config_dir) {
             let selected = st.selected.clone().map(NodePath);
-            let mut tab = if let Some(b64) = &st.unsaved_b64 {
+            let text_size = st.unsaved_text.as_ref().map_or(0, String::len);
+            let mut tab = if text_size > MAX_INPUT_BYTES {
+                // Text over the input cap is dropped, so it is never written back either.
+                let kept = state::SessionTab {
+                    unsaved_text: None,
+                    ..st.clone()
+                };
+                failed_tab(&kept, &ReadFailure::TooLarge(text_size))
+            } else if let Some(b64) = &st.unsaved_b64 {
                 match decode_unsaved(b64) {
                     Ok(bytes) => {
                         let mut tab = self.restore_unsaved(&st, bytes);
@@ -343,7 +351,10 @@ impl RustyApp {
             .iter()
             .filter_map(|tab| {
                 if let Some(original) = &tab.restore_failed {
-                    return Some(original.clone());
+                    let restorable = original.path.is_some()
+                        || original.unsaved_b64.is_some()
+                        || original.unsaved_text.is_some();
+                    return restorable.then(|| original.clone());
                 }
                 let selected = tab.selected.as_ref().map(|p| p.0.clone());
                 let unsaved = tab.path.is_none() || tab.is_dirty();
@@ -373,7 +384,9 @@ impl RustyApp {
                 }
                 // Text the document doesn't hold: typed and not parsing, or all an untitled tab has.
                 let text_only = tab.doc.is_none() && tab.path.is_none();
-                if !tab.input_text.is_empty() && (tab.has_unapplied_input() || text_only) {
+                // Text over the input cap could never be restored: it is not kept.
+                let fits = tab.input_text.len() <= MAX_INPUT_BYTES;
+                if !tab.input_text.is_empty() && fits && (tab.has_unapplied_input() || text_only) {
                     stored.unsaved_text = Some(tab.input_text.clone());
                 }
                 let restorable = stored.path.is_some()

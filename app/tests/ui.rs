@@ -268,6 +268,51 @@ fn oversized_unsaved_b64_is_refused() {
 }
 
 #[test]
+fn oversized_unsaved_text_is_not_saved_in_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    h.state_mut().new_input_tab();
+    h.state_mut().tabs[0].input_text = "A".repeat(asn1_core::input::MAX_INPUT_BYTES + 1);
+    h.state_mut().save_session_now();
+    let stored = rusty_asn1::state::load_session(dir.path());
+    assert!(stored.iter().all(|t| t.unsaved_text.is_none()));
+    let size = std::fs::metadata(dir.path().join("session.json"))
+        .unwrap()
+        .len();
+    assert!(size < 4096, "session.json is {size} bytes");
+}
+
+#[test]
+fn oversized_unsaved_text_is_refused_on_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    write_session(
+        dir.path(),
+        rusty_asn1::state::SessionTab {
+            name: "big".into(),
+            unsaved_text: Some("A".repeat(asn1_core::input::MAX_INPUT_BYTES + 1)),
+            ..Default::default()
+        },
+    );
+    let mut h = dir_harness(dir.path().to_path_buf());
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.view, rusty_asn1::workbench::TabView::Input);
+    assert!(tab.doc.is_none());
+    assert!(tab.input_text.is_empty());
+    let error = tab.input_error.as_deref().unwrap();
+    assert!(
+        error.starts_with("\"big\" couldn't be restored: ") && error.contains("16 MiB"),
+        "{error}"
+    );
+    // Nor is it written back.
+    h.state_mut().save_session_now();
+    let size = std::fs::metadata(dir.path().join("session.json"))
+        .unwrap()
+        .len();
+    assert!(size < 4096, "session.json is {size} bytes");
+}
+
+#[test]
 fn relative_path_is_stored_absolute() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = dir_harness(dir.path().join("cfg"));
