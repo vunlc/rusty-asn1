@@ -191,13 +191,15 @@ pub fn handle_shortcuts(app: &mut RustyApp, ctx: &egui::Context) {
     order.sort_by_key(|c| !c.shortcut.is_some_and(|s| s.modifiers.shift));
     for command in order {
         let Some(shortcut) = command.shortcut else { continue };
+        // A focused text field keeps its own undo and redo: leave the event unconsumed for it.
+        if matches!(command.id, "undo" | "redo") && ctx.egui_wants_keyboard_input() {
+            continue;
+        }
         if !ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
             continue;
         }
-        // A focused text field keeps its own undo and redo.
-        let text_undo = matches!(command.id, "undo" | "redo") && ctx.egui_wants_keyboard_input();
         let hidden = acts_on_document(command.id) && app.screen != Screen::Workbench;
-        if !text_undo && !hidden {
+        if !hidden {
             run(app, command.id);
         }
         return;
@@ -210,6 +212,13 @@ pub struct PaletteState {
     selected: usize,
 }
 
+/// Keep the highlight on an enabled result: the first one when it is not on one, none when nothing is enabled.
+fn snap(state: &mut PaletteState, ok: &[bool]) {
+    if ok.get(state.selected) != Some(&true) {
+        state.selected = ok.iter().position(|&e| e).unwrap_or(usize::MAX);
+    }
+}
+
 /// Draw the command palette while it is open.
 pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
     let Some(mut state) = app.palette.take() else { return };
@@ -218,17 +227,19 @@ pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
     let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
     let mut results = filter(&state.query);
     results.truncate(MAX_RESULTS);
-    if down && !results.is_empty() {
-        state.selected = (state.selected + 1) % results.len();
+    let ok: Vec<bool> = results.iter().map(|c| enabled(app, c.id)).collect();
+    snap(&mut state, &ok);
+    let n = results.len();
+    if down && ok.iter().any(|&e| e) {
+        state.selected = (1..=n).map(|d| (state.selected + d) % n).find(|&i| ok[i]).unwrap_or(state.selected);
     }
-    if up && !results.is_empty() {
-        state.selected = (state.selected + results.len() - 1) % results.len();
+    if up && ok.iter().any(|&e| e) {
+        state.selected = (1..=n).map(|d| (state.selected + n - d) % n).find(|&i| ok[i]).unwrap_or(state.selected);
     }
-    state.selected = state.selected.min(results.len().saturating_sub(1));
 
     let mut chosen = None;
-    if enter && let Some(c) = results.get(state.selected) {
-        chosen = Some(c.id);
+    if enter && ok.get(state.selected) == Some(&true) {
+        chosen = Some(results[state.selected].id);
     }
     let top = (ctx.content_rect().height() * 0.18).max(48.0);
     let area = egui::Area::new(egui::Id::NULL.with("command_palette"))
@@ -244,15 +255,17 @@ pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
                 if !ui.memory(|m| m.has_focus(field.id)) {
                     field.request_focus();
                 }
+                let shown: Vec<_> = filter(&state.query).into_iter().take(MAX_RESULTS).collect();
                 if state.query != before {
+                    let ok: Vec<bool> = shown.iter().map(|c| enabled(app, c.id)).collect();
                     state.selected = 0;
+                    snap(&mut state, &ok);
                 }
                 ui.add_space(4.0);
-                let shown = filter(&state.query);
                 if shown.is_empty() {
                     ui.weak("No matching commands.");
                 }
-                for (i, command) in shown.into_iter().take(MAX_RESULTS).enumerate() {
+                for (i, command) in shown.into_iter().enumerate() {
                     let on = enabled(app, command.id);
                     let icon = Image::new(icons::ui(ui.ctx(), command.icon)).fit_to_exact_size(vec2(16.0, 16.0));
                     let mut button = Button::new((icon, command.label, Atom::grow()))

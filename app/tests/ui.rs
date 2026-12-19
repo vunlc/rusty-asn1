@@ -988,7 +988,7 @@ fn enter_on_a_disabled_command_does_nothing() {
     h.run();
     h.key_press(egui::Key::Enter);
     h.run();
-    assert!(!h.state().modal_open());
+    assert!(h.state().palette.is_some(), "Enter on a disabled command leaves the palette as it is");
     assert!(h.state().tabs.is_empty());
 }
 
@@ -1074,4 +1074,80 @@ fn about_snapshot() {
     h.run();
     h.run();
     h.snapshot("about");
+}
+
+#[test]
+fn command_z_in_a_focused_text_field_undoes_the_text_not_the_document() {
+    let mut h = harness();
+    h.run();
+    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.run();
+    h.get_by_label("INTEGER").click();
+    h.run();
+    retype(&mut h, "Value", "2");
+    h.get_by_label("Apply").click();
+    h.run();
+    let applied = doc_bytes(&h);
+    // Type into the tree search field, then undo: the field's text goes, the document stays.
+    h.get_by_label("Search").click();
+    h.run();
+    h.get_by_label("Search").type_text("abc");
+    h.run();
+    h.run();
+    assert_eq!(h.state().tabs[0].search, "abc");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run();
+    h.run();
+    assert_ne!(h.state().tabs[0].search, "abc", "the field undid its own text");
+    assert_eq!(doc_bytes(&h), applied, "the document was not undone");
+}
+
+#[test]
+fn palette_highlights_the_first_enabled_result_and_arrows_skip_disabled() {
+    let mut h = harness();
+    open_palette(&mut h);
+    h.get_by_label("Type a command").type_text("s");
+    h.run();
+    h.run();
+    // With no tabs Save, Save as are disabled; Settings is the first enabled match.
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(h.state().screen, Screen::Settings);
+
+    let mut h = harness();
+    open_palette(&mut h);
+    h.get_by_label("Type a command").type_text("save");
+    h.run();
+    h.run();
+    h.key_press(egui::Key::ArrowDown);
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(h.state().palette.is_some(), "nothing enabled, nothing runs");
+    assert_eq!(h.state().screen, Screen::Workbench);
+}
+
+#[test]
+fn settings_links_to_about() {
+    let mut h = harness();
+    h.run();
+    h.state_mut().screen = Screen::Settings;
+    h.run();
+    h.get_by_label("About and licences").click();
+    h.run();
+    assert_eq!(h.state().screen, Screen::About);
+}
+
+#[test]
+fn paste_text_from_the_tools_screen_shows_the_workbench() {
+    if arboard::Clipboard::new().and_then(|mut c| c.set_text("MAMCAQE=")).is_err() {
+        return; // no system clipboard here
+    }
+    let mut h = harness();
+    h.run();
+    h.state_mut().screen = Screen::Tool(rusty_asn1::app::ToolKind::Dump);
+    h.run();
+    rusty_asn1::commands::run(h.state_mut(), "paste-text");
+    h.run();
+    assert_eq!(h.state().screen, Screen::Workbench);
+    assert_eq!(h.state().tabs.len(), 1);
 }

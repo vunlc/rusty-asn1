@@ -41,4 +41,10 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
 
     section(ui, "Settings folder");
     ui.add(Label::new(app.config_dir.display().to_string()).selectable(true));
+
+    section(ui, "About");
+    if ui.button("About and licences").clicked() {
+        app.screen = crate::app::Screen::About;
+    }
 }
+
