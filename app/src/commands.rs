@@ -82,9 +82,12 @@ static COMMANDS: [Command; 23] = [
 /// How many commands at the end of the registry exist on macOS only.
 const MACOS_ONLY: usize = 2;
 
+/// Whether the macOS-only commands exist.
+const MACOS: bool = cfg!(target_os = "macos");
+
 /// Every command on this platform, in registry order.
 pub fn all() -> &'static [Command] {
-    if cfg!(target_os = "macos") {
+    if MACOS {
         &COMMANDS
     } else {
         &COMMANDS[..COMMANDS.len() - MACOS_ONLY]
@@ -144,7 +147,7 @@ fn rank(label: &str, query: &str) -> Option<u8> {
 
 /// Commands whose label contains the query as a case-insensitive subsequence, best matches first.
 pub fn filter(query: &str) -> Vec<&'static Command> {
-    let mut hits: Vec<(u8, &'static Command)> = COMMANDS
+    let mut hits: Vec<(u8, &'static Command)> = all()
         .iter()
         .filter_map(|c| rank(c.label, query).map(|r| (r, c)))
         .collect();
@@ -408,13 +411,26 @@ mod tests {
     }
 
     #[test]
+    fn the_macos_only_commands_are_the_tail_and_only_listed_on_macos() {
+        let tail: Vec<_> = COMMANDS[COMMANDS.len() - MACOS_ONLY..]
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(tail, ["minimise", "hide"]);
+        let listed: Vec<_> = filter("").iter().map(|c| c.id).collect();
+        if MACOS {
+            assert_eq!(listed[listed.len() - 2..], ["minimise", "hide"]);
+        } else {
+            assert!(!listed.contains(&"minimise") && !listed.contains(&"hide"));
+            assert!(filter("hide").iter().all(|c| c.id != "hide"));
+            assert!(filter("minimise").iter().all(|c| c.id != "minimise"));
+        }
+    }
+
+    #[test]
     fn window_commands_are_only_on_macos() {
         for id in ["minimise", "hide"] {
-            assert_eq!(
-                all().iter().any(|c| c.id == id),
-                cfg!(target_os = "macos"),
-                "{id}"
-            );
+            assert_eq!(all().iter().any(|c| c.id == id), MACOS, "{id}");
         }
         assert!(all().iter().any(|c| c.id == "quit"));
     }
