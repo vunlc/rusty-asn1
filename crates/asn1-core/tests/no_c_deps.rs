@@ -36,10 +36,20 @@ fn workspace_has_no_c_crypto_dependencies() {
         "aws-lc-sys ",
         "aws-lc-rs ",
         "native-tls ",
+        // No TLS stack: M2 fetches over plain http only.
+        "rustls ",
+        "rustls-webpki ",
+        "webpki-roots ",
     ] {
         assert!(
             !tree.lines().any(|l| l.starts_with(banned)),
             "banned dependency: {banned}"
+        );
+    }
+    for required in ["pki-core ", "ureq ", "rustls-native-certs "] {
+        assert!(
+            tree.lines().any(|l| l.starts_with(required)),
+            "{required}missing from the tree"
         );
     }
 }
