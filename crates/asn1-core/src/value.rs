@@ -21,6 +21,9 @@ impl Default for ViewOptions {
     }
 }
 
+/// Longest INTEGER/ENUMERATED content converted to a number for preview.
+const MAX_NUMBER_BYTES: usize = 64;
+
 fn hex_upper(bytes: &[u8], max: usize) -> String {
     let shown = &bytes[..bytes.len().min(max)];
     let mut s = hex::encode_upper(shown);
@@ -30,9 +33,11 @@ fn hex_upper(bytes: &[u8], max: usize) -> String {
     s
 }
 
-fn truncate_text(s: String, max: usize) -> String {
+/// Cap `s` at `max` bytes on a char boundary; `more` forces the ellipsis
+/// when the caller already dropped input.
+fn truncate_text(s: String, max: usize, more: bool) -> String {
     if s.len() <= max {
-        return s;
+        return if more { format!("{s}…") } else { s };
     }
     let mut cut = max;
     while !s.is_char_boundary(cut) {
@@ -79,11 +84,12 @@ pub fn preview(tree: &Tree, bytes: &[u8], id: NodeId, oids: &OidRegistry, opts: 
         2 | 10 => {
             if c.is_empty() {
                 "(no value)".into()
+            } else if c.len() > MAX_NUMBER_BYTES {
+                format!("({} bytes) {}", c.len(), hex_upper(c, max))
             } else if opts.integer_as_hex {
                 format!("0x{}", hex_upper(c, max))
             } else {
-                let s = BigInt::from_signed_bytes_be(c).to_string();
-                truncate_text(s, max)
+                BigInt::from_signed_bytes_be(c).to_string()
             }
         }
         3 => match c.split_first() {
@@ -99,35 +105,55 @@ pub fn preview(tree: &Tree, bytes: &[u8], id: NodeId, oids: &OidRegistry, opts: 
             Err(e) => e.to_string(),
         },
         13 => decode_relative_oid(c).unwrap_or_else(|e| e.to_string()),
-        12 => truncate_text(String::from_utf8_lossy(c).into_owned(), max),
-        30 => truncate_text(
-            char::decode_utf16(c.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]])))
-                .map(|r| r.unwrap_or('\u{FFFD}'))
-                .collect(),
-            max,
-        ),
-        28 => truncate_text(
-            c.chunks_exact(4)
-                .map(|p| char::from_u32(u32::from_be_bytes([p[0], p[1], p[2], p[3]])).unwrap_or('\u{FFFD}'))
-                .collect(),
-            max,
-        ),
-        7 | 18..=22 | 25..=27 => truncate_text(c.iter().map(|&b| b as char).collect(), max),
+        12 => {
+            let cap = max.saturating_add(3).min(c.len());
+            truncate_text(String::from_utf8_lossy(&c[..cap]).into_owned(), max, cap < c.len())
+        }
+        30 => {
+            let cap = max.saturating_mul(2).saturating_add(2).min(c.len());
+            truncate_text(
+                char::decode_utf16(c[..cap].chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]])))
+                    .map(|r| r.unwrap_or('\u{FFFD}'))
+                    .collect(),
+                max,
+                cap < c.len(),
+            )
+        }
+        28 => {
+            let cap = max.saturating_mul(4).min(c.len());
+            truncate_text(
+                c[..cap]
+                    .chunks_exact(4)
+                    .map(|p| char::from_u32(u32::from_be_bytes([p[0], p[1], p[2], p[3]])).unwrap_or('\u{FFFD}'))
+                    .collect(),
+                max,
+                cap < c.len(),
+            )
+        }
+        7 | 18..=22 | 25..=27 => latin1(c, max),
         23 | 24 => {
-            let text: String = c.iter().map(|&b| b as char).collect();
-            match parse_time(&text, number == 23, opts.iso_dates) {
-                Some(s) => s,
-                None => truncate_text(text, max),
+            // Valid times are short; longer content is shown as bounded raw text.
+            if c.len() <= 64 {
+                let text: String = c.iter().map(|&b| b as char).collect();
+                if let Some(s) = parse_time(&text, number == 23, opts.iso_dates) {
+                    return s;
+                }
             }
+            latin1(c, max)
         }
         _ => octets(c, max),
     }
 }
 
+fn latin1(c: &[u8], max: usize) -> String {
+    let cap = max.min(c.len());
+    truncate_text(c[..cap].iter().map(|&b| b as char).collect(), max, cap < c.len())
+}
+
 fn octets(c: &[u8], max: usize) -> String {
     let printable = !c.is_empty() && c.iter().all(|&b| (0x20..=0x7E).contains(&b) || b == b'\t');
     if printable {
-        truncate_text(c.iter().map(|&b| b as char).collect(), max)
+        latin1(c, max)
     } else {
         format!("({} bytes) {}", c.len(), hex_upper(c, max))
     }
@@ -247,6 +273,44 @@ mod tests {
         assert_eq!(run("04 05 00 01 02 03 04", 0, &small), "(5 bytes) 000102…");
         assert_eq!(run("0C 03 61 62 63", 0, &small), "abc");
         assert_eq!(run("0C 05 C3 A9 C3 A9 41", 0, &small), "é…");
+    }
+
+    fn long_content(tag: u8, n: usize, fill: u8) -> String {
+        // Length form 0x83 + 3 length bytes.
+        let mut s = format!("{tag:02X} 83 {:02X} {:02X} {:02X}", n >> 16, (n >> 8) & 0xFF, n & 0xFF);
+        for _ in 0..n {
+            s.push_str(&format!(" {fill:02X}"));
+        }
+        s
+    }
+
+    #[test]
+    fn huge_integers_are_bounded() {
+        let v = ViewOptions::default();
+        let p = |n: usize| {
+            let mut s = String::from("02");
+            s.push_str(&long_content(0x02, n, 0x01)[2..]);
+            run(&s, 0, &v)
+        };
+        assert!(!p(64).starts_with('('));
+        assert_eq!(p(65), format!("(65 bytes) {}", "01".repeat(65).chars().take(512).collect::<String>()));
+        let big = p(1 << 20);
+        assert!(big.starts_with("(1048576 bytes) "));
+        assert!(big.ends_with('…'));
+        let hexv = ViewOptions { integer_as_hex: true, ..Default::default() };
+        assert!(run(&long_content(0x02, 65, 1), 0, &hexv).starts_with("(65 bytes) "));
+    }
+
+    #[test]
+    fn huge_strings_are_bounded() {
+        let v = ViewOptions::default();
+        for tag in [0x0C, 0x16, 0x1E, 0x1C] {
+            let s = run(&long_content(tag, 1 << 20, 0x41), 0, &v);
+            assert!(s.ends_with('…'), "tag {tag:x}");
+            assert!(s.len() <= 256 + 3 + 3, "tag {tag:x}");
+        }
+        let s = run(&long_content(0x0C, 1 << 20, 0x41), 0, &v);
+        assert_eq!(s.chars().count(), 257);
     }
 
     #[test]
