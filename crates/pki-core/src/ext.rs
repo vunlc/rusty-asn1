@@ -321,6 +321,9 @@ fn decode_basic_constraints(value: &[u8]) -> Result<BasicConstraints, ParseError
 
 fn decode_key_usage(value: &[u8]) -> Result<KeyUsage, ParseError> {
     let flags = bit_flags(&single(value, 0x03)?, KEY_USAGE_LABELS.len())?;
+    if !flags.contains(&true) {
+        return Err(err("it has no usage bits set"));
+    }
     Ok(KeyUsage(
         flags
             .iter()
@@ -374,10 +377,10 @@ fn subtrees(
         let st = r.read_tag(0x30)?;
         let mut s = DerReader::sub(&st);
         let base = general_name(&s.read()?, &[8, 32])?;
-        if let Some(min) = s.read_optional(0x80)? {
-            if implicit_u32(&min)? != 0 {
-                *has_min_max = true;
-            }
+        if let Some(min) = s.read_optional(0x80)?
+            && implicit_u32(&min)? != 0
+        {
+            *has_min_max = true;
         }
         if let Some(max) = s.read_optional(0x81)? {
             implicit_u32(&max)?;
@@ -607,6 +610,11 @@ fn decode_crl_dps(value: &[u8]) -> Result<Vec<DistributionPoint>, ParseError> {
             None => false,
         };
         d.expect_end()?;
+        if names.is_empty() && !relative_name && !has_crl_issuer {
+            return Err(err(
+                "a distribution point names neither a location nor a CRL issuer",
+            ));
+        }
         let urls = names
             .iter()
             .filter_map(|n| match n {
@@ -621,6 +629,9 @@ fn decode_crl_dps(value: &[u8]) -> Result<Vec<DistributionPoint>, ParseError> {
             has_reasons,
             has_crl_issuer,
         });
+    }
+    if out.is_empty() {
+        return Err(err("it lists no distribution points"));
     }
     Ok(out)
 }
@@ -653,6 +664,10 @@ fn decode_access(value: &[u8]) -> Result<Vec<AccessDescription>, ParseError> {
 }
 
 /// The keyIdentifier of an authorityKeyIdentifier value, if it has one.
+///
+/// This is lenient on purpose: it is a hint for path building, never a
+/// security check. The authorityCertIssuer and authorityCertSerialNumber that
+/// follow are only checked for DER framing (at most 8 elements), not decoded.
 fn decode_aki(value: &[u8]) -> Result<Option<Vec<u8>>, ParseError> {
     let seq = single(value, 0x30)?;
     let mut r = DerReader::sub(&seq);
@@ -860,12 +875,14 @@ fn text_value(s: &str, summary: bool) -> String {
 }
 
 /// A URI. URIs may contain commas (LDAP URLs always do), so they are never
-/// escaped as DN values. In a comma-joined summary a URI that contains a
-/// comma is shown in double quotes (with `"` written as `\"`) so it can't
-/// be mistaken for several entries.
+/// escaped as DN values. In a summary, which is joined with `, ` and `; `, a
+/// URI that holds any character that could forge structure (a comma,
+/// semicolon, quote or space) is shown in double quotes, with `"` written as
+/// `\"` (backslashes are already doubled by `sanitize_text`). A URI without
+/// those characters can't be mistaken for several entries and stays plain.
 fn uri_value(s: &str, summary: bool) -> String {
     let text = sanitize_text(s);
-    if summary && text.contains(',') {
+    if summary && text.contains([',', ';', '"', ' ']) {
         format!("\"{}\"", text.replace('"', "\\\""))
     } else {
         text
@@ -982,7 +999,7 @@ fn ext_name(oid: &ObjectIdentifier) -> Option<&'static str> {
         (oids::NETSCAPE_SSL_SERVER_NAME, "Netscape SSL server name"),
         (oids::NETSCAPE_COMMENT, "Netscape comment"),
     ];
-    table[..33].iter().find(|(o, _)| o == oid).map(|(_, n)| *n)
+    table.iter().find(|(o, _)| o == oid).map(|(_, n)| *n)
 }
 
 const NETSCAPE_TYPE_LABELS: [&str; 8] = [
@@ -1007,6 +1024,15 @@ fn is_netscape_string(oid: &ObjectIdentifier) -> bool {
         oids::NETSCAPE_COMMENT,
     ]
     .contains(oid)
+}
+
+/// Upper-cases the first character, for summaries built from lower-case parts.
+fn capitalise(s: String) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => s,
+    }
 }
 
 fn plain(summary: impl Into<String>) -> (String, Rows) {
@@ -1161,7 +1187,7 @@ fn summarize(ext: &Extension) -> Result<(String, Rows), ParseError> {
         if parts.is_empty() {
             return Ok(plain("No constraints"));
         }
-        Ok((parts.join(", "), rows))
+        Ok((capitalise(parts.join(", ")), rows))
     } else if *oid == oids::INHIBIT_ANY_POLICY {
         let n = der_util::integer_u32(&single(v, 0x02)?)?;
         Ok(plain(format!("After {n} certificates")))
@@ -1249,7 +1275,16 @@ fn summarize(ext: &Extension) -> Result<(String, Rows), ParseError> {
         if parts.is_empty() {
             parts.push("No restrictions".to_string());
         }
-        Ok((parts.join(", "), rows))
+        let summary = parts.join(", ");
+        let starts_with_flag = idp.full_names.is_none();
+        Ok((
+            if starts_with_flag {
+                capitalise(summary)
+            } else {
+                summary
+            },
+            rows,
+        ))
     } else if *oid == oids::REASON_CODE {
         let t = single(v, 0x0a)?;
         let reason = match t.value {
@@ -1584,7 +1619,7 @@ mod tests {
             tlv(0x30, &[dp, http].concat()),
         );
         let d = describe(&e);
-        assert_eq!(d.summary, format!("\"{ldap}\", http://crl.test/a+b;c"));
+        assert_eq!(d.summary, format!("\"{ldap}\", \"http://crl.test/a+b;c\""));
         assert_eq!(d.details[0], ("URI".to_string(), ldap.to_string()));
         assert_eq!(d.details[1].1, "http://crl.test/a+b;c");
         // AIA: the row is the plain URL, the summary quotes it.
@@ -1602,6 +1637,37 @@ mod tests {
             san_of(&[tlv(0x86, b"x:a\",DNS: evil")]),
         ));
         assert_eq!(d.summary, r#"URI: "x:a\",DNS: evil""#);
+    }
+
+    #[test]
+    fn uris_with_separators_or_quotes_are_quoted_in_every_summary() {
+        let semi = "http://x.test/a; DNS: evil";
+        let quote = "http://x.test/a\"b\\c";
+        let both = |uri: &str| {
+            let dp = tlv(0x30, &tlv(0xa0, &tlv(0xa0, &tlv(0x86, uri.as_bytes()))));
+            let crldp = describe(&ext(oids::CRL_DISTRIBUTION_POINTS, false, tlv(0x30, &dp)));
+            let ad = tlv(
+                0x30,
+                &[oid_tlv("1.3.6.1.5.5.7.48.1"), tlv(0x86, uri.as_bytes())].concat(),
+            );
+            let aia = describe(&ext(oids::AUTHORITY_INFO_ACCESS, false, tlv(0x30, &ad)));
+            let idp = describe(&ext(
+                oids::ISSUING_DISTRIBUTION_POINT,
+                true,
+                tlv(0x30, &tlv(0xa0, &tlv(0xa0, &tlv(0x86, uri.as_bytes())))),
+            ));
+            (crldp.summary, aia.summary, idp.summary)
+        };
+        let (c, a, i) = both(semi);
+        assert_eq!(c, "\"http://x.test/a; DNS: evil\"");
+        assert_eq!(a, "OCSP: \"http://x.test/a; DNS: evil\"");
+        assert_eq!(i, c);
+        let (c, a, i) = both(quote);
+        assert_eq!(c, r#""http://x.test/a\"b\\c""#);
+        assert_eq!(a, format!("OCSP: {c}"));
+        assert_eq!(i, c);
+        // Plain URLs stay plain.
+        assert_eq!(both("http://x.test/p").0, "http://x.test/p");
     }
 
     #[test]
@@ -1712,27 +1778,107 @@ mod tests {
         ];
         for q in bad_qualifiers {
             let policy = tlv(0x30, &[oid_tlv("1.2.3.4"), q.clone()].concat());
-            // A framing error at the end of the list leaves the first policy intact only
-            // when the element itself was read; so wrap it as a whole list element.
-            let v = tlv(0x30, &policy);
-            match decode_policies(&v) {
-                Ok(p) => {
-                    assert_eq!(p[0].oid.to_string(), "1.2.3.4");
-                    assert!(!p[0].qualifiers.is_empty());
-                    assert!(
-                        p[0].qualifiers.iter().all(|s| s.starts_with("CPS: ")
-                            || s.starts_with("Notice: ")
-                            || s.contains("can't be read")),
-                        "{:?}",
-                        p[0].qualifiers
-                    );
-                }
-                Err(_) => {
-                    // Only a framing error in the policy itself may fail the decode.
-                    assert!(q.len() >= 2 && q[1] == 9, "unexpected failure for {q:02x?}");
-                }
-            }
+            let p = decode_policies(&tlv(0x30, &policy)).unwrap();
+            assert_eq!(p[0].oid.to_string(), "1.2.3.4");
+            assert_eq!(p[0].qualifiers, vec![UNREADABLE_QUALIFIER], "{q:02x?}");
         }
+    }
+
+    #[test]
+    fn san_other_name_forms_and_tag_mismatches() {
+        let dn = tlv(
+            0xa4,
+            &tlv(
+                0x30,
+                &tlv(
+                    0x31,
+                    &tlv(0x30, &[oid_tlv("2.5.4.3"), tlv(0x0c, b"Dir Name")].concat()),
+                ),
+            ),
+        );
+        let other = tlv(
+            0xa0,
+            &[oid_tlv("1.2.3"), tlv(0xa0, &tlv(0x0c, b"x"))].concat(),
+        );
+        let reg = tlv(0x88, oid_tlv("1.2.3.4").get(2..).unwrap());
+        let sans = decode_san(&san_of(&[dn, other, reg])).unwrap();
+        assert!(matches!(&sans[0], GeneralName::Directory(n) if n.display() == "CN=Dir Name"));
+        assert_eq!(sans[1], GeneralName::Other("otherName"));
+        assert_eq!(sans[2], GeneralName::Other("registeredID"));
+        let d = describe(&ext(
+            oids::SUBJECT_ALT_NAME,
+            false,
+            san_of(&[tlv(0xa4, &tlv(0x30, &[])), tlv(0x88, &[0x2a, 3])]),
+        ));
+        assert_eq!(d.summary, "DN: (empty name), Other: registeredID");
+        // Primitive/constructed mismatches are rejected.
+        for bad in [
+            tlv(0x84, b"x"),
+            tlv(0xa1, b"x"),
+            tlv(0xa2, b"x"),
+            tlv(0x06, b"x"),
+        ] {
+            assert!(decode_san(&san_of(&[bad])).is_err());
+        }
+        // A directoryName must wrap a SEQUENCE.
+        assert!(decode_san(&san_of(&[tlv(0xa4, &tlv(0x02, &[1]))])).is_err());
+    }
+
+    #[test]
+    fn idp_flags_and_aki_without_key_id() {
+        let idp = |parts: &[Vec<u8>]| tlv(0x30, &parts.concat());
+        let user = decode_idp(&idp(&[tlv(0x81, &[0xff]), tlv(0x84, &[0xff])])).unwrap();
+        assert!(user.only_user && user.indirect && !user.only_ca && user.full_names.is_none());
+        assert!(decode_idp(&idp(&[tlv(0x81, &[0xff, 0])])).is_err());
+        let d = describe(&ext(
+            oids::ISSUING_DISTRIBUTION_POINT,
+            true,
+            idp(&[tlv(0x82, &[0xff])]),
+        ));
+        assert_eq!(d.summary, "Only CA certificates");
+        // authorityKeyIdentifier with only a serial number: no key id.
+        let aki = tlv(0x30, &tlv(0x82, &[1]));
+        assert_eq!(decode_aki(&aki).unwrap(), None);
+        let mut c = cert("leaf.pem");
+        c.extensions
+            .iter_mut()
+            .find(|e| e.oid == oids::AUTHORITY_KEY_IDENTIFIER)
+            .unwrap()
+            .value = aki.clone();
+        assert_eq!(c.authority_key_id(), None);
+        assert_eq!(
+            describe(&ext(oids::AUTHORITY_KEY_IDENTIFIER, false, aki)).summary,
+            "No key identifier"
+        );
+    }
+
+    #[test]
+    fn empty_or_pointless_distribution_points_are_rejected() {
+        assert!(decode_crl_dps(&tlv(0x30, &[])).is_err());
+        assert!(decode_crl_dps(&tlv(0x30, &tlv(0x30, &[]))).is_err());
+        // reasons alone doesn't say where the CRL is.
+        let reasons_only = tlv(0x30, &tlv(0x30, &tlv(0x81, &[7, 0x80])));
+        assert!(decode_crl_dps(&reasons_only).is_err());
+        // cRLIssuer alone is allowed.
+        let issuer_only = tlv(0x30, &tlv(0x30, &tlv(0xa2, &dns("ca.test"))));
+        assert!(decode_crl_dps(&issuer_only).unwrap()[0].has_crl_issuer);
+    }
+
+    #[test]
+    fn key_usage_without_bits_is_unreadable() {
+        assert!(decode_key_usage(&[0x03, 0x02, 0x07, 0x00]).is_err());
+        assert!(decode_key_usage(&[0x03, 0x01, 0x00]).is_err());
+        let d = describe(&ext(oids::KEY_USAGE, true, vec![0x03, 0x02, 0x07, 0x00]));
+        assert!(d.error.is_some());
+    }
+
+    #[test]
+    fn joined_summaries_start_with_a_capital() {
+        let pc = tlv(0x30, &[0x81, 0x01, 0x02]);
+        assert_eq!(
+            describe(&ext(oids::POLICY_CONSTRAINTS, true, pc)).summary,
+            "Inhibit mapping after 2"
+        );
     }
 
     #[test]
