@@ -313,4 +313,54 @@ mod tests {
         assert_eq!(&hex[21..27], "48  49");
         assert_eq!(ascii, "ABCDEFGHIJKLMNOP");
     }
+
+    fn lenient_tab(text: &str) -> DocTab {
+        let bytes = asn1_core::input::decode_text(text).unwrap().bytes;
+        let mut tab = DocTab::new_input("t");
+        tab.doc = Some(asn1_core::document::Document::from_bytes(bytes).unwrap());
+        tab.select(0);
+        tab
+    }
+
+    #[test]
+    fn truncated_node_has_sensible_roles() {
+        // The SEQUENCE declares 5 content bytes but only 2 follow.
+        let t = tree("30 05 02 01");
+        let seq = t.node(0);
+        assert!(seq.truncated);
+        let roles: Vec<_> = (0..8).map(|o| byte_role(seq, o)).collect();
+        assert_eq!(roles[0], ByteRole::Tag);
+        assert_eq!(roles[1], ByteRole::Length);
+        assert_eq!(roles[2], ByteRole::Value);
+        assert_eq!(roles[7], ByteRole::Outside, "bytes past the node are outside");
+    }
+
+    #[test]
+    fn content_end_past_the_buffer_does_not_panic() {
+        let t = tree("30 03 02 01 2A");
+        let mut seq = t.node(0).clone();
+        seq.content_end = 1000;
+        seq.end = 1000;
+        assert_eq!(byte_role(&seq, 4), ByteRole::Value);
+        assert_eq!(byte_role(&seq, 999), ByteRole::Value);
+        assert_eq!(byte_role(&seq, 1000), ByteRole::Outside);
+        let tab = lenient_tab("30 05 02 01");
+        let text = status_text(&tab);
+        assert!(text.starts_with("offset 0x0 · header 2"), "{text}");
+    }
+
+    #[test]
+    fn indefinite_node_without_end_marker() {
+        // No 00 00 follows the content.
+        let t = tree("30 80 02 01 2A");
+        let seq = t.node(0);
+        assert!(seq.indefinite);
+        let roles: Vec<_> = (0..7).map(|o| byte_role(seq, o)).collect();
+        assert_eq!(roles[0], ByteRole::Tag);
+        assert_eq!(roles[1], ByteRole::Length);
+        assert_eq!(roles[2], ByteRole::Value);
+        assert_eq!(roles[6], ByteRole::Outside);
+        let tab = lenient_tab("30 80 02 01 2A");
+        assert!(status_text(&tab).starts_with("offset 0x0 · header 2"));
+    }
 }
