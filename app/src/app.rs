@@ -199,6 +199,8 @@ impl RustyApp {
     pub fn new_for_test(ctx: &egui::Context, config_dir: PathBuf) -> Self {
         egui_extras::install_image_loaders(ctx);
         fonts::install(ctx);
+        // ⌘Q is the Quit command (commands.rs), which waits while a dialog is open; egui's own would not.
+        ctx.options_mut(|o| o.quit_shortcuts.clear());
         let settings = Settings::load(&config_dir);
         theme::apply(ctx, settings.theme);
         let mut app = Self {

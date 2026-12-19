@@ -21,6 +21,10 @@ base64ct.workspace = true
 chrono.workspace = true
 arboard = { version = "3.7.0", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The version eframe uses, for turning off its default menu (lib.rs).
+winit = { version = "0.30.13", default-features = false }
+
 [dev-dependencies]
 egui_kittest.workspace = true
 tempfile = "3"

@@ -45,7 +45,7 @@ const CMD_SHIFT: Modifiers = Modifiers {
     ..Modifiers::NONE
 };
 
-static COMMANDS: [Command; 20] = [
+static COMMANDS: [Command; 21] = [
     cmd("open", "Open file", "open", key(CMD, Key::O)),
     cmd("save", "Save", "save", key(CMD, Key::S)),
     cmd("save-as", "Save as", "save-as", key(CMD_SHIFT, Key::S)),
@@ -71,6 +71,9 @@ static COMMANDS: [Command; 20] = [
     cmd("tool-compare", "Compare", "compare", None),
     cmd("settings", "Settings", "settings", None),
     cmd("about", "About", "info", None),
+    // The window's own close request, so the quit prompt for unsaved private keys runs (lib.rs turns off
+    // the macOS default menu, whose Quit would end the app without one).
+    cmd("quit", "Quit", "close", key(CMD, Key::Q)),
 ];
 
 /// Every command, in registry order.
@@ -190,6 +193,7 @@ pub fn run(app: &mut RustyApp, id: &str) {
         "tool-compare" => app.screen = Screen::Tool(ToolKind::Compare),
         "settings" => app.screen = Screen::Settings,
         "about" => app.screen = Screen::About,
+        "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         _ => {}
     }
 }

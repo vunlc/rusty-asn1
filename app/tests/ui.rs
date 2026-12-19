@@ -1461,3 +1461,47 @@ fn saving_from_the_quit_prompt_writes_the_key_then_quits() {
         "{written}"
     );
 }
+
+/// Press a shortcut in a frame of its own; returns the viewport commands the app sent over the next few frames.
+/// (`key_press_modifiers` spreads the press over several frames, and only the last frame's output is kept.)
+fn shortcut_commands(
+    h: &mut egui_kittest::Harness<'static, RustyApp>,
+    modifiers: egui::Modifiers,
+    key: egui::Key,
+) -> Vec<egui::ViewportCommand> {
+    h.input_mut().events.push(egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    });
+    step_commands(h)
+}
+
+#[test]
+fn command_q_runs_the_quit_prompt() {
+    let mut h = harness();
+    open_private_key(&mut h, true);
+    let commands = shortcut_commands(&mut h, egui::Modifiers::COMMAND, egui::Key::Q);
+    assert!(
+        commands.contains(&egui::ViewportCommand::Close),
+        "{commands:?}"
+    );
+    assert_eq!(h.state().tabs.len(), 1);
+    // egui-winit turns the Close command into a close request, as the title bar's close button does.
+    let commands = request_quit(&mut h);
+    assert!(
+        commands.contains(&egui::ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+    h.get_by_label_contains("Save changes to key.pem");
+    // A second ⌘Q does nothing while the prompt is open.
+    let commands = shortcut_commands(&mut h, egui::Modifiers::COMMAND, egui::Key::Q);
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Close),
+        "{commands:?}"
+    );
+    h.get_by_label_contains("Save changes to key.pem");
+    assert_eq!(h.state().tabs.len(), 1);
+}

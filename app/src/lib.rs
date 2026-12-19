@@ -40,6 +40,16 @@ pub fn run(args: Args) -> eframe::Result {
         .with_icon(icon);
     let options = eframe::NativeOptions {
         viewport,
+        event_loop_builder: Some(Box::new(|_builder| {
+            // winit's default macOS menu binds ⌘Q to terminate:, which ends the app without a close request,
+            // so unsaved private keys would be lost without the quit prompt. Without it, ⌘Q reaches the app
+            // as a key press and runs the Quit command.
+            #[cfg(target_os = "macos")]
+            {
+                use winit::platform::macos::EventLoopBuilderExtMacOS as _;
+                _builder.with_default_menu(false);
+            }
+        })),
         ..Default::default()
     };
     eframe::run_native(
