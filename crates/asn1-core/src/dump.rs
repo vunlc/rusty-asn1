@@ -4,6 +4,8 @@ use crate::oid::{OidRegistry, decode_oid};
 use crate::tag::TagClass;
 use crate::tree::{Node, Tree};
 
+/// Indentation is capped so deeply nested input cannot amplify the dump size.
+const MAX_INDENT_LEVELS: usize = 64;
 const CERTUTIL_HEADER_PAD: usize = 48;
 const CERTUTIL_CONTENT_PAD: usize = 64;
 
@@ -40,9 +42,17 @@ fn is_text_type(node: &Node) -> bool {
         && matches!(node.tag.number, 12 | 18..=20 | 22..=24 | 26..=28 | 30)
 }
 
+/// Invisible, format and bidi characters that could spoof dump text.
+fn is_spoofing(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}')
+}
+
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { '.' } else { c })
+        .map(|c| if c.is_control() || is_spoofing(c) { '.' } else { c })
         .collect()
 }
 
@@ -191,7 +201,7 @@ pub fn dump_certutil(tree: &Tree, bytes: &[u8], oids: &OidRegistry) -> String {
     for id in tree.preorder() {
         let node = tree.node(id);
         let depth = node.depth as usize;
-        let indent = "   ".repeat(depth);
+        let indent = "   ".repeat(depth.min(MAX_INDENT_LEVELS));
         let header = bytes.get(node.start..node.content_start).unwrap_or(&[]);
         let mut line = format!("{:04x}: {}{}", node.start, indent, hex_lower(header));
         pad_to(&mut line, CERTUTIL_HEADER_PAD);
@@ -399,6 +409,44 @@ mod tests {
                 let _ = dump_openssl(&t, &der[..n], &r);
                 let _ = dump_certutil(&t, &der[..n], &r);
             }
+        }
+    }
+
+    #[test]
+    fn deep_nesting_indent_is_capped() {
+        let mut b = vec![0x05, 0x00];
+        for _ in 0..199 {
+            let mut w = vec![0x30];
+            w.extend(crate::encode::encode_length(b.len()));
+            w.extend(b);
+            b = w;
+        }
+        let t = crate::parse::parse(&b).unwrap();
+        let r = OidRegistry::builtin();
+        let c = dump_certutil(&t, &b, &r);
+        assert!(c.lines().all(|l| l.chars().count() <= 64 * 3 + 120), "line too long");
+        assert!(dump_openssl(&t, &b, &r).contains("d=199"));
+    }
+
+    #[test]
+    fn sanitize_replaces_bidi_and_format_chars() {
+        let (o, c) = dump_both("0c 08 61 e2 80 ae e2 80 8b 62");
+        assert!(o.contains(":a..b\n"), "{o}");
+        assert!(c.contains("; \"a..b\"\n"), "{c}");
+    }
+
+    #[test]
+    fn control_chars_and_error_suffix() {
+        let (o, _) = dump_both("0c 03 61 0a 62");
+        assert!(o.contains(":a.b\n"), "{o}");
+        let b = crate::input::decode_text("30 05 01").unwrap().bytes;
+        let t = crate::parse::parse(&b).unwrap();
+        let r = OidRegistry::builtin();
+        for d in [dump_openssl(&t, &b, &r), dump_certutil(&t, &b, &r)] {
+            assert!(
+                d.lines().any(|l| l.contains(" [error: ")),
+                "{d}"
+            );
         }
     }
 }
