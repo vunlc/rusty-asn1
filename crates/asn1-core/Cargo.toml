@@ -1,0 +1,22 @@
+[package]
+name = "asn1-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64ct.workspace = true
+hex.workspace = true
+md-5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+num-bigint.workspace = true
+chrono.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Dependencies are declared up front; later tasks use them.
+[lints.cargo]
+unused_dependencies = "allow"

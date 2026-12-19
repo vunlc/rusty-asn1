@@ -1,0 +1,29 @@
+[package]
+name = "rusty-asn1"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rusty-asn1"
+path = "src/main.rs"
+
+[dependencies]
+asn1-core = { path = "../crates/asn1-core" }
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64ct.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true
+tempfile = "3"
+
+# Dependencies are declared up front; later tasks use them.
+[lints.cargo]
+unused_dependencies = "allow"
