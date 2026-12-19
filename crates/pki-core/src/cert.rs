@@ -63,6 +63,24 @@ pub struct Extension {
     pub range: Range<usize>,
 }
 
+/// Longest serial number accepted. RFC 5280 allows 20 octets; 64 still
+/// tolerates non-compliant issuers.
+pub(crate) const MAX_SERIAL_OCTETS: usize = 64;
+
+pub(crate) fn check_serial(value: &[u8]) -> Result<(), ParseError> {
+    let detail = if value.is_empty() {
+        "its serial number is empty"
+    } else if value.len() > MAX_SERIAL_OCTETS {
+        "its serial number is longer than 64 bytes"
+    } else {
+        return Ok(());
+    };
+    Err(ParseError {
+        what: "DER data",
+        detail: detail.into(),
+    })
+}
+
 /// The most extensions one certificate, CRL, CRL entry or request may carry.
 const MAX_EXTENSIONS: usize = 1024;
 
@@ -181,12 +199,7 @@ fn parse_certificate(der: &[u8]) -> Result<Certificate, ParseError> {
         }
     };
     let serial_tlv = t.read_tag(0x02)?;
-    if serial_tlv.value.is_empty() {
-        return Err(ParseError {
-            what: "DER data",
-            detail: "its serial number is empty".into(),
-        });
-    }
+    check_serial(serial_tlv.value)?;
     let tbs_signature_alg = read_algorithm(&t.read_tag(0x30)?)?;
     let issuer = Name::from_tlv(&t.read_tag(0x30)?)?;
     let validity = t.read_tag(0x30)?;
@@ -454,6 +467,14 @@ mod tests {
             assert_eq!(parsed.tbs(), &tbs[..]);
             assert_eq!(parsed.tbs()[..header.len()], header[..]);
         }
+    }
+
+    #[test]
+    fn serials_over_64_bytes_are_rejected() {
+        let d = |n: usize| synthetic(&vec![0x7f; n], "250101000000Z", "350101000000Z");
+        assert!(Certificate::from_der(&d(64)).is_ok());
+        let e = Certificate::from_der(&d(65)).unwrap_err();
+        assert_eq!(e.detail, "its serial number is longer than 64 bytes");
     }
 
     #[test]

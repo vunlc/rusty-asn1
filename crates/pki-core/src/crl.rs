@@ -2,7 +2,9 @@
 
 use crate::ParseError;
 use crate::alg::{AlgorithmId, read_algorithm};
-use crate::cert::{Extension, read_extensions, read_signature, relabel, top_sequence};
+use crate::cert::{
+    Extension, check_serial, read_extensions, read_signature, relabel, top_sequence,
+};
 use crate::der_util::{self, DerReader, Tlv};
 use crate::name::Name;
 use crate::oids;
@@ -109,17 +111,14 @@ pub struct Crl {
     pub signature: Vec<u8>,
     /// Entry indices sorted by serial bytes, for `find`.
     index: Vec<u32>,
+    /// Per entry, how many redundant leading serial bytes to skip (at most 63).
+    skips: Vec<u8>,
 }
 
 fn read_entry(tlv: &Tlv) -> Result<CrlEntry, ParseError> {
     let mut r = DerReader::sub(tlv);
     let serial = r.read_tag(0x02)?;
-    if serial.value.is_empty() {
-        return Err(ParseError {
-            what: "DER data",
-            detail: "a revoked serial number is empty".into(),
-        });
-    }
+    check_serial(serial.value)?;
     let revocation_date = read_time(&r.read()?)?;
     let extensions = match r.read_optional(0x30)? {
         Some(seq) => read_extensions(&seq)?,
@@ -186,10 +185,13 @@ fn parse_crl(der: &[u8]) -> Result<Crl, ParseError> {
         detail: "it lists too many revoked certificates".into(),
     })?;
     let mut index: Vec<u32> = (0..count).collect();
-    index.sort_by(|&a, &b| {
-        normalize_serial(&entries[a as usize].serial)
-            .cmp(normalize_serial(&entries[b as usize].serial))
-    });
+    // Normalise once: the serial length is capped, so the skip fits in a u8.
+    let skips: Vec<u8> = entries
+        .iter()
+        .map(|e| (e.serial.len() - normalize_serial(&e.serial).len()) as u8)
+        .collect();
+    let key = |i: u32| &entries[i as usize].serial[usize::from(skips[i as usize])..];
+    index.sort_by(|&a, &b| key(a).cmp(key(b)));
 
     Ok(Crl {
         der: der.to_vec(),
@@ -204,6 +206,7 @@ fn parse_crl(der: &[u8]) -> Result<Crl, ParseError> {
         signature_alg,
         signature,
         index,
+        skips,
     })
 }
 
@@ -236,7 +239,10 @@ impl Crl {
     /// When a serial is listed more than once, the earliest revocation wins.
     pub fn find(&self, serial: &[u8]) -> Option<&CrlEntry> {
         let want = normalize_serial(serial);
-        let key = |i: &u32| normalize_serial(&self.entries[*i as usize].serial);
+        let key = |i: &u32| {
+            let i = *i as usize;
+            &self.entries[i].serial[usize::from(self.skips[i])..]
+        };
         let start = self.index.partition_point(|i| key(i) < want);
         self.index[start..]
             .iter()
@@ -253,7 +259,7 @@ impl Crl {
 /// A serial's INTEGER content in minimal two's-complement form: redundant
 /// leading 0x00 (before a byte below 0x80) and 0xFF (before a byte of 0x80 or
 /// more) are dropped.
-pub fn normalize_serial(mut s: &[u8]) -> &[u8] {
+pub(crate) fn normalize_serial(mut s: &[u8]) -> &[u8] {
     while let [first, second, ..] = s {
         let redundant =
             (*first == 0x00 && second & 0x80 == 0) || (*first == 0xff && second & 0x80 != 0);
@@ -408,6 +414,17 @@ mod tests {
             crate::time::display(e.revocation_date),
             "2025-06-01 00:00:00 UTC"
         );
+    }
+
+    #[test]
+    fn serials_over_64_bytes_are_rejected() {
+        let ok = vec![0x7fu8; 64];
+        let crl = Crl::from_der(&synthetic(&[(&ok, "250101000000Z")])).unwrap();
+        assert!(crl.find(&ok).is_some());
+        let long = vec![0x7fu8; 65];
+        let e = Crl::from_der(&synthetic(&[(&long, "250101000000Z")])).unwrap_err();
+        assert_eq!(e.what, "CRL");
+        assert_eq!(e.detail, "its serial number is longer than 64 bytes");
     }
 
     #[test]
