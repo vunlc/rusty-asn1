@@ -1,4 +1,1218 @@
+//! Certificate path validation: inputs, per-certificate checks, verdicts.
+//!
+//! Validation fails closed. A failed check makes the verdict `Invalid`; a
+//! check Rusty ASN.1 can't perform makes it `Unsupported`; only a path where
+//! every check passed (or was deliberately not checked) is `Valid`.
+
 pub mod names;
 pub mod path;
 pub mod policy;
 pub mod revocation;
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use const_oid::ObjectIdentifier;
+
+use crate::build::{BuildOptions, CandidatePath, build_paths};
+use crate::cert::Certificate;
+use crate::crl::Crl;
+use crate::oids;
+use crate::store::{CertSource, TrustAnchors};
+
+/// What the target certificate is being validated for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    TlsServer,
+    TlsClient,
+    CodeSigning,
+    Email,
+    Any,
+}
+
+impl Purpose {
+    pub const ALL: [Purpose; 5] = [
+        Purpose::TlsServer,
+        Purpose::TlsClient,
+        Purpose::CodeSigning,
+        Purpose::Email,
+        Purpose::Any,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Purpose::TlsServer => "TLS server",
+            Purpose::TlsClient => "TLS client",
+            Purpose::CodeSigning => "Code signing",
+            Purpose::Email => "Email",
+            Purpose::Any => "Any purpose",
+        }
+    }
+
+    /// A stable identifier for settings files.
+    pub fn id(self) -> &'static str {
+        match self {
+            Purpose::TlsServer => "tls-server",
+            Purpose::TlsClient => "tls-client",
+            Purpose::CodeSigning => "code-signing",
+            Purpose::Email => "email",
+            Purpose::Any => "any",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Purpose> {
+        Purpose::ALL.into_iter().find(|p| p.id() == id)
+    }
+
+    /// The extended key usage that grants this purpose; `None` for `Any`.
+    pub(crate) fn eku(self) -> Option<ObjectIdentifier> {
+        match self {
+            Purpose::TlsServer => Some(oids::EKU_SERVER_AUTH),
+            Purpose::TlsClient => Some(oids::EKU_CLIENT_AUTH),
+            Purpose::CodeSigning => Some(oids::EKU_CODE_SIGNING),
+            Purpose::Email => Some(oids::EKU_EMAIL_PROTECTION),
+            Purpose::Any => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationMode {
+    Off,
+    BestEffort,
+    Require,
+}
+
+/// The RFC 5280 §6.1.1 policy inputs. `initial_policy_set: None` means any policy.
+#[derive(Debug, Clone, Default)]
+pub struct PolicyInput {
+    pub initial_policy_set: Option<Vec<ObjectIdentifier>>,
+    pub initial_explicit_policy: bool,
+}
+
+/// An OCSP answer fetched for one certificate (matched by SHA-256).
+#[derive(Debug, Clone)]
+pub struct OcspEvidence {
+    pub url: String,
+    pub cert_sha256: [u8; 32],
+    pub outcome: Result<crate::ocsp::OcspStatus, String>,
+}
+
+/// Everything one validation needs. The time is always explicit.
+pub struct ValidationInput<'a> {
+    pub target: Arc<Certificate>,
+    pub anchors: &'a TrustAnchors,
+    pub sources: Vec<&'a dyn CertSource>,
+    pub crls: Vec<Arc<Crl>>,
+    pub ocsp: Vec<OcspEvidence>,
+    pub time: DateTime<Utc>,
+    pub purpose: Purpose,
+    pub hostname: Option<String>,
+    pub revocation: RevocationMode,
+    pub policy: PolicyInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Pass,
+    Fail,
+    Unsupported,
+    NotChecked,
+}
+
+/// The kinds of check, in the order they are listed within a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckKind {
+    Issuer,
+    Validity,
+    Signature,
+    BasicConstraints,
+    PathLength,
+    KeyUsage,
+    ExtendedKeyUsage,
+    Hostname,
+    NameConstraints,
+    Policies,
+    CriticalExtensions,
+    Revocation,
+    TrustAnchor,
+}
+
+impl CheckKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CheckKind::Issuer => "Issuer",
+            CheckKind::Validity => "Validity",
+            CheckKind::Signature => "Signature",
+            CheckKind::BasicConstraints => "Basic constraints",
+            CheckKind::PathLength => "Path length",
+            CheckKind::KeyUsage => "Key usage",
+            CheckKind::ExtendedKeyUsage => "Extended key usage",
+            CheckKind::Hostname => "Hostname",
+            CheckKind::NameConstraints => "Name constraints",
+            CheckKind::Policies => "Policies",
+            CheckKind::CriticalExtensions => "Critical extensions",
+            CheckKind::Revocation => "Revocation",
+            CheckKind::TrustAnchor => "Trust anchor",
+        }
+    }
+}
+
+/// One check on one certificate, explained in a full sentence.
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub kind: CheckKind,
+    pub status: Status,
+    pub explanation: String,
+}
+
+impl Check {
+    pub(crate) fn new(kind: CheckKind, status: Status, explanation: impl Into<String>) -> Check {
+        Check {
+            kind,
+            status,
+            explanation: explanation.into(),
+        }
+    }
+}
+
+/// How a certificate is linked to the certificate above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkStatus {
+    SignatureVerified,
+    SignatureInvalid,
+    SignatureUnsupported,
+    IssuerNotFound,
+}
+
+impl LinkStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            LinkStatus::SignatureVerified => "Signature verified",
+            LinkStatus::SignatureInvalid => "Signature doesn't verify",
+            LinkStatus::SignatureUnsupported => "Signature can't be checked",
+            LinkStatus::IssuerNotFound => "Issuer not found",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            LinkStatus::SignatureVerified => "chain",
+            _ => "chain-broken",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertBadge {
+    Trusted,
+    Valid,
+    Expired,
+    NotYetValid,
+    Revoked,
+    Invalid,
+    Unsupported,
+    Untrusted,
+}
+
+impl CertBadge {
+    pub fn icon(self) -> &'static str {
+        match self {
+            CertBadge::Trusted => "trusted",
+            CertBadge::Valid => "valid",
+            CertBadge::Expired => "expired",
+            CertBadge::NotYetValid => "not-yet-valid",
+            CertBadge::Revoked => "revoked",
+            CertBadge::Invalid => "invalid",
+            CertBadge::Unsupported => "unsupported",
+            CertBadge::Untrusted => "untrusted",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CertBadge::Trusted => "Trusted",
+            CertBadge::Valid => "Valid",
+            CertBadge::Expired => "Expired",
+            CertBadge::NotYetValid => "Not yet valid",
+            CertBadge::Revoked => "Revoked",
+            CertBadge::Invalid => "Invalid",
+            CertBadge::Unsupported => "Can't be checked",
+            CertBadge::Untrusted => "Untrusted",
+        }
+    }
+}
+
+/// Where the validation time falls in a certificate's validity period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidityState {
+    Current,
+    Expired,
+    NotYetValid,
+}
+
+impl ValidityState {
+    pub fn at(cert: &Certificate, time: DateTime<Utc>) -> ValidityState {
+        if time < cert.not_before {
+            ValidityState::NotYetValid
+        } else if time > cert.not_after {
+            ValidityState::Expired
+        } else {
+            ValidityState::Current
+        }
+    }
+}
+
+/// The checks on one certificate of the path.
+#[derive(Debug, Clone)]
+pub struct CertReport {
+    pub cert: Arc<Certificate>,
+    /// Where the certificate came from: a source label, `"target"`, or the
+    /// trust anchors' label.
+    pub source: String,
+    pub is_anchor: bool,
+    pub checks: Vec<Check>,
+    /// The link to the certificate above it; `None` for the anchor and for an
+    /// untrusted self-signed root.
+    pub link: Option<LinkStatus>,
+    pub validity: ValidityState,
+}
+
+impl CertReport {
+    fn any(&self, status: Status) -> bool {
+        self.checks.iter().any(|c| c.status == status)
+    }
+
+    fn fails(&self, kind: CheckKind) -> bool {
+        self.checks
+            .iter()
+            .any(|c| c.kind == kind && c.status == Status::Fail)
+    }
+
+    pub fn badge(&self) -> CertBadge {
+        if self.is_anchor && !self.any(Status::Fail) {
+            CertBadge::Trusted
+        } else if self.fails(CheckKind::Revocation) {
+            CertBadge::Revoked
+        } else if self.fails(CheckKind::Validity) {
+            match self.validity {
+                ValidityState::NotYetValid => CertBadge::NotYetValid,
+                _ => CertBadge::Expired,
+            }
+        } else if self.fails(CheckKind::TrustAnchor) {
+            CertBadge::Untrusted
+        } else if self.any(Status::Fail) {
+            CertBadge::Invalid
+        } else if self.any(Status::Unsupported) {
+            CertBadge::Unsupported
+        } else {
+            CertBadge::Valid
+        }
+    }
+
+    /// Whether this certificate is one the summary counts as a problem.
+    pub fn has_problem(&self, verdict: Verdict) -> bool {
+        self.any(Status::Fail) || (verdict == Verdict::Unsupported && self.any(Status::Unsupported))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Valid,
+    Invalid,
+    Unsupported,
+}
+
+impl Verdict {
+    /// `Invalid` if any check failed, else `Unsupported` if any check couldn't
+    /// be performed, else `Valid`. `NotChecked` never changes the verdict.
+    pub(crate) fn of(certs: &[CertReport]) -> Verdict {
+        let statuses = || certs.iter().flat_map(|r| &r.checks).map(|c| c.status);
+        if statuses().any(|s| s == Status::Fail) {
+            Verdict::Invalid
+        } else if statuses().any(|s| s == Status::Unsupported) {
+            Verdict::Unsupported
+        } else {
+            Verdict::Valid
+        }
+    }
+}
+
+/// The outcome of validating one path, leaf first and the anchor last.
+#[derive(Debug, Clone)]
+pub struct ValidationResult {
+    pub verdict: Verdict,
+    pub certs: Vec<CertReport>,
+    pub anchored: bool,
+    pub time: DateTime<Utc>,
+    pub purpose: Purpose,
+    pub hostname: Option<String>,
+    pub anchors_label: String,
+}
+
+impl ValidationResult {
+    pub fn heading(&self) -> &'static str {
+        match self.verdict {
+            Verdict::Valid => "Valid",
+            Verdict::Invalid => "Validation failed",
+            Verdict::Unsupported => "Can't be fully checked",
+        }
+    }
+
+    pub fn body(&self) -> String {
+        let n = self.certs.len();
+        match self.verdict {
+            Verdict::Valid => {
+                let k = self
+                    .certs
+                    .iter()
+                    .filter(|r| {
+                        r.checks.iter().any(|c| {
+                            c.kind == CheckKind::Revocation && c.status == Status::NotChecked
+                        })
+                    })
+                    .count();
+                if n == 1 {
+                    let mut s = "The certificate passed every check.".to_string();
+                    if k > 0 {
+                        s.push_str(" Revocation wasn't checked for it.");
+                    }
+                    s
+                } else {
+                    let mut s = format!("All {n} certificates passed every check.");
+                    if k > 0 {
+                        s.push_str(&format!(" Revocation wasn't checked for {k} of them."));
+                    }
+                    s
+                }
+            }
+            Verdict::Invalid => {
+                let k = self.problems();
+                let verb = if k == 1 { "has" } else { "have" };
+                format!("{k} of {n} certificates {verb} a problem.")
+            }
+            Verdict::Unsupported => {
+                let k = self.problems();
+                let verb = if k == 1 { "uses" } else { "use" };
+                format!("{k} of {n} certificates {verb} something Rusty ASN.1 can't check.")
+            }
+        }
+    }
+
+    fn problems(&self) -> usize {
+        self.certs
+            .iter()
+            .filter(|r| r.has_problem(self.verdict))
+            .count()
+    }
+}
+
+/// Builds candidate paths for `input.target` and returns the best result:
+/// the first valid path, else the first unsupported one, else the first
+/// anchored path whose signatures all verify, else the first anchored path,
+/// else the partial path.
+pub fn validate(input: &ValidationInput) -> ValidationResult {
+    let paths = build_paths(
+        &input.target,
+        input.anchors,
+        &input.sources,
+        input.time,
+        &BuildOptions::default(),
+    );
+    let results: Vec<ValidationResult> = paths.iter().map(|p| validate_path(p, input)).collect();
+    let pick = |pred: &dyn Fn(&ValidationResult) -> bool| results.iter().position(pred);
+    let signatures_pass = |r: &ValidationResult| {
+        r.certs
+            .iter()
+            .flat_map(|c| &c.checks)
+            .filter(|c| c.kind == CheckKind::Signature)
+            .all(|c| c.status == Status::Pass)
+    };
+    let index = pick(&|r| r.verdict == Verdict::Valid)
+        .or_else(|| pick(&|r| r.verdict == Verdict::Unsupported))
+        .or_else(|| pick(&|r| r.anchored && signatures_pass(r)))
+        .or_else(|| pick(&|r| r.anchored))
+        .unwrap_or(0);
+    results
+        .into_iter()
+        .nth(index)
+        .expect("build_paths always returns at least one path")
+}
+
+/// Validates one candidate path (RFC 5280 §6.1).
+pub fn validate_path(path: &CandidatePath, input: &ValidationInput) -> ValidationResult {
+    path::validate_path_at(path, input, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::CertPool;
+    use crate::test_util::fixture;
+
+    fn cert(name: &str) -> Arc<Certificate> {
+        Arc::new(Certificate::from_der(&fixture(name)).unwrap())
+    }
+
+    fn t(day: &str) -> DateTime<Utc> {
+        format!("{day}T00:00:00Z").parse().unwrap()
+    }
+
+    struct Setup {
+        anchors: TrustAnchors,
+        pool: CertPool,
+    }
+
+    impl Setup {
+        fn new(anchors: &[&str], pool: &[&str]) -> Setup {
+            Setup {
+                anchors: TrustAnchors::new(
+                    "Test anchors",
+                    anchors.iter().map(|f| cert(f)).collect(),
+                ),
+                pool: CertPool::new("bundle.pem", pool.iter().map(|f| cert(f)).collect()),
+            }
+        }
+
+        fn input(
+            &self,
+            target: Arc<Certificate>,
+            purpose: Purpose,
+            time: DateTime<Utc>,
+        ) -> ValidationInput<'_> {
+            ValidationInput {
+                target,
+                anchors: &self.anchors,
+                sources: vec![&self.pool],
+                crls: Vec::new(),
+                ocsp: Vec::new(),
+                time,
+                purpose,
+                hostname: None,
+                revocation: RevocationMode::Off,
+                policy: PolicyInput::default(),
+            }
+        }
+    }
+
+    fn run(
+        target: &str,
+        purpose: Purpose,
+        host: Option<&str>,
+        time: DateTime<Utc>,
+    ) -> ValidationResult {
+        let s = Setup::new(&["root.pem"], &["int.pem"]);
+        let mut input = s.input(cert(target), purpose, time);
+        input.hostname = host.map(str::to_string);
+        validate(&input)
+    }
+
+    fn run_with_pool(
+        target: &str,
+        pool: &[&str],
+        purpose: Purpose,
+        time: DateTime<Utc>,
+    ) -> ValidationResult {
+        let s = Setup::new(&["root.pem"], pool);
+        validate(&s.input(cert(target), purpose, time))
+    }
+
+    fn run_anchors(target: &str, anchors: &[&str], pool: &[&str]) -> ValidationResult {
+        let s = Setup::new(anchors, pool);
+        validate(&s.input(cert(target), Purpose::Any, t("2026-06-01")))
+    }
+
+    fn find(r: &ValidationResult, i: usize, kind: CheckKind) -> &Check {
+        r.certs[i]
+            .checks
+            .iter()
+            .find(|c| c.kind == kind)
+            .unwrap_or_else(|| {
+                panic!(
+                    "no {kind:?} check on certificate {i}: {:#?}",
+                    r.certs[i].checks
+                )
+            })
+    }
+
+    fn expl(r: &ValidationResult, i: usize, kind: CheckKind) -> &str {
+        &find(r, i, kind).explanation
+    }
+
+    fn status(r: &ValidationResult, i: usize, kind: CheckKind) -> Status {
+        find(r, i, kind).status
+    }
+
+    #[test]
+    fn good_chain_is_valid_for_tls_server() {
+        let r = run(
+            "leaf.pem",
+            Purpose::TlsServer,
+            Some("api.example.test"),
+            t("2026-06-01"),
+        );
+        assert_eq!(r.verdict, Verdict::Valid);
+        assert_eq!(r.certs.len(), 3);
+        assert!(r.certs[2].is_anchor);
+        assert_eq!(r.certs[0].link, Some(LinkStatus::SignatureVerified));
+        assert_eq!(
+            expl(&r, 0, CheckKind::ExtendedKeyUsage),
+            "TLS server is allowed."
+        );
+        assert_eq!(
+            expl(&r, 1, CheckKind::BasicConstraints),
+            "CA, pathLenConstraint 0, and no CA below it."
+        );
+    }
+
+    #[test]
+    fn good_chain_details() {
+        let r = run(
+            "leaf.pem",
+            Purpose::TlsServer,
+            Some("api.example.test"),
+            t("2026-06-01"),
+        );
+        assert!(r.anchored);
+        assert_eq!(r.anchors_label, "Test anchors");
+        assert_eq!(r.certs[0].source, "target");
+        assert_eq!(r.certs[1].source, "bundle.pem");
+        assert_eq!(r.certs[2].source, "Test anchors");
+        assert_eq!(r.certs[1].link, Some(LinkStatus::SignatureVerified));
+        assert_eq!(r.certs[2].link, None);
+        assert_eq!(
+            r.certs.iter().map(CertReport::badge).collect::<Vec<_>>(),
+            [CertBadge::Valid, CertBadge::Valid, CertBadge::Trusted]
+        );
+        assert_eq!(
+            expl(&r, 2, CheckKind::TrustAnchor),
+            "Rusty Test Root CA is one of your trust anchors (Test anchors)."
+        );
+        assert_eq!(expl(&r, 2, CheckKind::Validity), "Valid until 2045-01-01.");
+        assert_eq!(
+            expl(&r, 1, CheckKind::Signature),
+            "Signed by Rusty Test Root CA (sha256WithRSAEncryption)."
+        );
+        assert_eq!(
+            expl(&r, 0, CheckKind::KeyUsage),
+            "Digital signature is allowed."
+        );
+        assert_eq!(
+            expl(&r, 0, CheckKind::Hostname),
+            "api.example.test matches a DNS name in the SAN."
+        );
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::NotChecked);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "Revocation checking is off."
+        );
+        // The anchor's key usage and basic constraints are not checked.
+        assert_eq!(
+            r.certs[2].checks.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [CheckKind::Validity, CheckKind::TrustAnchor]
+        );
+        assert_eq!(r.heading(), "Valid");
+        assert_eq!(
+            r.body(),
+            "All 3 certificates passed every check. Revocation wasn't checked for 2 of them."
+        );
+    }
+
+    #[test]
+    fn checks_are_listed_in_order() {
+        let r = run(
+            "leaf.pem",
+            Purpose::TlsServer,
+            Some("api.example.test"),
+            t("2026-06-01"),
+        );
+        for report in &r.certs {
+            let order: Vec<u8> = report.checks.iter().map(|c| c.kind as u8).collect();
+            let mut sorted = order.clone();
+            sorted.sort();
+            assert_eq!(order, sorted);
+        }
+        assert_eq!(
+            r.certs[0].checks.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [
+                CheckKind::Validity,
+                CheckKind::Signature,
+                CheckKind::KeyUsage,
+                CheckKind::ExtendedKeyUsage,
+                CheckKind::Hostname,
+                CheckKind::Revocation,
+            ]
+        );
+    }
+
+    #[test]
+    fn expired_and_not_yet_valid() {
+        let r = run("leaf.pem", Purpose::Any, None, t("2045-03-01"));
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Validity),
+            "Expired on 2045-01-01 00:00:00 UTC, 59 days ago."
+        );
+        assert_eq!(r.certs[0].badge(), CertBadge::Expired);
+        let early = run("leaf.pem", Purpose::Any, None, t("2024-06-01"));
+        assert_eq!(
+            expl(&early, 0, CheckKind::Validity),
+            "Not valid until 2025-01-01 00:00:00 UTC."
+        );
+        assert_eq!(early.certs[0].badge(), CertBadge::NotYetValid);
+        assert_eq!(early.certs[0].validity, ValidityState::NotYetValid);
+        // The anchor's dates are checked too (stricter than RFC 5280).
+        assert_eq!(early.certs[2].badge(), CertBadge::NotYetValid);
+        assert_eq!(early.body(), "3 of 3 certificates have a problem.");
+    }
+
+    #[test]
+    fn expired_day_counts() {
+        let at = |s: &str| -> DateTime<Utc> { s.parse().unwrap() };
+        let r = run("leaf.pem", Purpose::Any, None, at("2045-01-02T00:00:00Z"));
+        assert_eq!(
+            expl(&r, 0, CheckKind::Validity),
+            "Expired on 2045-01-01 00:00:00 UTC, 1 day ago."
+        );
+        let r = run("leaf.pem", Purpose::Any, None, at("2045-01-01T12:00:00Z"));
+        assert_eq!(
+            expl(&r, 0, CheckKind::Validity),
+            "Expired on 2045-01-01 00:00:00 UTC, less than a day ago."
+        );
+        // The last second of the validity period is still valid.
+        let r = run("leaf.pem", Purpose::Any, None, at("2045-01-01T00:00:00Z"));
+        assert_eq!(r.verdict, Verdict::Valid);
+    }
+
+    #[test]
+    fn pathlen_zero_violation_explained() {
+        let r = run_with_pool(
+            "leaf2.pem",
+            &["int.pem", "int2.pem"],
+            Purpose::Any,
+            t("2026-06-01"),
+        );
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert!(r.certs.iter().flat_map(|c| &c.checks).any(|k| k.explanation
+            == "Rusty Test Issuing CA has pathLenConstraint 0 but issues another CA."));
+        // The failure is on the CA that breaks the limit: the sub CA.
+        assert_eq!(status(&r, 1, CheckKind::PathLength), Status::Fail);
+        assert_eq!(r.certs[1].badge(), CertBadge::Invalid);
+        assert_eq!(
+            expl(&r, 2, CheckKind::BasicConstraints),
+            "CA, pathLenConstraint 0, and 1 CA below it."
+        );
+        assert_eq!(
+            expl(&r, 1, CheckKind::BasicConstraints),
+            "CA, no path length limit."
+        );
+        assert_eq!(r.body(), "1 of 4 certificates has a problem.");
+    }
+
+    #[test]
+    fn wrong_purpose_and_unknown_critical() {
+        assert_eq!(
+            expl(
+                &run("leaf.pem", Purpose::CodeSigning, None, t("2026-06-01")),
+                0,
+                CheckKind::ExtendedKeyUsage
+            ),
+            "Extended key usage doesn't include Code signing: it has TLS server, TLS client."
+        );
+        assert_eq!(
+            expl(
+                &run(
+                    "leaf-critical-unknown.pem",
+                    Purpose::Any,
+                    None,
+                    t("2026-06-01")
+                ),
+                0,
+                CheckKind::CriticalExtensions
+            ),
+            "Has a critical 1.3.6.1.4.1.55555.2 extension that Rusty ASN.1 doesn't understand."
+        );
+        assert_eq!(
+            run(
+                "leaf-critical-unknown.pem",
+                Purpose::Any,
+                None,
+                t("2026-06-01")
+            )
+            .verdict,
+            Verdict::Invalid
+        );
+    }
+
+    #[test]
+    fn purpose_any_skips_usage_checks() {
+        let r = run(
+            "leaf.pem",
+            Purpose::Any,
+            Some("other.example.test"),
+            t("2026-06-01"),
+        );
+        assert_eq!(r.verdict, Verdict::Valid);
+        for kind in [
+            CheckKind::KeyUsage,
+            CheckKind::ExtendedKeyUsage,
+            CheckKind::Hostname,
+        ] {
+            assert!(r.certs[0].checks.iter().all(|c| c.kind != kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn hostname_mismatch_and_missing() {
+        let r = run(
+            "leaf.pem",
+            Purpose::TlsServer,
+            Some("foo.example.test"),
+            t("2026-06-01"),
+        );
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(status(&r, 0, CheckKind::Hostname), Status::Fail);
+        let r = run("leaf.pem", Purpose::TlsServer, None, t("2026-06-01"));
+        assert_eq!(r.verdict, Verdict::Valid);
+        assert_eq!(status(&r, 0, CheckKind::Hostname), Status::NotChecked);
+        assert_eq!(expl(&r, 0, CheckKind::Hostname), "No hostname was given.");
+        let r = run(
+            "leaf.pem",
+            Purpose::TlsServer,
+            Some("192.0.2.10"),
+            t("2026-06-01"),
+        );
+        assert_eq!(
+            expl(&r, 0, CheckKind::Hostname),
+            "192.0.2.10 matches an IP address in the SAN."
+        );
+    }
+
+    #[test]
+    fn policy_mapping_is_unsupported_never_valid() {
+        let r = run_with_pool(
+            "leaf-policymap.pem",
+            &["int-policymap.pem"],
+            Purpose::Any,
+            t("2026-06-01"),
+        );
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(r.heading(), "Can't be fully checked");
+        assert_eq!(
+            expl(&r, 1, CheckKind::Policies),
+            "Uses Policy mappings, which Rusty ASN.1 doesn't check."
+        );
+        assert_eq!(status(&r, 1, CheckKind::Policies), Status::Unsupported);
+        assert_eq!(r.certs[1].badge(), CertBadge::Unsupported);
+        assert_eq!(
+            r.body(),
+            "1 of 3 certificates uses something Rusty ASN.1 can't check."
+        );
+    }
+
+    #[test]
+    fn untrusted_root_and_missing_issuer() {
+        let r = run_anchors("leaf.pem", &[], &["int.pem", "root.pem"]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert!(!r.anchored);
+        assert_eq!(r.certs.last().unwrap().badge(), CertBadge::Untrusted);
+        let r = run_anchors("leaf.pem", &["root.pem"], &[]);
+        assert_eq!(
+            r.certs.last().unwrap().link,
+            Some(LinkStatus::IssuerNotFound)
+        );
+    }
+
+    #[test]
+    fn untrusted_root_details() {
+        let r = run_anchors("leaf.pem", &[], &["int.pem", "root.pem"]);
+        assert_eq!(r.certs.len(), 3);
+        let root = r.certs.last().unwrap();
+        assert!(!root.is_anchor);
+        assert_eq!(root.link, None);
+        assert_eq!(
+            expl(&r, 2, CheckKind::TrustAnchor),
+            "Rusty Test Root CA is a self-signed root that isn't one of your trust anchors."
+        );
+        assert_eq!(
+            expl(&r, 2, CheckKind::Signature),
+            "Signed by Rusty Test Root CA (sha256WithRSAEncryption)."
+        );
+        assert_eq!(status(&r, 2, CheckKind::Revocation), Status::NotChecked);
+        // Below the untrusted root, everything else checks out.
+        assert_eq!(r.certs[0].badge(), CertBadge::Valid);
+        assert_eq!(r.certs[1].badge(), CertBadge::Valid);
+        assert_eq!(r.body(), "1 of 3 certificates has a problem.");
+    }
+
+    #[test]
+    fn missing_issuer_details() {
+        let r = run_anchors("leaf.pem", &["root.pem"], &[]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert!(!r.anchored);
+        assert_eq!(r.certs.len(), 1);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Issuer),
+            "No issuer certificate was found for CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US. Add it to the file, open it, or fetch it online."
+        );
+        assert_eq!(status(&r, 0, CheckKind::Signature), Status::NotChecked);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Signature),
+            "The issuer wasn't found, so the signature can't be checked."
+        );
+        assert_eq!(r.certs[0].badge(), CertBadge::Invalid);
+    }
+
+    #[test]
+    fn tampered_signature_fails() {
+        let s = Setup::new(&["sig-p256.pem"], &[]);
+        let tampered = cert("sig-p256-tampered.der");
+        assert_ne!(
+            tampered.fingerprint_sha256(),
+            cert("sig-p256.pem").fingerprint_sha256()
+        );
+        let r = validate(&s.input(tampered, Purpose::Any, t("2026-06-01")));
+        assert!(r.anchored);
+        assert_eq!(r.certs.len(), 2);
+        assert_eq!(status(&r, 0, CheckKind::Signature), Status::Fail);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Signature),
+            "The signature doesn't match sig p256's public key."
+        );
+        assert_eq!(r.certs[0].link, Some(LinkStatus::SignatureInvalid));
+        assert_eq!(r.verdict, Verdict::Invalid);
+    }
+
+    #[test]
+    fn target_that_is_an_anchor_is_trusted() {
+        let r = run_anchors("root.pem", &["root.pem"], &[]);
+        assert_eq!(r.verdict, Verdict::Valid);
+        assert_eq!(r.certs.len(), 1);
+        assert_eq!(r.certs[0].badge(), CertBadge::Trusted);
+        assert_eq!(r.body(), "The certificate passed every check.");
+    }
+
+    /// Validates `target` (already modified by the test) under root and int.
+    fn run_cert(target: Certificate, anchors: Vec<Arc<Certificate>>) -> ValidationResult {
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        let anchors = TrustAnchors::new("Test anchors", anchors);
+        validate(&ValidationInput {
+            target: Arc::new(target),
+            anchors: &anchors,
+            sources: vec![&pool],
+            crls: Vec::new(),
+            ocsp: Vec::new(),
+            time: t("2026-06-01"),
+            purpose: Purpose::Any,
+            hostname: None,
+            revocation: RevocationMode::Off,
+            policy: PolicyInput::default(),
+        })
+    }
+
+    fn leaf() -> Certificate {
+        Certificate::from_der(&fixture("leaf.pem")).unwrap()
+    }
+
+    #[test]
+    fn prefers_a_valid_path_over_an_invalid_one() {
+        // A second anchor with the root's name but the wrong key (and so a
+        // different fingerprint) gives a second, invalid path.
+        let mut impostor = Certificate::from_der(&fixture("root.pem")).unwrap();
+        impostor.spki = cert("int.pem").spki.clone();
+        impostor.der.push(0);
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        for anchors in [
+            vec![Arc::new(impostor.clone()), cert("root.pem")],
+            vec![cert("root.pem"), Arc::new(impostor.clone())],
+        ] {
+            let anchors = TrustAnchors::new("Test anchors", anchors);
+            let input = ValidationInput {
+                target: cert("leaf.pem"),
+                anchors: &anchors,
+                sources: vec![&pool],
+                crls: Vec::new(),
+                ocsp: Vec::new(),
+                time: t("2026-06-01"),
+                purpose: Purpose::Any,
+                hostname: None,
+                revocation: RevocationMode::Off,
+                policy: PolicyInput::default(),
+            };
+            let paths = build_paths(
+                &input.target,
+                &anchors,
+                &input.sources,
+                input.time,
+                &BuildOptions::default(),
+            );
+            let verdicts: Vec<Verdict> = paths
+                .iter()
+                .map(|p| validate_path(p, &input).verdict)
+                .collect();
+            assert_eq!(verdicts.len(), 2);
+            assert!(verdicts.contains(&Verdict::Invalid) && verdicts.contains(&Verdict::Valid));
+            let r = validate(&input);
+            assert_eq!(r.verdict, Verdict::Valid);
+            assert_eq!(r.certs[2].cert.der, cert("root.pem").der);
+        }
+    }
+
+    #[test]
+    fn dsa_parameters_are_inherited_from_the_issuer() {
+        // anchor (DSA with parameters) -> CA with the same key but no
+        // parameters -> target signed by that key. The target's signature
+        // only verifies with the anchor's parameters.
+        let anchor = cert("sig-dsa.pem");
+        let mut ca = (*anchor).clone();
+        ca.spki.algorithm.params = None;
+        ca.der.push(1);
+        let mut target = (*anchor).clone();
+        target.der.push(2);
+        let anchors = TrustAnchors::new("Test anchors", vec![anchor.clone()]);
+        let input = ValidationInput {
+            target: Arc::new(target),
+            anchors: &anchors,
+            sources: Vec::new(),
+            crls: Vec::new(),
+            ocsp: Vec::new(),
+            time: t("2026-06-01"),
+            purpose: Purpose::Any,
+            hostname: None,
+            revocation: RevocationMode::Off,
+            policy: PolicyInput::default(),
+        };
+        let path = CandidatePath {
+            certs: vec![input.target.clone(), Arc::new(ca)],
+            sources: vec!["target".into(), "bundle.pem".into()],
+            anchor: Some(anchor),
+        };
+        let r = validate_path(&path, &input);
+        assert_eq!(status(&r, 0, CheckKind::Signature), Status::Pass);
+        assert_eq!(r.verdict, Verdict::Valid, "{:#?}", r.certs);
+    }
+
+    #[test]
+    fn inner_and_outer_signature_algorithms_must_match() {
+        let mut c = leaf();
+        c.tbs_signature_alg.oid = oids::ECDSA_WITH_SHA256;
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Signature),
+            "The signature algorithm inside the certificate doesn't match the outer one."
+        );
+        assert_eq!(r.certs[0].link, Some(LinkStatus::SignatureInvalid));
+    }
+
+    #[test]
+    fn unknown_issuer_key_is_unsupported_never_valid() {
+        let mut root = Certificate::from_der(&fixture("root.pem")).unwrap();
+        root.spki.algorithm.oid = "1.2.3.4".parse().unwrap();
+        let r = run_cert(leaf(), vec![Arc::new(root)]);
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(status(&r, 1, CheckKind::Signature), Status::Unsupported);
+        assert_eq!(r.certs[1].link, Some(LinkStatus::SignatureUnsupported));
+        assert_eq!(r.certs[1].badge(), CertBadge::Unsupported);
+    }
+
+    #[test]
+    fn extensions_on_a_v1_certificate_fail() {
+        let mut c = leaf();
+        c.version = 1;
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::CriticalExtensions),
+            "This is a version 1 certificate, but only version 3 certificates can have extensions."
+        );
+    }
+
+    #[test]
+    fn unreadable_extension_fails() {
+        let mut c = leaf();
+        let ku = c
+            .extensions
+            .iter_mut()
+            .find(|e| e.oid == oids::KEY_USAGE)
+            .unwrap();
+        ku.value = vec![0x05, 0x00];
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::CriticalExtensions),
+            "The Key usage extension can't be read."
+        );
+
+        // Non-critical but processed: still a failure, never ignored.
+        let mut c = leaf();
+        let eku = c
+            .extensions
+            .iter_mut()
+            .find(|e| e.oid == oids::EXT_KEY_USAGE)
+            .unwrap();
+        assert!(!eku.critical);
+        eku.value = vec![0x30, 0x00];
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::CriticalExtensions),
+            "The Extended key usage extension can't be read."
+        );
+    }
+
+    #[test]
+    fn critical_aki_fails() {
+        let mut c = leaf();
+        let aki = c
+            .extensions
+            .iter_mut()
+            .find(|e| e.oid == oids::AUTHORITY_KEY_IDENTIFIER)
+            .unwrap();
+        aki.critical = true;
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::CriticalExtensions),
+            "The Authority key identifier extension is marked critical, which RFC 5280 doesn't allow."
+        );
+    }
+
+    #[test]
+    fn ca_without_basic_constraints_or_cert_sign_fails() {
+        let mut int = Certificate::from_der(&fixture("int.pem")).unwrap();
+        int.extensions.retain(|e| e.oid != oids::BASIC_CONSTRAINTS);
+        let int = Arc::new(int);
+        let pool = CertPool::new("bundle.pem", vec![int]);
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
+        let mut input = ValidationInput {
+            target: cert("leaf.pem"),
+            anchors: &anchors,
+            sources: vec![&pool],
+            crls: Vec::new(),
+            ocsp: Vec::new(),
+            time: t("2026-06-01"),
+            purpose: Purpose::Any,
+            hostname: None,
+            revocation: RevocationMode::Off,
+            policy: PolicyInput::default(),
+        };
+        let r = validate(&input);
+        assert_eq!(
+            expl(&r, 1, CheckKind::BasicConstraints),
+            "Rusty Test Issuing CA issues certificates but has no basic constraints extension saying it is a CA."
+        );
+
+        let mut int = Certificate::from_der(&fixture("int.pem")).unwrap();
+        let ku = int
+            .extensions
+            .iter_mut()
+            .find(|e| e.oid == oids::KEY_USAGE)
+            .unwrap();
+        // keyUsage BIT STRING with only digitalSignature.
+        ku.value = vec![0x03, 0x02, 0x07, 0x80];
+        let pool = CertPool::new("bundle.pem", vec![Arc::new(int)]);
+        input.sources = vec![&pool];
+        let r = validate(&input);
+        assert_eq!(
+            expl(&r, 1, CheckKind::KeyUsage),
+            "Rusty Test Issuing CA isn't allowed to sign certificates: its key usage lacks certificate signing."
+        );
+        assert_eq!(r.verdict, Verdict::Invalid);
+    }
+
+    #[test]
+    fn revocation_require_is_never_a_silent_pass() {
+        let s = Setup::new(&["root.pem"], &["int.pem"]);
+        let mut input = s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01"));
+        input.revocation = RevocationMode::Require;
+        assert_ne!(validate(&input).verdict, Verdict::Valid);
+    }
+
+    #[test]
+    fn explanations_escape_certificate_text() {
+        let mut c = leaf();
+        let evil = crate::name::encode_for_test(&[&[("2.5.4.3", 0x0c, "Evil\nCA")]]);
+        c.issuer = crate::name::Name::from_der(&evil).unwrap();
+        let r = run_cert(c, vec![cert("root.pem")]);
+        let e = expl(&r, 0, CheckKind::Issuer);
+        assert!(!e.contains('\n'), "{e}");
+        assert!(
+            e.starts_with("No issuer certificate was found for CN=Evil\\0ACA."),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn report_text_for_missing_issuer() {
+        let r = run_anchors("leaf.pem", &["root.pem"], &[]);
+        let fp = crate::cert::colon_hex(&cert("leaf.pem").fingerprint_sha256());
+        let want = format!(
+            "Rusty ASN.1 validation report\n\
+             Validated at: 2026-06-01 00:00:00 UTC\n\
+             Purpose: Any purpose\n\
+             Hostname: (none)\n\
+             Trust anchors: Test anchors\n\
+             Result: Validation failed. 1 of 1 certificates has a problem.\n\
+             \n\
+             [1] api.example.test (Leaf)\n    \
+             Subject: CN=api.example.test, O=Rusty ASN.1 Tests, C=US\n    \
+             Issuer: CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US\n    \
+             SHA-256: {fp}\n    \
+             Source: target\n    \
+             FAIL         Issuer: No issuer certificate was found for CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US. Add it to the file, open it, or fetch it online.\n    \
+             PASS         Validity: Valid until 2045-01-01.\n    \
+             NOT CHECKED  Signature: The issuer wasn't found, so the signature can't be checked.\n    \
+             NOT CHECKED  Revocation: Revocation checking is off.\n"
+        );
+        assert_eq!(crate::report::to_text(&r), want);
+    }
+
+    #[test]
+    fn report_text_separates_certificates() {
+        let txt = crate::report::to_text(&run("leaf.pem", Purpose::Any, None, t("2026-06-01")));
+        assert!(txt.contains("\n\n[1] api.example.test (Leaf)\n"), "{txt}");
+        assert!(
+            txt.contains("\n\n[2] Rusty Test Issuing CA (Intermediate CA)\n"),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("\n\n[3] Rusty Test Root CA (Trust anchor)\n"),
+            "{txt}"
+        );
+        assert!(txt.contains("    Source: Test anchors\n"), "{txt}");
+        assert!(
+            txt.ends_with("Rusty Test Root CA is one of your trust anchors (Test anchors).\n"),
+            "{txt}"
+        );
+        let untrusted =
+            crate::report::to_text(&run_anchors("leaf.pem", &[], &["int.pem", "root.pem"]));
+        assert!(
+            untrusted.contains("[3] Rusty Test Root CA (Root)\n"),
+            "{untrusted}"
+        );
+    }
+
+    #[test]
+    fn purpose_ids_round_trip() {
+        for p in Purpose::ALL {
+            assert_eq!(Purpose::from_id(p.id()), Some(p));
+        }
+        assert_eq!(Purpose::from_id("nope"), None);
+        assert_eq!(Purpose::Any.label(), "Any purpose");
+    }
+
+    #[test]
+    fn report_text_header() {
+        let txt = crate::report::to_text(&run(
+            "leaf.pem",
+            Purpose::TlsServer,
+            Some("api.example.test"),
+            t("2026-06-01"),
+        ));
+        assert!(txt.starts_with("Rusty ASN.1 validation report\nValidated at: 2026-06-01 00:00:00 UTC\nPurpose: TLS server\nHostname: api.example.test\n"));
+        assert!(txt.contains(
+            "PASS         Signature: Signed by Rusty Test Issuing CA (ecdsa-with-SHA384).\n"
+        ));
+    }
+}

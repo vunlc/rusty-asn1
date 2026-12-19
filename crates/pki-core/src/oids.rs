@@ -73,6 +73,7 @@ pub const NETSCAPE_CA_POLICY_URL: O = o("2.16.840.1.113730.1.8");
 pub const NETSCAPE_SSL_SERVER_NAME: O = o("2.16.840.1.113730.1.12");
 pub const NETSCAPE_COMMENT: O = o("2.16.840.1.113730.1.13");
 pub const PRIVATE_KEY_USAGE_PERIOD: O = o("2.5.29.16");
+pub const SUBJECT_DIRECTORY_ATTRIBUTES: O = o("2.5.29.9");
 pub const CT_PRECERT_SCTS: O = o("1.3.6.1.4.1.11129.2.4.2");
 pub const CT_PRECERT_POISON: O = o("1.3.6.1.4.1.11129.2.4.3");
 pub const OCSP_NO_CHECK: O = o("1.3.6.1.5.5.7.48.1.5");

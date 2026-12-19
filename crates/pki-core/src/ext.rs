@@ -941,7 +941,7 @@ fn policy_text(o: &ObjectIdentifier) -> String {
     }
 }
 
-fn eku_text(o: &ObjectIdentifier) -> String {
+pub(crate) fn eku_text(o: &ObjectIdentifier) -> String {
     let known = [
         (oids::EKU_SERVER_AUTH, "TLS server"),
         (oids::EKU_CLIENT_AUTH, "TLS client"),
@@ -957,7 +957,7 @@ fn eku_text(o: &ObjectIdentifier) -> String {
         .map_or_else(|| o.to_string(), |(_, n)| (*n).to_string())
 }
 
-fn ext_name(oid: &ObjectIdentifier) -> Option<&'static str> {
+pub(crate) fn ext_name(oid: &ObjectIdentifier) -> Option<&'static str> {
     let table: &[(ObjectIdentifier, &str)] = &[
         (oids::BASIC_CONSTRAINTS, "Basic constraints"),
         (oids::KEY_USAGE, "Key usage"),
