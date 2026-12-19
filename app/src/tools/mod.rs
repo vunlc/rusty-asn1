@@ -28,7 +28,7 @@ pub struct ToolsState {
 }
 
 struct InputAnchor {
-    input: (String, Vec<u8>),
+    seq: u64,
     tab: Option<u64>,
     selected: Option<NodePath>,
 }
@@ -36,24 +36,24 @@ struct InputAnchor {
 /// Rule for `app.tool_input` (element bytes handed over by "View hashes"): it is shown until the workbench
 /// selection changes, that is until the active tab or its selected node differs from what they were when
 /// the input was first seen here. Then it is dropped and the Hashes tool follows the selection again.
-/// Called once per frame.
+/// Inputs are told apart by `tool_input_seq`, never by their bytes. Called once per frame.
 pub fn sync_input(app: &mut RustyApp) {
-    let tab = app.active.and_then(|i| app.tabs.get(i));
-    let now = (tab.map(|t| t.uid), tab.and_then(|t| t.selected.clone()));
-    let Some(input) = app.tool_input.clone() else {
+    if app.tool_input.is_none() {
         app.tools.input_anchor = None;
         return;
-    };
+    }
+    let tab = app.active.and_then(|i| app.tabs.get(i));
+    let now = (tab.map(|t| t.uid), tab.and_then(|t| t.selected.clone()));
     match &app.tools.input_anchor {
-        Some(a) if a.input == input => {
-            if (a.tab, a.selected.clone()) != now {
+        Some(a) if a.seq == app.tool_input_seq => {
+            if (a.tab, &a.selected) != (now.0, &now.1) {
                 app.tool_input = None;
                 app.tools.input_anchor = None;
             }
         }
         _ => {
             app.tools.hashes.cache = None;
-            app.tools.input_anchor = Some(InputAnchor { input, tab: now.0, selected: now.1 });
+            app.tools.input_anchor = Some(InputAnchor { seq: app.tool_input_seq, tab: now.0, selected: now.1 });
         }
     }
 }

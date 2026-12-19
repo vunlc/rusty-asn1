@@ -170,7 +170,7 @@ fn hashes_without_a_selection_show_the_empty_state() {
 fn tool_input_is_dropped_when_the_selection_changes() {
     let mut h = harness();
     open(&mut h, "t", &SMALL);
-    h.state_mut().tool_input = Some(("t › INTEGER".into(), vec![0x02, 0x01, 0x01]));
+    h.state_mut().set_tool_input("t › INTEGER".into(), vec![0x02, 0x01, 0x01]);
     tool(&mut h, ToolKind::Hashes);
     h.get_by_label("t › INTEGER");
     h.state_mut().tabs[0].selected = Some(NodePath(vec![0]));
@@ -292,4 +292,67 @@ fn tool_compare_snapshot() {
     open(&mut h, "Test_MultiBytesTag.crt", b);
     tool(&mut h, ToolKind::Compare);
     h.snapshot("tool_compare");
+}
+
+#[test]
+fn hashes_of_an_unparsable_element_show_a_dash_for_the_value() {
+    let mut h = harness();
+    open(&mut h, "t", &SMALL);
+    h.state_mut().set_tool_input("bad".into(), vec![0xFF]);
+    tool(&mut h, ToolKind::Hashes);
+    assert_eq!(h.get_all_by_label("—").count(), 5);
+    assert!(h.query_by_label("Copy SHA-256 value only").is_none());
+    h.get_by_label("Copy SHA-256 whole element");
+}
+
+#[test]
+fn converted_private_key_stays_private_and_out_of_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    tool(&mut h, ToolKind::Converter);
+    {
+        use rusty_asn1::tools::converter::FormatKind;
+        let st = &mut h.state_mut().tools.converter;
+        st.input_kind = FormatKind::Pem;
+        st.output_kind = FormatKind::Hex;
+        st.input = "-----BEGIN PRIVATE KEY-----\nMAMCAQE=\n-----END PRIVATE KEY-----\n".into();
+    }
+    h.get_by_label("Converter input").click();
+    h.get_by_label("Converter input").type_text(" ");
+    h.run();
+    h.get_by_label("Open in workbench").click();
+    h.run();
+    assert!(h.state().tabs[0].holds_private_key());
+    h.state_mut().save_session_now();
+    assert!(rusty_asn1::state::load_session(dir.path()).iter().all(|t| t.unsaved_b64.is_none()));
+}
+
+#[test]
+fn applying_a_type_keeps_a_private_key_private() {
+    let mut h = harness();
+    let (_, key) = rusty_asn1::workbench::open::SAMPLES.iter().find(|(n, _)| *n == "PKCS8_RSA_PRIVATE.pem").unwrap();
+    open(&mut h, "k.pem", key);
+    assert!(h.state().tabs[0].holds_private_key());
+    h.state_mut().tabs[0].selected = Some(NodePath(vec![0]));
+    select_type(&mut h, "Certificate");
+    tool(&mut h, ToolKind::Modules);
+    h.get_by_label("Apply to selection").click();
+    h.run();
+    // Whatever the match did, the tab is still private.
+    assert!(h.state().tabs[0].holds_private_key());
+    // Force a successful apply of a non-key type to a key tab.
+    let app = h.state_mut();
+    let tab = &mut app.tabs[0];
+    tab.pem_labels.clear();
+    tab.input_text.clear();
+    tab.labels = Some(asn1_core::schema::Labels { type_name: "PrivateKeyInfo".into(), fields: Default::default() });
+    assert!(tab.holds_private_key());
+    select_type(&mut h, "AlgorithmIdentifier");
+    h.state_mut().tabs[0].selected = Some(NodePath(vec![0, 1]));
+    h.run();
+    h.get_by_label("Apply to selection").click();
+    h.run();
+    assert!(toast_texts(&h).contains(&"Applied AlgorithmIdentifier".to_owned()));
+    assert_eq!(h.state().tabs[0].labels.as_ref().unwrap().type_name, "AlgorithmIdentifier");
+    assert!(h.state().tabs[0].holds_private_key());
 }

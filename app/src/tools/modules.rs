@@ -138,6 +138,10 @@ fn apply_type(app: &mut RustyApp, type_name: &str) {
     let Some(id) = tab.selected_id() else { return };
     match app.schemas.match_type(type_name, doc.tree(), doc.bytes(), id) {
         Some(labels) => {
+            // A private key stays one, even if the labels that said so are replaced.
+            if tab.holds_private_key() {
+                tab.derived_private = true;
+            }
             tab.labels = Some(labels);
             tab.invalidate_rows();
             app.toast(format!("Applied {type_name}"));

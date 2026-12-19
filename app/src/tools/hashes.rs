@@ -25,19 +25,21 @@ pub(super) struct HashCache {
     key: HashKey,
     title: String,
     /// Per algorithm: (name, whole element, value only).
-    rows: Vec<(&'static str, String, String)>,
+    rows: Vec<(&'static str, String, Option<String>)>,
 }
 
-/// The bytes after the header of the element at the start of `element`.
-fn value_of(element: &[u8]) -> Vec<u8> {
+/// The bytes after the header of the element at the start of `element`; `None` if it can't be parsed.
+fn value_of(element: &[u8]) -> Option<Vec<u8>> {
     Document::from_bytes(element.to_vec())
         .ok()
         .and_then(|doc| doc.tree().roots.first().map(|&r| doc.content_bytes(r).to_vec()))
-        .unwrap_or_default()
 }
 
+/// A key, a title, the whole element and (if it can be found) its value.
+type Source = (HashKey, String, Vec<u8>, Option<Vec<u8>>);
+
 /// The element to hash: its title, whole bytes and value bytes, with the key they were taken under.
-fn source(app: &RustyApp) -> Option<(HashKey, String, Vec<u8>, Vec<u8>)> {
+fn source(app: &RustyApp) -> Option<Source> {
     if let Some((title, bytes)) = &app.tool_input {
         let key = HashKey { uid: 0, generation: 0, path: None, title: title.clone() };
         return Some((key, title.clone(), bytes.clone(), value_of(bytes)));
@@ -47,7 +49,7 @@ fn source(app: &RustyApp) -> Option<(HashKey, String, Vec<u8>, Vec<u8>)> {
     let id = tab.selected_id()?;
     let title = format!("{} › {}", tab.name, doc.tree().node(id).tag.display_name());
     let key = HashKey { uid: tab.uid, generation: tab.doc_generation, path: tab.selected.clone(), title: String::new() };
-    Some((key, title, doc.element_bytes(id).to_vec(), doc.content_bytes(id).to_vec()))
+    Some((key, title, doc.element_bytes(id).to_vec(), Some(doc.content_bytes(id).to_vec())))
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut HashesState) {
@@ -63,7 +65,7 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut HashesState) {
             empty_state(ui, "Select an element in the workbench to see its hashes.");
             return;
         };
-        let rows = HashAlg::ALL.iter().map(|&a| (a.name(), digest_hex(a, &whole), digest_hex(a, &value))).collect();
+        let rows = HashAlg::ALL.iter().map(|&a| (a.name(), digest_hex(a, &whole), value.as_ref().map(|v| digest_hex(a, v)))).collect();
         st.cache = Some(HashCache { key, title, rows });
     }
     let Some(cache) = &st.cache else { return };
@@ -78,13 +80,21 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut HashesState) {
         ui.end_row();
         for (name, whole, value) in &cache.rows {
             ui.label(*name);
-            for (which, hex) in [("whole element", whole), ("value only", value)] {
+            for (which, hex) in [("whole element", Some(whole)), ("value only", value.as_ref())] {
                 ui.horizontal(|ui| {
                     ui.set_max_width(cell_width);
-                    if copy_icon(ui, &format!("Copy {name} {which}")) {
-                        copied = Some(hex.clone());
+                    match hex {
+                        Some(hex) => {
+                            if copy_icon(ui, &format!("Copy {name} {which}")) {
+                                copied = Some(hex.clone());
+                            }
+                            ui.add(Label::new(RichText::new(hex).monospace().size(12.0)).wrap());
+                        }
+                        None => {
+                            ui.label("—")
+                                .on_hover_text("This element couldn't be parsed, so its value can't be hashed.");
+                        }
                     }
-                    ui.add(Label::new(RichText::new(hex).monospace().size(12.0)).wrap());
                 });
             }
             ui.end_row();

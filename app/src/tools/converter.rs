@@ -210,6 +210,22 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut ConverterState) {
         app.toast("Copied");
     }
     if open {
-        app.open_bytes("Converted".into(), st.result.bytes.clone(), None);
+        open_converted(app, st);
     }
+}
+
+/// Open the decoded bytes as a new tab. Key material stays marked as private, so it never reaches the session file.
+fn open_converted(app: &mut RustyApp, st: &ConverterState) {
+    let pem_labels = asn1_core::input::decode_input(st.input.as_bytes()).map(|d| d.pem_labels).unwrap_or_default();
+    let private = st.input.contains("PRIVATE KEY")
+        || pem_labels.iter().any(|l| l.contains("PRIVATE KEY"))
+        || (st.output_kind == FormatKind::Pem && st.label.contains("PRIVATE KEY"));
+    app.open_bytes("Converted".into(), st.result.bytes.clone(), None);
+    if let Some(tab) = app.tabs.last_mut() {
+        tab.derived_private |= private;
+        if st.input_kind == FormatKind::Pem && tab.doc.is_some() {
+            tab.pem_labels = pem_labels;
+        }
+    }
+    app.mark_session_changed();
 }

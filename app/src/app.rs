@@ -73,6 +73,8 @@ pub struct RustyApp {
     pub clipboard_private: bool,
     /// Input for a tool opened from the workbench: a title and the bytes (View hashes).
     pub tool_input: Option<(String, Vec<u8>)>,
+    /// Bumped by `set_tool_input`, so the tools can tell a new input apart without comparing bytes.
+    pub tool_input_seq: u64,
     /// What the tools remember between frames.
     pub tools: crate::tools::ToolsState,
     /// The open Save As dialog.
@@ -157,6 +159,7 @@ impl RustyApp {
             clipboard: None,
             clipboard_private: false,
             tool_input: None,
+            tool_input_seq: 0,
             tools: Default::default(),
             save_dialog: None,
             close_prompt: None,
@@ -204,6 +207,12 @@ impl RustyApp {
         if !self.tabs.is_empty() {
             self.active = Some(0);
         }
+    }
+
+    /// Hand element bytes to the tools (View hashes).
+    pub fn set_tool_input(&mut self, title: String, bytes: Vec<u8>) {
+        self.tool_input = Some((title, bytes));
+        self.tool_input_seq += 1;
     }
 
     /// Add a toast; it is shown for a few seconds at the bottom right.

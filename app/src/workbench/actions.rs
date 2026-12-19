@@ -343,7 +343,7 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
         }
         NodeAction::ViewHashes(path) => {
             if let Some((bytes, title, _)) = element(app, index, &path) {
-                app.tool_input = Some((title, bytes));
+                app.set_tool_input(title, bytes);
                 app.screen = Screen::Tool(ToolKind::Hashes);
             }
         }
