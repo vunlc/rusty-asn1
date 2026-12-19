@@ -514,3 +514,56 @@ fn same_size_edit_refreshes_rows() {
     assert_ne!(rows.len(), before);
     assert_eq!(rows, vec![0]);
 }
+
+#[test]
+fn clicking_tree_row_updates_status() {
+    let mut h = harness();
+    h.run();
+    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x2A], None);
+    h.run();
+    h.get_by_label("INTEGER").click();
+    h.run();
+    h.get_by_label_contains("offset 0x2 · header 2 · content 1 · depth 1");
+}
+
+#[test]
+fn clicking_hex_byte_selects_node_and_reveals_it() {
+    let mut h = harness();
+    ensure_dark(&mut h, false);
+    let bytes = std::fs::read("../assets/samples/X509.cer").unwrap();
+    h.state_mut().open_bytes("X509.cer".into(), bytes, None);
+    h.run();
+    h.state_mut().tabs[0].expanded.clear();
+    h.state_mut().tabs[0].invalidate_rows();
+    h.run();
+    // The first row of the hex view; the byte at offset 9 is the version INTEGER's tag.
+    let pos = egui::pos2(958.0, 58.0);
+    h.hover_at(pos);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+    }
+    h.get_by_label_contains("offset 0x9 · header 2");
+    let tab = &mut h.state_mut().tabs[0];
+    assert!(tab.visible_rows().len() > 1, "ancestors should be expanded");
+    assert!(tab.selected_id().is_some());
+}
+
+#[test]
+fn hex_selection_snapshot() {
+    let mut h = harness();
+    ensure_dark(&mut h, false);
+    let bytes = std::fs::read("../assets/samples/X509.cer").unwrap();
+    h.state_mut().open_bytes("X509.cer".into(), bytes, None);
+    h.state_mut().tabs[0].select(3);
+    h.run();
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+    h.snapshot("hex_selection");
+}

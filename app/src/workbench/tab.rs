@@ -38,6 +38,10 @@ pub struct DocTab {
     pub(crate) pending_scroll: Option<f32>,
     /// Scroll the selected row into view on the next frame.
     pub(crate) scroll_to_selected: bool,
+    /// The selection the hex view last scrolled to, so it only scrolls when the selection changes.
+    pub(crate) hex_scrolled: Option<NodePath>,
+    /// A scroll offset the hex view applies on its next frame.
+    pub(crate) hex_pending_scroll: Option<f32>,
     /// The query `search_hits` was computed for.
     pub(crate) search_for: String,
     /// Bumped by `doc_changed`; part of the rows cache key.
@@ -75,6 +79,8 @@ impl DocTab {
             rows_cache: None,
             pending_scroll: None,
             scroll_to_selected: false,
+            hex_scrolled: None,
+            hex_pending_scroll: None,
             search_for: String::new(),
             doc_generation: 0,
             expansion_generation: 0,

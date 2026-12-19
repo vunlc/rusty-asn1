@@ -2,7 +2,7 @@
 
 use crate::app::{RustyApp, Screen, TOAST_SECONDS, ToolKind};
 use crate::theme::ThemePref;
-use crate::workbench::open;
+use crate::workbench::{hex_view, open};
 use crate::workbench::tree_view::{self, ViewCtx};
 use crate::workbench::TabView;
 use crate::{fonts, icons};
@@ -180,10 +180,24 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
     }
 }
 
-/// Content is filled in by the hex view task.
-fn status_bar(_app: &mut RustyApp, ui: &mut Ui) {
-    ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+/// The selection and size of the active document.
+fn status_bar(app: &mut RustyApp, ui: &mut Ui) {
+    let text = match app.active.and_then(|i| app.tabs.get(i)) {
+        Some(tab) if app.screen == Screen::Workbench && tab.doc.is_some() => Some(hex_view::status_text(tab)),
+        _ => None,
+    };
+    match text {
+        Some(text) => {
+            ui.label(text);
+        }
+        None => {
+            ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+        }
+    }
 }
+
+/// The area under the hex view. Filled in by the details view.
+fn details_pane(_ui: &mut Ui, _tab: &mut crate::workbench::DocTab) {}
 
 fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
@@ -215,12 +229,24 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
     match tab.view {
         TabView::Tree => {
             let ctx = ViewCtx { oids: &app.oids, toggles: &app.settings.view, tab_id: index };
-            let out = tree_view::show_tree(ui, tab, &ctx);
+            let mut out = None;
+            let mut hex_selected = false;
+            egui::Panel::left("tree_pane").resizable(true).default_size(440.0).size_range(260.0..=1000.0).show(ui, |ui| {
+                out = Some(tree_view::show_tree(ui, tab, &ctx));
+            });
+            egui::Panel::bottom("details_pane").resizable(true).default_size(180.0).size_range(40.0..=600.0).show(ui, |ui| {
+                ui.set_min_height(ui.available_height());
+                details_pane(ui, tab);
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.push_id(index, |ui| hex_selected = hex_view::show_hex(ui, tab));
+            });
+            let out = out.unwrap_or_default();
             if let Some(toggles) = out.toggles {
                 app.settings.view = toggles;
                 app.save_settings();
             }
-            if out.selection_changed {
+            if out.selection_changed || hex_selected {
                 app.mark_session_changed();
             }
         }

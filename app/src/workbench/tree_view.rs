@@ -175,7 +175,7 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
     let big = tab.doc.as_ref().is_some_and(|d| d.tree().count() > EXPAND_ALL_LIMIT);
     ui.horizontal(|ui| {
         ui.add(icon(icons::ui(&egui_ctx, "search"), 16.0));
-        let field = ui.add(TextEdit::singleline(&mut tab.search).hint_text("Search").desired_width(220.0));
+        let field = ui.add(TextEdit::singleline(&mut tab.search).hint_text("Search").desired_width((ui.available_width() - 230.0).clamp(90.0, 220.0)));
         let live = tab.doc.as_ref().is_some_and(|d| d.tree().count() <= LIVE_SEARCH_LIMIT);
         if field.changed() {
             if live || tab.search.is_empty() {
@@ -204,14 +204,14 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             view_menu(ui, ctx, out);
-            let collapse = Button::image_and_text(icon(icons::ui(&egui_ctx, "collapse-all"), 16.0), "Collapse all");
-            if ui.add(collapse).clicked() {
+            let collapse = Button::image(icon(icons::ui(&egui_ctx, "collapse-all"), 16.0).alt_text("Collapse all"));
+            if ui.add(collapse).on_hover_text("Collapse all").clicked() {
                 tab.expanded.clear();
                 tab.invalidate_rows();
             }
-            let expand = Button::image_and_text(icon(icons::ui(&egui_ctx, "expand-all"), 16.0), "Expand all");
+            let expand = Button::image(icon(icons::ui(&egui_ctx, "expand-all"), 16.0).alt_text("Expand all"));
             let response = ui.add_enabled(!big, expand);
-            if response.on_disabled_hover_text("Too many elements to expand at once").clicked()
+            if response.on_hover_text("Expand all").on_disabled_hover_text("Too many elements to expand at once").clicked()
                 && let Some(doc) = &tab.doc
             {
                 tab.expanded = expand_all(doc.tree());
