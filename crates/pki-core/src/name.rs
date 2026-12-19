@@ -125,6 +125,13 @@ fn escape_value(s: &str) -> String {
     out
 }
 
+/// An attribute value whose string type is unknown or whose bytes don't decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecodableValue {
+    pub tag: u8,
+    pub value: Vec<u8>,
+}
+
 /// A relative distinguished name: one or more attributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rdn(pub Vec<Atv>);
@@ -264,12 +271,20 @@ impl Name {
             .and_then(Atv::text)
     }
 
-    pub fn email_addresses(&self) -> Vec<String> {
+    /// Every PKCS#9 emailAddress value, in order. A value that can't be decoded
+    /// is returned as `Err`, never dropped: name-constraint checks must treat an
+    /// undecodable value as a violation.
+    pub fn email_addresses(&self) -> Vec<Result<String, UndecodableValue>> {
         self.rdns
             .iter()
             .flat_map(|r| &r.0)
             .filter(|a| a.oid == oids::AT_EMAIL_ADDRESS)
-            .filter_map(Atv::text)
+            .map(|a| {
+                a.text().ok_or_else(|| UndecodableValue {
+                    tag: a.tag,
+                    value: a.value.clone(),
+                })
+            })
             .collect()
     }
 
@@ -326,6 +341,7 @@ mod tests {
     const CN: &str = "2.5.4.3";
     const O: &str = "2.5.4.10";
     const C: &str = "2.5.4.6";
+    const EMAIL: &str = "1.2.840.113549.1.9.1";
 
     fn n(rdns: &[&[(&str, u8, &str)]]) -> Name {
         Name::from_der(&encode_for_test(rdns)).unwrap()
@@ -442,7 +458,36 @@ mod tests {
             &[(CN, 12, "x")],
         ]);
         assert_eq!(name.common_name().as_deref(), Some("x"));
-        assert_eq!(name.email_addresses(), vec!["a@example.com".to_string()]);
+        assert_eq!(
+            name.email_addresses(),
+            vec![Ok("a@example.com".to_string())]
+        );
+    }
+
+    #[test]
+    fn undecodable_email_is_reported_not_dropped() {
+        let name = n(&[
+            &[(EMAIL, 4, "raw")],
+            &[(EMAIL, 22, "a@example.com")],
+            &[(EMAIL, 30, "ok@example.com")],
+        ]);
+        let got = name.email_addresses();
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            got[0],
+            Err(UndecodableValue {
+                tag: 4,
+                value: b"raw".to_vec()
+            })
+        );
+        assert_eq!(got[1], Ok("a@example.com".to_string()));
+        assert_eq!(got[2], Ok("ok@example.com".to_string()));
+        let bad = Atv {
+            oid: oids::AT_EMAIL_ADDRESS,
+            tag: 30,
+            value: vec![1],
+        };
+        assert!(bad.text().is_none());
     }
 
     #[test]
