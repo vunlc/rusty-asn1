@@ -18,6 +18,7 @@ const TOO_LARGE: &str =
 /// Note that the user typed: restart the debounce, and stop preserving a session entry that couldn't be restored.
 pub(crate) fn text_edited(tab: &mut DocTab, now: f64) {
     tab.input_edited_at = Some(now);
+    tab.input_unapplied = true;
     tab.restore_failed = None;
 }
 
@@ -27,6 +28,7 @@ pub(crate) fn text_edited(tab: &mut DocTab, now: f64) {
 pub fn apply_input(tab: &mut DocTab, schemas: &SchemaSet) -> bool {
     if tab.input_text.trim().is_empty() {
         tab.input_error = None;
+        tab.input_unapplied = false;
         return false;
     }
     let parsed = decode_text(&tab.input_text)
@@ -43,7 +45,7 @@ pub fn apply_input(tab: &mut DocTab, schemas: &SchemaSet) -> bool {
             return false;
         }
     };
-    let was_dirty = tab.is_dirty();
+    let was_dirty = tab.doc_is_dirty();
     let changed = tab
         .doc
         .as_ref()
@@ -58,6 +60,7 @@ pub fn apply_input(tab: &mut DocTab, schemas: &SchemaSet) -> bool {
     tab.doc = Some(doc);
     tab.dirty_outside_history = if changed { true } else { was_dirty };
     tab.input_error = None;
+    tab.input_unapplied = false;
     tab.doc_changed();
     if first {
         tab.expand_default();

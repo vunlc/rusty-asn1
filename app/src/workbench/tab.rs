@@ -37,6 +37,9 @@ pub struct DocTab {
     /// The tab holds unsaved changes that the document's undo history doesn't know about: bytes restored from
     /// the session at startup, or text re-parsed in the input view. Cleared when the tab is saved.
     pub dirty_outside_history: bool,
+    /// The input text was edited and has not parsed since: with `input_error`, it holds changes the document
+    /// doesn't.
+    pub(crate) input_unapplied: bool,
     /// When the input text was last edited (seconds, egui time); `Some` while a re-parse is pending.
     pub(crate) input_edited_at: Option<f64>,
     /// The `doc_generation` the input text was last generated from or parsed into.
@@ -130,6 +133,7 @@ impl DocTab {
             format: InputFormat::Der,
             pem_labels: Vec::new(),
             dirty_outside_history: false,
+            input_unapplied: false,
             input_edited_at: None,
             input_generation: None,
             focus_input: false,
@@ -422,7 +426,19 @@ impl DocTab {
                 .is_some_and(|l| TYPES.contains(&l.type_name.as_str()))
     }
 
+    /// Unsaved changes: in the document, or text typed in the input view that doesn't parse.
     pub fn is_dirty(&self) -> bool {
+        self.doc_is_dirty() || self.has_unapplied_input()
+    }
+
+    /// The document holds changes that are not in its file.
+    pub fn doc_is_dirty(&self) -> bool {
         self.dirty_outside_history || self.doc.as_ref().is_some_and(|d| d.is_dirty())
+    }
+
+    /// The input text was edited and doesn't parse, so the document lacks what it says. Text whose re-parse is
+    /// still pending counts once it has been parsed (`input_panel::reparse`).
+    pub fn has_unapplied_input(&self) -> bool {
+        self.input_unapplied && self.input_error.is_some()
     }
 }

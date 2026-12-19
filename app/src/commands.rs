@@ -202,6 +202,8 @@ fn paste_text(app: &mut RustyApp) {
     app.new_pasted_tab();
     if let Some(tab) = app.active.and_then(|i| app.tabs.get_mut(i)) {
         tab.input_text = text;
+        // Pasted text that doesn't parse is unsaved work, like typed text.
+        tab.input_unapplied = true;
         input_panel::apply_input(tab, &app.schemas);
     }
     app.mark_session_changed();

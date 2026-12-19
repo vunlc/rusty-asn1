@@ -18,6 +18,9 @@ use asn1_core::tree::{NodeId, NodePath};
 use egui::{Button, Key, RichText, TextEdit};
 use std::path::Path;
 
+/// Why Save refuses while the input view shows text that doesn't parse.
+const INPUT_HAS_ERROR: &str = "The input text has an error. Fix it or undo it before saving.";
+
 /// Where an inserted or pasted element goes, relative to the target element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -467,6 +470,10 @@ pub fn save(app: &mut RustyApp, index: usize, save_as: bool, close_after: bool) 
     if tab.input_edited_at.is_some() {
         input_panel::reparse(tab, &app.schemas);
     }
+    if tab.has_unapplied_input() {
+        app.toast(INPUT_HAS_ERROR);
+        return;
+    }
     if tab.doc.is_none() {
         app.toast("There is nothing to save yet: the input text isn't valid ASN.1.");
         return;
@@ -515,6 +522,10 @@ pub fn write_tab(app: &mut RustyApp, index: usize, path: &Path, format: SaveForm
     let Some(tab) = app.tabs.get_mut(index) else {
         return false;
     };
+    if tab.has_unapplied_input() {
+        app.toast(INPUT_HAS_ERROR);
+        return false;
+    }
     match save_tab(tab, path, format) {
         Ok(()) => {
             let (name, saved) = (tab.name.clone(), tab.path.clone());
@@ -541,6 +552,11 @@ pub fn write_tab(app: &mut RustyApp, index: usize, path: &Path, format: SaveForm
 pub fn request_close(app: &mut RustyApp, index: usize) {
     if app.modal_open() {
         return;
+    }
+    if let Some(tab) = app.tabs.get_mut(index)
+        && tab.input_edited_at.is_some()
+    {
+        input_panel::reparse(tab, &app.schemas);
     }
     match app.tabs.get(index) {
         Some(tab) if tab.is_dirty() => app.close_prompt = Some(tab.uid),
@@ -1079,6 +1095,73 @@ mod tests {
         assert_eq!(original_format(&app.tabs[1]), None);
         handle(&mut app, 1, NodeAction::Save, &ctx);
         assert!(app.save_dialog.is_some());
+    }
+
+    const BAD_TEXT: &str = "30 03 02 01 zz";
+    const INPUT_ERROR: &str = "The input text has an error. Fix it or undo it before saving.";
+
+    #[test]
+    fn unparseable_input_text_asks_before_closing() {
+        let (mut app, _ctx, dir) = app();
+        let path = dir.path().join("x.der");
+        std::fs::write(&path, GOOD).unwrap();
+        app.open_path(&path);
+        type_input(&mut app, 1, BAD_TEXT);
+        assert!(app.tabs[1].input_error.is_some());
+        assert!(app.tabs[1].is_dirty());
+        request_close(&mut app, 1);
+        assert_eq!(app.close_prompt, Some(app.tabs[1].uid));
+        // Typed but not yet parsed: closing parses it first.
+        app.close_prompt = None;
+        app.new_input_tab();
+        app.tabs[2].input_text = BAD_TEXT.into();
+        input_panel::text_edited(&mut app.tabs[2], 0.0);
+        request_close(&mut app, 2);
+        assert_eq!(app.close_prompt, Some(app.tabs[2].uid));
+    }
+
+    #[test]
+    fn unparseable_input_text_is_never_saved() {
+        let (mut app, ctx, dir) = app();
+        let path = dir.path().join("x.der");
+        std::fs::write(&path, GOOD).unwrap();
+        app.open_path(&path);
+        // Clean tab with a file: Save must not silently do nothing.
+        type_input(&mut app, 1, BAD_TEXT);
+        handle(&mut app, 1, NodeAction::Save, &ctx);
+        assert_eq!(app.toasts.last().unwrap().text, INPUT_ERROR);
+        assert!(app.save_dialog.is_none());
+        // Dirty tab: the last good document is not written while the text shows an error.
+        type_input(&mut app, 1, "30 03 02 01 05");
+        type_input(&mut app, 1, BAD_TEXT);
+        handle(&mut app, 1, NodeAction::Save, &ctx);
+        assert_eq!(app.toasts.last().unwrap().text, INPUT_ERROR);
+        handle(&mut app, 1, NodeAction::SaveAs, &ctx);
+        assert_eq!(app.toasts.last().unwrap().text, INPUT_ERROR);
+        assert!(app.save_dialog.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), GOOD);
+        assert!(!app.toasts.iter().any(|t| t.text.starts_with("Saved")));
+    }
+
+    #[test]
+    fn unparseable_input_text_survives_a_restart() {
+        let (mut app, ctx, dir) = app();
+        let path = dir.path().join("x.der");
+        std::fs::write(&path, GOOD).unwrap();
+        app.open_path(&path);
+        type_input(&mut app, 1, BAD_TEXT);
+        app.save_session_now();
+        let stored = crate::state::load_session(dir.path());
+        let entry = stored.iter().find(|t| t.name == "x.der").unwrap();
+        assert_eq!(entry.unsaved_text.as_deref(), Some(BAD_TEXT));
+        assert_eq!(entry.unsaved_b64, None, "the document itself is unchanged");
+        let again = RustyApp::new_for_test(&ctx, dir.path().to_path_buf());
+        let tab = again.tabs.iter().find(|t| t.name == "x.der").unwrap();
+        assert_eq!(tab.input_text, BAD_TEXT);
+        assert!(tab.input_error.is_some());
+        assert!(tab.is_dirty());
+        assert_eq!(tab.view, super::super::TabView::Input);
+        assert_eq!(tab.doc.as_ref().unwrap().bytes(), &GOOD);
     }
 
     #[test]

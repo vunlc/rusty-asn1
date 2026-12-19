@@ -230,6 +230,10 @@ impl RustyApp {
                     }
                     Err(reason) => failed_tab(&st, &reason),
                 }
+            } else if st.unsaved_text.is_some() {
+                let mut tab = DocTab::new_input(st.name.clone());
+                tab.path = st.path.clone();
+                tab
             } else {
                 let location = st
                     .path
@@ -242,6 +246,15 @@ impl RustyApp {
                 ));
                 continue;
             };
+            if let Some(text) = &st.unsaved_text
+                && tab.restore_failed.is_none()
+            {
+                // Parsing again brings back the error the text was saved with.
+                tab.input_text = text.clone();
+                tab.input_unapplied = true;
+                tab.view = crate::workbench::TabView::Input;
+                crate::workbench::input_panel::apply_input(&mut tab, &self.schemas);
+            }
             tab.selected = selected.filter(|p| {
                 tab.doc
                     .as_ref()
@@ -300,6 +313,7 @@ impl RustyApp {
                 }
                 let selected = tab.selected.as_ref().map(|p| p.0.clone());
                 let unsaved = tab.path.is_none() || tab.is_dirty();
+                let doc_unsaved = tab.path.is_none() || tab.doc_is_dirty();
                 if tab.holds_private_key() {
                     // Private keys never go into the session file: keep only a clean, saved file's path.
                     if unsaved {
@@ -312,23 +326,26 @@ impl RustyApp {
                         ..Default::default()
                     });
                 }
-                let bytes = match &tab.doc {
-                    Some(doc) => Some(doc.bytes().to_vec()),
-                    None if tab.input_text.is_empty() => None,
-                    None => Some(tab.input_text.clone().into_bytes()),
-                };
                 let mut stored = state::SessionTab {
                     name: tab.name.clone(),
                     path: tab.path.clone(),
                     selected,
                     ..Default::default()
                 };
-                if unsaved {
-                    stored.unsaved_b64 = Some(Base64::encode_string(&bytes?));
+                if let Some(doc) = tab.doc.as_ref().filter(|_| doc_unsaved) {
+                    stored.unsaved_b64 = Some(Base64::encode_string(doc.bytes()));
                     stored.format = Some(tab.format.into());
                     stored.pem_labels = tab.pem_labels.clone();
                 }
-                Some(stored)
+                // Text the document doesn't hold: typed and not parsing, or all an untitled tab has.
+                let text_only = tab.doc.is_none() && tab.path.is_none();
+                if !tab.input_text.is_empty() && (tab.has_unapplied_input() || text_only) {
+                    stored.unsaved_text = Some(tab.input_text.clone());
+                }
+                let restorable = stored.path.is_some()
+                    || stored.unsaved_b64.is_some()
+                    || stored.unsaved_text.is_some();
+                restorable.then_some(stored)
             })
             .collect()
     }

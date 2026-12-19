@@ -19,6 +19,9 @@ pub struct SessionTab {
     /// The PEM labels the document was read with, stored with unsaved bytes.
     #[serde(default)]
     pub pem_labels: Vec<String>,
+    /// Text typed in the input view that doesn't parse, so isn't in the document yet.
+    #[serde(default)]
+    pub unsaved_text: Option<String>,
 }
 
 /// `InputFormat` as stored in the session file.
@@ -80,6 +83,7 @@ mod tests {
             selected: Some(vec![0, 0]),
             format: Some(StoredFormat::Pem),
             pem_labels: vec!["CERTIFICATE".into()],
+            unsaved_text: Some("30 zz".into()),
         }];
         save_session(d.path(), &tabs).unwrap();
         assert_eq!(load_session(d.path()), tabs);
