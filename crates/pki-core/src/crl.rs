@@ -298,7 +298,7 @@ pub(crate) fn crl_number_text(value: &[u8]) -> String {
 }
 
 /// Decimal form of a big-endian unsigned integer of any length.
-pub(crate) fn bytes_to_decimal(bytes: &[u8]) -> String {
+fn bytes_to_decimal(bytes: &[u8]) -> String {
     let mut digits: Vec<u8> = vec![0];
     for &b in bytes {
         let mut carry = u32::from(b);

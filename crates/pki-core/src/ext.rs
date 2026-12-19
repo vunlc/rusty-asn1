@@ -184,20 +184,9 @@ fn single(value: &[u8], tag: u8) -> Result<Tlv<'_>, ParseError> {
     Ok(t)
 }
 
-/// A non-negative INTEGER content (also for implicitly tagged integers).
-fn uint(value: &[u8]) -> Result<u32, ParseError> {
-    let v = match value {
-        [] => return Err(err("an INTEGER is empty")),
-        [first, ..] if first & 0x80 != 0 => {
-            return Err(err("an INTEGER is negative where it must not be"));
-        }
-        [0, rest @ ..] if !rest.is_empty() => rest,
-        v => v,
-    };
-    if v.len() > 4 {
-        return Err(err("an INTEGER is too large"));
-    }
-    Ok(v.iter().fold(0u32, |a, &b| (a << 8) | u32::from(b)))
+/// An implicitly tagged INTEGER that fits in a `u32`.
+fn implicit_u32(t: &Tlv) -> Result<u32, ParseError> {
+    der_util::integer_u32(&Tlv { tag: 0x02, ..*t })
 }
 
 fn ia5(value: &[u8]) -> Result<String, ParseError> {
@@ -386,13 +375,12 @@ fn subtrees(
         let mut s = DerReader::sub(&st);
         let base = general_name(&s.read()?, &[8, 32])?;
         if let Some(min) = s.read_optional(0x80)? {
-            uint(min.value)?;
-            if min.value.iter().any(|&b| b != 0) {
+            if implicit_u32(&min)? != 0 {
                 *has_min_max = true;
             }
         }
         if let Some(max) = s.read_optional(0x81)? {
-            uint(max.value)?;
+            implicit_u32(&max)?;
             *has_min_max = true;
         }
         s.expect_end()?;
@@ -444,7 +432,7 @@ fn notice_ref(tlv: &Tlv) -> Option<String> {
         if i.value.is_empty() || i.value[0] & 0x80 != 0 {
             return None;
         }
-        shown.push(crate::crl::bytes_to_decimal(i.value));
+        shown.push(crate::crl::crl_number_text(i.value));
     }
     let org = sanitize_text(&org);
     Some(if shown.is_empty() {
@@ -1124,8 +1112,14 @@ fn summarize(ext: &Extension) -> Result<(String, Rows), ParseError> {
     } else if *oid == oids::POLICY_CONSTRAINTS {
         let seq = single(v, 0x30)?;
         let mut r = DerReader::sub(&seq);
-        let require = r.read_optional(0x80)?.map(|t| uint(t.value)).transpose()?;
-        let inhibit = r.read_optional(0x81)?.map(|t| uint(t.value)).transpose()?;
+        let require = r
+            .read_optional(0x80)?
+            .map(|t| implicit_u32(&t))
+            .transpose()?;
+        let inhibit = r
+            .read_optional(0x81)?
+            .map(|t| implicit_u32(&t))
+            .transpose()?;
         r.expect_end()?;
         let mut parts = Vec::new();
         let mut rows = Rows::new();
@@ -1612,6 +1606,21 @@ mod tests {
         let d = describe(&ext(oids::CERTIFICATE_POLICIES, false, v));
         assert_eq!(d.summary, "2.16.840.1.114412.1.1, anyPolicy");
         assert!(d.error.is_none());
+    }
+
+    #[test]
+    fn huge_notice_numbers_are_not_converted_to_decimal() {
+        let big = tlv(0x02, &[0x7f; 5000]);
+        let nr = tlv(0x30, &[tlv(0x0c, b"Org"), tlv(0x30, &big)].concat());
+        let unotice = tlv(
+            0x30,
+            &[oid_tlv("1.3.6.1.5.5.7.2.2"), tlv(0x30, &nr)].concat(),
+        );
+        let pol = tlv(0x30, &[oid_tlv("1.2.3"), tlv(0x30, &unotice)].concat());
+        let start = std::time::Instant::now();
+        let pols = decode_policies(&tlv(0x30, &pol)).unwrap();
+        assert!(pols[0].qualifiers[0].starts_with("Notice: Org, notice 7F:7F:"));
+        assert!(start.elapsed().as_millis() < 500);
     }
 
     #[test]
