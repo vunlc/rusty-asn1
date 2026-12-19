@@ -1027,6 +1027,73 @@ mod tests {
         assert!(app.save_dialog.is_some());
     }
 
+    /// Replace a tab's input text as if typed, and re-parse it.
+    fn type_input(app: &mut RustyApp, index: usize, text: &str) {
+        let tab = &mut app.tabs[index];
+        tab.input_text = text.into();
+        input_panel::text_edited(tab, 0.0);
+        input_panel::reparse(tab, &app.schemas);
+    }
+
+    #[test]
+    fn editing_a_der_file_as_hex_still_saves_der() {
+        let (mut app, ctx, dir) = app();
+        let path = dir.path().join("x.der");
+        std::fs::write(&path, GOOD).unwrap();
+        app.open_path(&path);
+        input_panel::sync_input_text(&mut app.tabs[1]);
+        assert_eq!(app.tabs[1].input_text, "30 03 02 01 01");
+        type_input(&mut app, 1, "30 03 02 01 05");
+        assert!(app.tabs[1].is_dirty());
+        handle(&mut app, 1, NodeAction::Save, &ctx);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0x30, 3, 2, 1, 5]);
+    }
+
+    #[test]
+    fn editing_a_pem_chain_as_text_keeps_its_blocks() {
+        let (mut app, ctx, dir) = app();
+        let pem = "-----BEGIN A-----\nMAMCAQE=\n-----END A-----\n-----BEGIN B-----\nMAMCAQI=\n-----END B-----\n";
+        let path = dir.path().join("chain.pem");
+        std::fs::write(&path, pem).unwrap();
+        app.open_path(&path);
+        input_panel::sync_input_text(&mut app.tabs[1]);
+        assert_eq!(app.tabs[1].input_text, pem, "the text shows every block");
+        // A whitespace-only edit changes nothing.
+        type_input(&mut app, 1, &format!("{pem}\n"));
+        assert!(!app.tabs[1].is_dirty());
+        assert_eq!(app.tabs[1].pem_labels, vec!["A".to_owned(), "B".to_owned()]);
+        // A real edit in the text saves as two blocks with the original labels.
+        type_input(&mut app, 1, &pem.replace("MAMCAQI=", "MAMCAQU="));
+        assert!(app.tabs[1].is_dirty());
+        handle(&mut app, 1, NodeAction::Save, &ctx);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            pem.replace("MAMCAQI=", "MAMCAQU=")
+        );
+        // Text that no longer lines up with the labels makes Save ask.
+        type_input(
+            &mut app,
+            1,
+            "-----BEGIN A-----\nMAMCAQE=\n-----END A-----\n",
+        );
+        assert_eq!(original_format(&app.tabs[1]), None);
+        handle(&mut app, 1, NodeAction::Save, &ctx);
+        assert!(app.save_dialog.is_some());
+    }
+
+    #[test]
+    fn untitled_text_adopts_the_typed_format() {
+        let (mut app, _ctx, _dir) = app();
+        app.new_input_tab();
+        type_input(
+            &mut app,
+            1,
+            "-----BEGIN THING-----\nMAMCAQE=\n-----END THING-----\n",
+        );
+        assert_eq!(app.tabs[1].format, InputFormat::Pem);
+        assert_eq!(app.tabs[1].pem_labels, vec!["THING".to_owned()]);
+    }
+
     #[test]
     fn failed_cut_keeps_the_clipboard() {
         let (mut app, ctx, _dir) = app();

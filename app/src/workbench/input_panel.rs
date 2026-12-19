@@ -1,7 +1,7 @@
 //! The input-text view: edit PEM, Base64 or hex and watch the structure follow.
 
 use super::tab::LoadFailure;
-use super::{DocTab, TabView};
+use super::{DocTab, TabView, save};
 use asn1_core::convert::{BinaryFormat, encode_as};
 use asn1_core::document::Document;
 use asn1_core::input::{InputFormat, decode_text};
@@ -49,9 +49,13 @@ pub fn apply_input(tab: &mut DocTab, schemas: &SchemaSet) -> bool {
         .as_ref()
         .is_some_and(|old| old.bytes() != doc.bytes());
     let first = tab.doc.is_none();
+    // The format Save writes belongs to the file: text typed for a file's document changes its bytes only.
+    // Untitled documents (and files that didn't open) take the format of what was typed.
+    if first || tab.path.is_none() {
+        tab.format = format;
+        tab.pem_labels = pem_labels;
+    }
     tab.doc = Some(doc);
-    tab.format = format;
-    tab.pem_labels = pem_labels;
     tab.dirty_outside_history = if changed { true } else { was_dirty };
     tab.input_error = None;
     tab.doc_changed();
@@ -82,20 +86,22 @@ pub(crate) fn sync_input_text(tab: &mut DocTab) {
     if !(tab.input_text.is_empty() || (stale && tab.input_error.is_none())) {
         return;
     }
-    let format = match tab.format {
-        InputFormat::Pem => BinaryFormat::Pem(
-            tab.pem_labels
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "DATA".into()),
-        ),
-        InputFormat::Base64 => BinaryFormat::Base64,
-        InputFormat::Hex | InputFormat::Der => BinaryFormat::HexSpaced,
-    };
-    if let Ok(text) = encode_as(doc.bytes(), &format) {
+    if let Some(text) = input_text_for(tab, doc) {
         tab.input_text = text;
         tab.input_generation = Some(tab.doc_generation);
     }
+}
+
+/// The document as text: what Save would write for a text format (every PEM block), spaced hex for DER.
+fn input_text_for(tab: &DocTab, doc: &Document) -> Option<String> {
+    let format = match (tab.format, save::original_format(tab)) {
+        (InputFormat::Der, _) => return encode_as(doc.bytes(), &BinaryFormat::HexSpaced).ok(),
+        (_, Some(format)) => format,
+        // PEM blocks that no longer line up with the elements: one block under the first label.
+        (_, None) => save::SaveFormat::Pem(save::default_pem_label(tab)),
+    };
+    let bytes = save::encode_for_save(doc.bytes(), Some(doc.tree()), &format).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// The "Structure" / "Input text" switch at the top of a document. Leaving the input view applies a pending edit.
@@ -345,6 +351,6 @@ mod tests {
             .unwrap();
         tab.doc_changed();
         sync_input_text(&mut tab);
-        assert_eq!(tab.input_text, "MAMCAQU=", "keeps the Base64 format");
+        assert_eq!(tab.input_text, "MAMCAQU=\n", "keeps the Base64 format");
     }
 }

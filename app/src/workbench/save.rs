@@ -118,8 +118,8 @@ fn roots_line_up(tree: &Tree, len: usize, labels: usize) -> bool {
     tree.roots.len() == labels && at == len && tree.trailing_padding == 0
 }
 
-/// The format "Save" writes: the format the document was read in. `None` when it can't be kept (a multi-block
-/// PEM whose top-level elements no longer line up with its labels), so Save must ask like Save As.
+/// The format "Save" writes: the format the document was read in. `None` when it can't be kept (PEM whose
+/// top-level elements no longer line up one for one with its labels), so Save must ask like Save As.
 pub fn original_format(tab: &DocTab) -> Option<SaveFormat> {
     Some(match tab.format {
         InputFormat::Der => SaveFormat::Der,
@@ -127,7 +127,12 @@ pub fn original_format(tab: &DocTab) -> Option<SaveFormat> {
         InputFormat::Base64 => SaveFormat::Base64,
         InputFormat::Pem => match tab.pem_labels.as_slice() {
             [] => SaveFormat::Pem("DATA".into()),
-            [label] => SaveFormat::Pem(label.clone()),
+            [label] => {
+                if tab.doc.as_ref()?.tree().roots.len() != 1 {
+                    return None;
+                }
+                SaveFormat::Pem(label.clone())
+            }
             labels => {
                 let doc = tab.doc.as_ref()?;
                 if !roots_line_up(doc.tree(), doc.bytes().len(), labels.len()) {
