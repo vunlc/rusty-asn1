@@ -1762,3 +1762,24 @@ fn an_untitled_tab_of_private_key_bytes_that_dont_parse_is_not_persisted() {
     h.state_mut().save_session_now();
     assert!(session_json(dir.path()).is_empty());
 }
+
+#[test]
+fn restored_typed_text_is_saved_rather_than_the_bytes_under_it() {
+    let dir = tempfile::tempdir().unwrap();
+    write_session(
+        dir.path(),
+        rusty_asn1::state::SessionTab {
+            name: "blob".into(),
+            unparsed_b64: Some("//4AgA==".into()),
+            unsaved_text: Some("30 zz!".into()),
+            ..Default::default()
+        },
+    );
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    assert_eq!(h.state().tabs[0].input_text, "30 zz!");
+    h.state_mut().save_session_now();
+    let stored = &session_json(dir.path())[0];
+    assert_eq!(stored["unsaved_text"], "30 zz!", "{stored}");
+    assert!(stored["unparsed_b64"].is_null(), "{stored}");
+}

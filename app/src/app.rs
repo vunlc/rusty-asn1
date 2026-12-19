@@ -306,6 +306,8 @@ impl RustyApp {
                 // Parsing again brings back the error the text was saved with.
                 tab.input_text = text.clone();
                 tab.input_unapplied = true;
+                // The text is the content now, not the bytes the tab was opened from.
+                tab.unparsed_bytes = None;
                 tab.view = crate::workbench::TabView::Input;
                 crate::workbench::input_panel::apply_input(&mut tab, &self.schemas);
             }
