@@ -6,3 +6,6 @@ mod parser;
 
 pub use ast::{Field, Module, TagMode, TaggingDefault, Type};
 pub use parser::{SchemaError, parse_module};
+mod matcher;
+
+pub use matcher::{Labels, SchemaSet};
