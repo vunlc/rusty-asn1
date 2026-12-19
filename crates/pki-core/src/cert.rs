@@ -434,6 +434,29 @@ mod tests {
     }
 
     #[test]
+    fn tbs_keeps_a_non_minimal_length_header() {
+        let base = synthetic(&[1], "250101000000Z", "350101000000Z");
+        let c = Certificate::from_der(&base).unwrap();
+        let mut r = crate::der_util::DerReader::new(c.tbs());
+        let content = r.read().unwrap().value.to_vec();
+        let alg = tlv(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]);
+        for header in [
+            vec![0x30, 0x81, content.len() as u8],
+            vec![0x30, 0x82, (content.len() >> 8) as u8, content.len() as u8],
+        ] {
+            let tbs: Vec<u8> = [header.clone(), content.clone()].concat();
+            let sig = tlv(0x03, &[&[0u8][..], &[1u8; 64]].concat());
+            let body: Vec<u8> = [tbs.clone(), alg.clone(), sig].concat();
+            let der = tlv(0x30, &body);
+            let parsed = Certificate::from_der(&der).unwrap();
+            let start = der.len() - body.len();
+            assert_eq!(&der[start..start + tbs.len()], parsed.tbs());
+            assert_eq!(parsed.tbs(), &tbs[..]);
+            assert_eq!(parsed.tbs()[..header.len()], header[..]);
+        }
+    }
+
+    #[test]
     fn negative_and_long_serials_parse_as_encoded() {
         let c = Certificate::from_der(&synthetic(&[0x80, 0x01], "250101000000Z", "350101000000Z"))
             .unwrap();
@@ -472,6 +495,38 @@ mod tests {
             let mut d = der.clone();
             d[i] ^= 0xFF;
             let _ = Certificate::from_der(&d);
+        }
+    }
+
+    #[test]
+    fn crl_and_csr_parse_never_panic_on_prefix_or_flip() {
+        let crl = fixture("int.crl");
+        for n in 0..crl.len() {
+            let _ = Crl::from_der(&crl[..n]);
+        }
+        for i in 0..crl.len() {
+            let mut d = crl.clone();
+            d[i] ^= 0xFF;
+            if let Ok(c) = Crl::from_der(&d) {
+                let _ = c.crl_number();
+                let _ = c.find(&[0x10, 0x01]);
+                for e in &c.entries {
+                    let _ = (e.reason(), e.invalidity_date());
+                }
+            }
+        }
+        let csr = fixture("req.csr");
+        for n in 0..csr.len() {
+            if let Ok(c) = Csr::from_der(&csr[..n]) {
+                let _ = c.requested_extensions();
+            }
+        }
+        for i in 0..csr.len() {
+            let mut d = csr.clone();
+            d[i] ^= 0xFF;
+            if let Ok(c) = Csr::from_der(&d) {
+                let _ = c.requested_extensions();
+            }
         }
     }
 }
