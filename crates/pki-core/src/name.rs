@@ -1,1 +1,452 @@
+//! X.501 names, with RFC 5280 section 7.1 comparison and a readable display.
 
+use crate::{
+    ParseError,
+    der_util::{self, DerReader, Tlv},
+    oids,
+};
+use const_oid::ObjectIdentifier;
+
+fn err(detail: &str) -> ParseError {
+    ParseError {
+        what: "name",
+        detail: detail.to_string(),
+    }
+}
+
+/// One attribute type and value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Atv {
+    pub oid: ObjectIdentifier,
+    pub tag: u8,
+    pub value: Vec<u8>,
+}
+
+const TEXT_TAGS: [u8; 6] = [12, 19, 20, 22, 28, 30];
+
+impl Atv {
+    /// The value as text, when its string type is a known one and it decodes.
+    pub fn text(&self) -> Option<String> {
+        let v = &self.value;
+        match self.tag {
+            12 => String::from_utf8(v.clone()).ok(),
+            19 | 22 => v
+                .is_ascii()
+                .then(|| String::from_utf8_lossy(v).into_owned()),
+            20 => Some(v.iter().map(|&b| char::from(b)).collect()),
+            30 => {
+                if !v.len().is_multiple_of(2) {
+                    return None;
+                }
+                let units = v.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c));
+                char::decode_utf16(units)
+                    .collect::<Result<String, _>>()
+                    .ok()
+            }
+            28 => {
+                if !v.len().is_multiple_of(4) {
+                    return None;
+                }
+                v.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| char::from_u32(u32::from_be_bytes(*c)))
+                    .collect()
+            }
+            _ => None,
+        }
+    }
+
+    fn normalised(&self) -> Option<String> {
+        if !TEXT_TAGS.contains(&self.tag) {
+            return None;
+        }
+        let t = self.text()?;
+        Some(
+            t.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase(),
+        )
+    }
+
+    fn matches(&self, other: &Atv) -> bool {
+        if self.oid != other.oid {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (self.normalised(), other.normalised()) {
+            return a == b;
+        }
+        self.tag == other.tag && self.value == other.value
+    }
+
+    fn display(&self) -> String {
+        let value = match self.text() {
+            Some(t) => t,
+            None => format!("#{}", hex::encode(&self.value)),
+        };
+        format!("{}={}", short_name(&self.oid), value)
+    }
+}
+
+/// A relative distinguished name: one or more attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rdn(pub Vec<Atv>);
+
+impl Rdn {
+    fn matches(&self, other: &Rdn) -> bool {
+        if self.0.len() != other.0.len() {
+            return false;
+        }
+        let mut used = vec![false; other.0.len()];
+        self.0.iter().all(|a| {
+            match other
+                .0
+                .iter()
+                .enumerate()
+                .find(|(i, b)| !used[*i] && a.matches(b))
+            {
+                Some((i, _)) => {
+                    used[i] = true;
+                    true
+                }
+                None => false,
+            }
+        })
+    }
+}
+
+/// A distinguished name. `PartialEq` is byte equality; use `matches` for RFC comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Name {
+    pub rdns: Vec<Rdn>,
+    pub der: Vec<u8>,
+}
+
+fn short_name(oid: &ObjectIdentifier) -> String {
+    let table: [(&ObjectIdentifier, &str); 14] = [
+        (&oids::AT_COMMON_NAME, "CN"),
+        (&oids::AT_SERIAL_NUMBER, "SERIALNUMBER"),
+        (&oids::AT_COUNTRY, "C"),
+        (&oids::AT_LOCALITY, "L"),
+        (&oids::AT_STATE, "ST"),
+        (&oids::AT_STREET, "STREET"),
+        (&oids::AT_ORGANIZATION, "O"),
+        (&oids::AT_ORG_UNIT, "OU"),
+        (&oids::AT_TITLE, "title"),
+        (&oids::AT_GIVEN_NAME, "GN"),
+        (&oids::AT_SURNAME, "SN"),
+        (&oids::AT_DOMAIN_COMPONENT, "DC"),
+        (&oids::AT_USER_ID, "UID"),
+        (&oids::AT_EMAIL_ADDRESS, "emailAddress"),
+    ];
+    table
+        .iter()
+        .find(|(o, _)| *o == oid)
+        .map_or_else(|| oid.to_string(), |(_, n)| (*n).to_string())
+}
+
+impl Name {
+    pub fn from_der(der: &[u8]) -> Result<Name, ParseError> {
+        let mut r = DerReader::new(der);
+        let tlv = r.read_tag(0x30)?;
+        r.expect_end()?;
+        Name::from_tlv(&tlv)
+    }
+
+    pub fn from_tlv(tlv: &Tlv) -> Result<Name, ParseError> {
+        if tlv.tag != 0x30 {
+            return Err(err("a SEQUENCE was expected"));
+        }
+        let mut rdns = Vec::new();
+        let mut seq = DerReader::sub(tlv);
+        while !seq.is_empty() {
+            let set = seq.read_tag(0x31)?;
+            let mut atvs = Vec::new();
+            let mut s = DerReader::sub(&set);
+            while !s.is_empty() {
+                let atv = s.read_tag(0x30)?;
+                let mut a = DerReader::sub(&atv);
+                let oid = der_util::oid(&a.read()?)?;
+                let value = a.read()?;
+                a.expect_end()?;
+                atvs.push(Atv {
+                    oid,
+                    tag: value.tag,
+                    value: value.value.to_vec(),
+                });
+            }
+            if atvs.is_empty() {
+                return Err(err("it has an empty relative name"));
+            }
+            rdns.push(Rdn(atvs));
+        }
+        Ok(Name {
+            rdns,
+            der: tlv.raw.to_vec(),
+        })
+    }
+
+    /// RFC 5280 section 7.1 comparison.
+    pub fn matches(&self, other: &Name) -> bool {
+        self.rdns.len() == other.rdns.len() && self.has_prefix(other)
+    }
+
+    /// Whether `base`'s RDNs are a prefix of this name's RDNs.
+    pub fn is_within(&self, base: &Name) -> bool {
+        base.rdns.len() <= self.rdns.len() && self.has_prefix(base)
+    }
+
+    fn has_prefix(&self, base: &Name) -> bool {
+        base.rdns.iter().zip(&self.rdns).all(|(b, s)| s.matches(b))
+    }
+
+    pub fn display(&self) -> String {
+        if self.rdns.is_empty() {
+            return "(empty name)".to_string();
+        }
+        self.rdns
+            .iter()
+            .rev()
+            .map(|rdn| {
+                rdn.0
+                    .iter()
+                    .map(Atv::display)
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn common_name(&self) -> Option<String> {
+        self.rdns
+            .iter()
+            .rev()
+            .flat_map(|r| &r.0)
+            .find(|a| a.oid == oids::AT_COMMON_NAME)
+            .and_then(Atv::text)
+    }
+
+    pub fn email_addresses(&self) -> Vec<String> {
+        self.rdns
+            .iter()
+            .flat_map(|r| &r.0)
+            .filter(|a| a.oid == oids::AT_EMAIL_ADDRESS)
+            .filter_map(Atv::text)
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rdns.is_empty()
+    }
+}
+
+fn tlv_bytes(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let n = content.len();
+    if n < 0x80 {
+        out.push(n as u8);
+    } else {
+        let be = n.to_be_bytes();
+        let skip = be.iter().take_while(|&&b| b == 0).count();
+        out.push(0x80 | (be.len() - skip) as u8);
+        out.extend_from_slice(&be[skip..]);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// Builds a Name's DER from `(dotted OID, string tag, value)` triples, for tests.
+#[doc(hidden)]
+pub fn encode_for_test(rdns: &[&[(&str, u8, &str)]]) -> Vec<u8> {
+    let mut seq = Vec::new();
+    for rdn in rdns {
+        let mut set = Vec::new();
+        for (dotted, tag, value) in *rdn {
+            let oid = ObjectIdentifier::new_unwrap(dotted);
+            let bytes: Vec<u8> = match tag {
+                30 => value.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                28 => value
+                    .chars()
+                    .flat_map(|c| (c as u32).to_be_bytes())
+                    .collect(),
+                20 => value.chars().map(|c| c as u32 as u8).collect(),
+                _ => value.as_bytes().to_vec(),
+            };
+            let mut atv = tlv_bytes(0x06, oid.as_bytes());
+            atv.extend(tlv_bytes(*tag, &bytes));
+            set.extend(tlv_bytes(0x30, &atv));
+        }
+        seq.extend(tlv_bytes(0x31, &set));
+    }
+    tlv_bytes(0x30, &seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CN: &str = "2.5.4.3";
+    const O: &str = "2.5.4.10";
+    const C: &str = "2.5.4.6";
+
+    fn n(rdns: &[&[(&str, u8, &str)]]) -> Name {
+        Name::from_der(&encode_for_test(rdns)).unwrap()
+    }
+
+    #[test]
+    fn display_reverses_rdns() {
+        assert_eq!(
+            n(&[
+                &[(C, 19, "US")],
+                &[(O, 12, "Example Corp")],
+                &[(CN, 12, "api.example.com")]
+            ])
+            .display(),
+            "CN=api.example.com, O=Example Corp, C=US"
+        );
+    }
+
+    #[test]
+    fn display_multivalued_unknown_and_empty() {
+        assert_eq!(
+            n(&[&[(CN, 12, "a"), (O, 12, "b")], &[("1.2.3.4", 12, "x")]]).display(),
+            "1.2.3.4=x, CN=a + O=b"
+        );
+        assert_eq!(n(&[]).display(), "(empty name)");
+        assert!(n(&[]).is_empty());
+        let undecodable = Atv {
+            oid: oids::AT_COMMON_NAME,
+            tag: 4,
+            value: vec![0xab, 0x01],
+        };
+        assert_eq!(undecodable.display(), "CN=#ab01");
+    }
+
+    #[test]
+    fn names_match_ignoring_case_whitespace_and_string_type() {
+        let a = n(&[&[(C, 19, "US")], &[(CN, 19, "Good  CA ")]]);
+        let b = n(&[&[(C, 19, "us")], &[(CN, 12, "good ca")]]);
+        assert!(a.matches(&b));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn rdn_order_matters_but_atv_order_does_not() {
+        assert!(
+            !n(&[&[(C, 19, "US")], &[(O, 19, "X")]])
+                .matches(&n(&[&[(O, 19, "X")], &[(C, 19, "US")]]))
+        );
+        assert!(
+            n(&[&[(C, 19, "US"), (O, 19, "X")]]).matches(&n(&[&[(O, 19, "X"), (C, 19, "US")]]))
+        );
+    }
+
+    #[test]
+    fn is_within_is_rdn_prefix() {
+        let base = n(&[&[(C, 19, "US")], &[(O, 19, "Rusty ASN.1 Tests")]]);
+        assert!(
+            n(&[
+                &[(C, 19, "US")],
+                &[(O, 19, "rusty asn.1 tests")],
+                &[(CN, 12, "x")]
+            ])
+            .is_within(&base)
+        );
+        assert!(!n(&[&[(C, 19, "US")], &[(CN, 12, "x")]]).is_within(&base));
+        assert!(n(&[&[(C, 19, "US")]]).is_within(&n(&[])));
+    }
+
+    #[test]
+    fn bmp_and_universal_strings_decode_and_match() {
+        let a = n(&[&[(CN, 30, "Zoë")]]);
+        let b = n(&[&[(CN, 28, "ZOË")]]);
+        assert_eq!(a.common_name().as_deref(), Some("Zoë"));
+        assert!(a.matches(&b));
+    }
+
+    #[test]
+    fn undecodable_values_compare_by_bytes() {
+        let bad = |v: Vec<u8>| Atv {
+            oid: oids::AT_COMMON_NAME,
+            tag: 30,
+            value: v,
+        };
+        assert!(bad(vec![1]).text().is_none());
+        assert!(bad(vec![1]).matches(&bad(vec![1])));
+        assert!(!bad(vec![1]).matches(&bad(vec![2])));
+    }
+
+    #[test]
+    fn common_name_and_email() {
+        let name = n(&[
+            &[("1.2.840.113549.1.9.1", 22, "a@example.com")],
+            &[(CN, 12, "x")],
+        ]);
+        assert_eq!(name.common_name().as_deref(), Some("x"));
+        assert_eq!(name.email_addresses(), vec!["a@example.com".to_string()]);
+    }
+
+    #[test]
+    fn rejects_malformed_names() {
+        assert!(Name::from_der(&[0x30, 0x02, 0x31, 0x00]).is_err());
+        assert!(Name::from_der(&[0x04, 0x00]).is_err());
+        assert!(Name::from_der(&[0x30, 0x00, 0x00]).is_err());
+    }
+
+    #[test]
+    fn reader_rejects_indefinite_and_truncated() {
+        let e = DerReader::new(&[0x30, 0x80, 0, 0]).read().unwrap_err();
+        assert!(e.detail.contains("it uses an indefinite length"));
+        let e = DerReader::new(&[0x30, 0x05, 0x02]).read().unwrap_err();
+        assert!(e.detail.contains("it is cut off"));
+        assert!(DerReader::new(&[0x1f, 0x01, 0x00]).read().is_err());
+        assert!(
+            DerReader::new(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff])
+                .read()
+                .is_err()
+        );
+        assert!(DerReader::new(&[0x30, 0x85, 1, 0, 0, 0, 0]).read().is_err());
+        assert!(DerReader::new(&[]).read().is_err());
+    }
+
+    #[test]
+    fn reader_offsets_are_absolute_and_non_minimal_lengths_accepted() {
+        let buf = [0x30, 0x81, 0x03, 0x02, 0x01, 0x07, 0x05, 0x00];
+        let mut r = DerReader::new(&buf);
+        let outer = r.read().unwrap();
+        assert_eq!((outer.offset, outer.header_len, outer.end()), (0, 3, 6));
+        assert!(outer.is_constructed());
+        let mut s = DerReader::sub(&outer);
+        let i = s.read().unwrap();
+        assert_eq!(i.offset, 3);
+        assert_eq!(der_util::integer_u32(&i).unwrap(), 7);
+        assert!(s.is_empty());
+        assert!(s.expect_end().is_ok());
+        assert_eq!(r.peek_tag(), Some(0x05));
+        assert!(r.read_optional(0x02).unwrap().is_none());
+        assert!(r.read_tag(0x02).is_err());
+        assert!(r.read_tag(0x05).is_ok());
+        assert!(r.read_tag(0x05).is_err());
+    }
+
+    #[test]
+    fn primitive_helpers() {
+        let mut r = DerReader::new(&[0x01, 0x01, 0x05, 0x03, 0x02, 0x04, 0xf0, 0x03, 0x01, 0x01]);
+        assert!(der_util::boolean(&r.read().unwrap()).unwrap());
+        assert_eq!(
+            der_util::bit_string(&r.read().unwrap()).unwrap(),
+            (4, &[0xf0][..])
+        );
+        assert!(der_util::bit_string(&r.read().unwrap()).is_err());
+        let t = DerReader::new(&[0x02, 0x01, 0x80]).read().unwrap();
+        assert!(der_util::integer_u32(&t).is_err());
+        let t = DerReader::new(&[0x02, 0x05, 1, 0, 0, 0, 0]).read().unwrap();
+        assert!(der_util::integer_u32(&t).is_err());
+        let t = DerReader::new(&[0x06, 0x03, 0x55, 0x04, 0x03])
+            .read()
+            .unwrap();
+        assert_eq!(der_util::oid(&t).unwrap(), oids::AT_COMMON_NAME);
+    }
+}
