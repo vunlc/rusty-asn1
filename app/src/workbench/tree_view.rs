@@ -30,7 +30,7 @@ pub struct ViewCtx<'a> {
     pub toggles: &'a ViewToggles,
     /// Keeps the scroll position of each tab apart.
     pub tab_id: usize,
-    /// The app's element clipboard holds something to paste.
+    /// The app's element clipboard or the text clipboard holds something to paste.
     pub has_clipboard: bool,
     /// A modal dialog is open: the tree ignores the keyboard.
     pub modal_open: bool,

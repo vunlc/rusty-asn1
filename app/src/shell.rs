@@ -240,7 +240,7 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
                 oids: &app.oids,
                 toggles: &app.settings.view,
                 tab_id: index,
-                has_clipboard: app.clipboard.is_some(),
+                has_clipboard: app.clipboard.is_some() || app.text_clipboard.has_text(ui.ctx()),
                 modal_open,
             };
             let mut out = None;

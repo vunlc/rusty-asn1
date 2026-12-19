@@ -163,7 +163,7 @@ pub fn run(app: &mut RustyApp, id: &str) {
 }
 
 fn paste_text(app: &mut RustyApp) {
-    let Some(text) = actions::system_clipboard_text() else {
+    let Some(text) = app.text_clipboard.text() else {
         app.toast("The clipboard has no text to paste.");
         return;
     };

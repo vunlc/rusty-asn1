@@ -71,6 +71,8 @@ pub struct RustyApp {
     pub clipboard: Option<Vec<u8>>,
     /// The clipboard's element came from a tab holding a private key; a tab it is pasted into becomes one too.
     pub clipboard_private: bool,
+    /// Where Paste and Paste text read text from.
+    pub text_clipboard: crate::workbench::actions::TextClipboard,
     /// Input for a tool opened from the workbench: a title and the bytes (View hashes).
     pub tool_input: Option<(String, Vec<u8>)>,
     /// Bumped by `set_tool_input`, so the tools can tell a new input apart without comparing bytes.
@@ -138,6 +140,7 @@ impl RustyApp {
             .map(|d| d.config_dir().to_path_buf())
             .unwrap_or_default();
         let mut app = Self::new_for_test(&cc.egui_ctx, config_dir);
+        app.text_clipboard = crate::workbench::actions::TextClipboard::System;
         app.pending_files = args.files;
         for path in std::mem::take(&mut app.pending_files) {
             app.open_path(&path);
@@ -162,6 +165,7 @@ impl RustyApp {
             config_dir,
             clipboard: None,
             clipboard_private: false,
+            text_clipboard: crate::workbench::actions::TextClipboard::Fake(None),
             tool_input: None,
             tool_input_seq: 0,
             tools: Default::default(),

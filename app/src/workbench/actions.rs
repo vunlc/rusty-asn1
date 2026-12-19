@@ -112,26 +112,43 @@ impl SaveDialog {
     }
 }
 
-/// Text on the system clipboard, if any. Without a clipboard (as in CI) there is none.
-pub fn system_clipboard_text() -> Option<String> {
-    // The system clipboard isn't safe to use from several threads at once; tests run in parallel.
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.trim().is_empty())
+/// Where pasted text comes from: the system clipboard, or an in-memory stand-in so tests never touch the real one.
+#[derive(Debug, Clone)]
+pub enum TextClipboard {
+    System,
+    Fake(Option<String>),
 }
 
-/// Whether the system clipboard holds text, checked at most once a second.
-pub fn system_clipboard_has_text(ctx: &egui::Context) -> bool {
-    let id = egui::Id::NULL.with("system_clipboard_has_text");
-    let now = ctx.input(|i| i.time);
-    if let Some((at, has)) = ctx.data(|d| d.get_temp::<(f64, bool)>(id))
-        && now - at < 1.0
-    {
-        return has;
+impl TextClipboard {
+    /// Text on the clipboard, if any. Without a system clipboard (as in CI) there is none.
+    pub fn text(&self) -> Option<String> {
+        match self {
+            Self::System => {
+                // The system clipboard isn't safe to use from several threads at once.
+                static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.trim().is_empty())
+            }
+            Self::Fake(text) => text.clone().filter(|t| !t.trim().is_empty()),
+        }
     }
-    let has = system_clipboard_text().is_some();
-    ctx.data_mut(|d| d.insert_temp(id, (now, has)));
-    has
+
+    /// Whether the clipboard holds text; the system clipboard is asked at most once a second.
+    pub fn has_text(&self, ctx: &egui::Context) -> bool {
+        if matches!(self, Self::Fake(_)) {
+            return self.text().is_some();
+        }
+        let id = egui::Id::NULL.with("system_clipboard_has_text");
+        let now = ctx.input(|i| i.time);
+        if let Some((at, has)) = ctx.data(|d| d.get_temp::<(f64, bool)>(id))
+            && now - at < 1.0
+        {
+            return has;
+        }
+        let has = self.text().is_some();
+        ctx.data_mut(|d| d.insert_temp(id, (now, has)));
+        has
+    }
 }
 
 fn hex_text(bytes: &[u8]) -> Option<String> {
@@ -253,7 +270,7 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
             let (bytes, private) = match app.clipboard.clone() {
                 Some(bytes) => (bytes, app.clipboard_private),
                 None => {
-                    let Some(text) = system_clipboard_text() else { return };
+                    let Some(text) = app.text_clipboard.text() else { return };
                     match decode_text(&text) {
                         Ok(decoded) => (decoded.bytes, text.contains("PRIVATE KEY")),
                         Err(e) => return app.toast(LoadFailure::Decode(e).message()),

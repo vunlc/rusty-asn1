@@ -1,7 +1,7 @@
 //! The details pane under the hex view: the selected element's header and value editor, the add-element
 //! form, and the context menu of tree rows.
 
-use super::actions::{NodeAction, Place, system_clipboard_has_text};
+use super::actions::{NodeAction, Place};
 use super::editors::{EditorState, commit, editor_for, editor_for_tag, retag, show_editor};
 use super::tab::DocTab;
 use super::tree_view::{EXPAND_ALL_LIMIT, ViewCtx};
@@ -316,7 +316,7 @@ pub fn node_menu(ui: &mut Ui, tree: &Tree, id: NodeId, has_clipboard: bool, acti
         act(NodeAction::Cut(path.clone()));
     }
     ui.separator();
-    let can_paste = has_clipboard || system_clipboard_has_text(ui.ctx());
+    let can_paste = has_clipboard;
     if menu_item(ui, "paste", "Paste before", can_paste) {
         act(NodeAction::Paste(Place::Before, path.clone()));
     }
