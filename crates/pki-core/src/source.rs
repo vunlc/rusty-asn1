@@ -111,13 +111,18 @@ pub fn extract_input(raw: &[u8]) -> Result<Extracted, asn1_core::input::InputErr
 pub fn extract(der: &[u8]) -> Extracted {
     let mut out = Extracted::default();
     let mut r = DerReader::new(der);
+    // Everything after the last non-zero byte is padding.
+    let end = der.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     let mut pos = 0;
-    while !r.is_empty() {
-        // All-zero padding after the last element ends the walk.
-        if der[pos..].iter().all(|&b| b == 0) {
-            break;
-        }
-        let Ok(tlv) = r.read() else { break };
+    while pos < end {
+        let tlv = match r.read() {
+            Ok(tlv) => tlv,
+            Err(e) => {
+                out.problems
+                    .push(format!("Reading stopped at offset {pos}: {}.", e.detail));
+                break;
+            }
+        };
         pos = tlv.end();
         if tlv.tag == 0x30 {
             classify(&tlv, &mut out);
@@ -314,5 +319,100 @@ mod tests {
         for cut in 0..der.len().min(400) {
             let _ = extract(&der[..cut]);
         }
+    }
+
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        match content.len() {
+            n if n < 0x80 => v.push(n as u8),
+            n if n < 0x100 => v.extend([0x81, n as u8]),
+            n => v.extend([0x82, (n >> 8) as u8, n as u8]),
+        }
+        v.extend(content);
+        v
+    }
+
+    fn p7(signed_data_body: &[u8]) -> Vec<u8> {
+        let oid = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+        ];
+        let sd = tlv(0x30, signed_data_body);
+        let mut body = oid.to_vec();
+        body.extend(tlv(0xa0, &sd));
+        tlv(0x30, &body)
+    }
+
+    #[test]
+    fn crl_inside_pkcs7_has_absolute_offset() {
+        let crl = fixture("root.crl");
+        let mut body = vec![0x02, 0x01, 0x01, 0x31, 0x00, 0x30, 0x00];
+        body.extend(tlv(0xa1, &crl));
+        let der = p7(&body);
+        let x = extract(&der);
+        assert!(x.problems.is_empty(), "{:?}", x.problems);
+        assert_eq!(x.items.len(), 1);
+        let it = &x.items[0];
+        assert!(it.in_pkcs7);
+        assert_eq!(it.object.kind_label(), "CRL");
+        assert_eq!(&der[it.offset..it.offset + it.len], &crl[..]);
+    }
+
+    #[test]
+    fn malformed_signed_data_is_a_problem() {
+        // No version INTEGER: SignedData starts with the digest set.
+        let der = p7(&[0x31, 0x00, 0x30, 0x00]);
+        let x = extract(&der);
+        assert!(x.items.is_empty());
+        assert_eq!(x.problems.len(), 1, "{:?}", x.problems);
+        assert!(x.problems[0].contains("(at offset"));
+    }
+
+    #[test]
+    fn cross_type_parsers_reject_each_other() {
+        let cert = fixture("leaf.pem");
+        let crl = fixture("root.crl");
+        let csr = fixture("req.csr");
+        assert!(Certificate::from_der(&crl).is_err());
+        assert!(Certificate::from_der(&csr).is_err());
+        assert!(Crl::from_der(&cert).is_err());
+        assert!(Crl::from_der(&csr).is_err());
+        assert!(Csr::from_der(&cert).is_err());
+        assert!(Csr::from_der(&crl).is_err());
+    }
+
+    #[test]
+    fn many_tiny_elements_then_padding_is_linear() {
+        let mut der = Vec::new();
+        // Empty elements with tag 0 look like padding to a naive rescan.
+        for _ in 0..(1 << 19) {
+            der.extend([0x00, 0x00]);
+        }
+        der.extend([0x05, 0x00]);
+        der.extend(vec![0u8; 1024]);
+        let start = std::time::Instant::now();
+        let x = extract(&der);
+        assert!(x.is_empty() && x.problems.is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn unreadable_element_stops_the_walk_with_a_problem() {
+        let a = fixture("leaf.pem");
+        let mut der = a.clone();
+        // An indefinite length is an unreadable header.
+        der.extend([0x30, 0x80]);
+        der.extend(&a);
+        let x = extract(&der);
+        assert_eq!(x.items.len(), 1);
+        assert_eq!(x.problems.len(), 1, "{:?}", x.problems);
+        assert!(
+            x.problems[0].starts_with(&format!("Reading stopped at offset {}:", a.len())),
+            "{:?}",
+            x.problems
+        );
+        // Trailing zero padding alone is not a problem.
+        let mut padded = a.clone();
+        padded.extend([0u8; 8]);
+        assert!(extract(&padded).problems.is_empty());
     }
 }
