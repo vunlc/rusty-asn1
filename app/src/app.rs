@@ -165,7 +165,7 @@ impl RustyApp {
                 match decode_unsaved(b64) {
                     Ok(bytes) => {
                         let mut tab = DocTab::from_bytes(st.name.clone(), bytes, st.path.clone(), &self.schemas);
-                        tab.restored_dirty = true;
+                        tab.dirty_outside_history = true;
                         tab
                     }
                     Err(reason) => failed_tab(&st, &reason),
@@ -297,6 +297,16 @@ impl RustyApp {
         self.tabs.push(DocTab::new_input(format!("Untitled {}", self.untitled_counter)));
         self.active = Some(self.tabs.len() - 1);
         self.screen = Screen::Workbench;
+    }
+
+    /// Open a new input-text document named "Pasted text", with the editor focused.
+    pub fn new_pasted_tab(&mut self) {
+        let mut tab = DocTab::new_input("Pasted text");
+        tab.focus_input = true;
+        self.tabs.push(tab);
+        self.active = Some(self.tabs.len() - 1);
+        self.screen = Screen::Workbench;
+        self.mark_session_changed();
     }
 
     /// Close a tab and keep `active` pointing at a sensible neighbour.

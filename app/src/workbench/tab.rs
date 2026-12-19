@@ -28,8 +28,15 @@ pub struct DocTab {
     pub search_index: usize,
     pub format: InputFormat,
     pub pem_labels: Vec<String>,
-    /// Restored from unsaved bytes at startup; cleared when the tab is saved.
-    pub restored_dirty: bool,
+    /// The tab holds unsaved changes that the document's undo history doesn't know about: bytes restored from
+    /// the session at startup, or text re-parsed in the input view. Cleared when the tab is saved.
+    pub dirty_outside_history: bool,
+    /// When the input text was last edited (seconds, egui time); `Some` while a re-parse is pending.
+    pub(crate) input_edited_at: Option<f64>,
+    /// The `doc_generation` the input text was last generated from or parsed into.
+    pub(crate) input_generation: Option<u64>,
+    /// Focus the input editor on the next frame.
+    pub(crate) focus_input: bool,
     /// The stored session entry this tab could not be restored from; re-saved unchanged.
     pub restore_failed: Option<crate::state::SessionTab>,
     /// Visible rows of the tree view, rebuilt when the expansion or the document changes.
@@ -56,6 +63,12 @@ pub(crate) struct RowsCache {
     rows: Vec<NodeId>,
 }
 
+/// The banner shown when text or bytes can't be read as ASN.1.
+pub(crate) fn not_asn1_message(detail: &str) -> String {
+    let detail = detail.trim_end_matches('.');
+    format!("This doesn't look like ASN.1: {detail}. Check the input format, or paste the data as hex.")
+}
+
 impl DocTab {
     /// A new, empty input-text document.
     pub fn new_input(name: impl Into<String>) -> Self {
@@ -74,7 +87,10 @@ impl DocTab {
             search_index: 0,
             format: InputFormat::Der,
             pem_labels: Vec::new(),
-            restored_dirty: false,
+            dirty_outside_history: false,
+            input_edited_at: None,
+            input_generation: None,
+            focus_input: false,
             restore_failed: None,
             rows_cache: None,
             pending_scroll: None,
@@ -98,6 +114,8 @@ impl DocTab {
     pub fn doc_changed(&mut self) {
         self.doc_generation += 1;
         self.rows_cache = None;
+        self.hex_scrolled = None;
+        self.hex_pending_scroll = None;
         self.clear_search_results();
         let gone = match (&self.doc, &self.selected) {
             (Some(doc), Some(path)) => doc.tree().by_path(path).is_none(),
@@ -136,15 +154,11 @@ impl DocTab {
                 let (format, pem_labels) = (decoded.format, decoded.pem_labels);
                 match Document::from_bytes(decoded.bytes) {
                     Ok(doc) => {
-                        tab.labels = doc
-                            .tree()
-                            .roots
-                            .first()
-                            .and_then(|&root| schemas.auto_label(doc.tree(), doc.bytes(), root));
                         tab.format = format;
                         tab.pem_labels = pem_labels;
                         tab.expanded = super::tree_view::default_expanded(doc.tree());
                         tab.doc = Some(doc);
+                        tab.relabel(schemas);
                         tab.view = TabView::Tree;
                         None
                     }
@@ -154,13 +168,18 @@ impl DocTab {
             Err(e) => Some(e.to_string()),
         };
         if let Some(detail) = failure {
-            let detail = detail.trim_end_matches('.');
             tab.input_text = String::from_utf8_lossy(&bytes).into_owned();
-            tab.input_error = Some(format!(
-                "This doesn't look like ASN.1: {detail}. Check the input format, or paste the data as hex."
-            ));
+            tab.input_error = Some(not_asn1_message(&detail));
         }
         tab
+    }
+
+    /// Recompute the schema labels of the current document.
+    pub fn relabel(&mut self, schemas: &SchemaSet) {
+        self.labels = self.doc.as_ref().and_then(|doc| {
+            let &root = doc.tree().roots.first()?;
+            schemas.auto_label(doc.tree(), doc.bytes(), root)
+        });
     }
 
     /// Whether the content is a private key, which is never written to the session file.
@@ -172,6 +191,6 @@ impl DocTab {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.restored_dirty || self.doc.as_ref().is_some_and(|d| d.is_dirty())
+        self.dirty_outside_history || self.doc.as_ref().is_some_and(|d| d.is_dirty())
     }
 }

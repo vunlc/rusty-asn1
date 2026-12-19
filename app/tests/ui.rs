@@ -537,7 +537,7 @@ fn clicking_hex_byte_selects_node_and_reveals_it() {
     h.state_mut().tabs[0].invalidate_rows();
     h.run();
     // The first row of the hex view; the byte at offset 9 is the version INTEGER's tag.
-    let pos = egui::pos2(958.0, 58.0);
+    let pos = egui::pos2(958.0, 90.0);
     h.hover_at(pos);
     h.run();
     for pressed in [true, false] {
@@ -566,4 +566,48 @@ fn hex_selection_snapshot() {
     h.hover_at(egui::pos2(900.0, 700.0));
     h.run();
     h.snapshot("hex_selection");
+}
+
+#[test]
+fn paste_text_opens_a_pasted_text_tab_in_input_view() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Paste text").click();
+    h.run();
+    assert_eq!(h.state().tabs.len(), 1);
+    assert_eq!(h.state().tabs[0].name, "Pasted text");
+    assert_eq!(h.state().tabs[0].view, rusty_asn1::workbench::TabView::Input);
+    h.get_by_label("Input text");
+    h.get_by_label("Structure");
+}
+
+#[test]
+fn typed_text_is_parsed_after_the_debounce() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Paste text").click();
+    h.run();
+    h.get_by_role(egui::Role::TextInput).type_text("MAMCAQE=");
+    h.run();
+    for _ in 0..20 {
+        h.step();
+    }
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.doc.as_ref().map(|d| d.bytes().to_vec()), Some(vec![0x30, 3, 2, 1, 1]));
+}
+
+#[test]
+fn input_view_snapshot() {
+    let mut h = harness();
+    ensure_dark(&mut h, false);
+    let bytes = std::fs::read("../assets/samples/X509.cer").unwrap();
+    h.state_mut().open_bytes("X509.cer".into(), bytes, None);
+    h.state_mut().tabs[0].view = rusty_asn1::workbench::TabView::Input;
+    h.run();
+    h.state_mut().tabs[0].input_text.push_str("\n%%");
+    h.state_mut().tabs[0].input_error = Some("This doesn't look like ASN.1: bad.".into());
+    h.run();
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+    h.snapshot("input_view");
 }

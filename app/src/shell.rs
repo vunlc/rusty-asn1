@@ -2,7 +2,7 @@
 
 use crate::app::{RustyApp, Screen, TOAST_SECONDS, ToolKind};
 use crate::theme::ThemePref;
-use crate::workbench::{hex_view, open};
+use crate::workbench::{hex_view, input_panel, open};
 use crate::workbench::tree_view::{self, ViewCtx};
 use crate::workbench::TabView;
 use crate::{fonts, icons};
@@ -216,7 +216,9 @@ fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
             if ui.add_sized(size, Button::new("Open file…")).clicked() {
                 open::open_dialog(app);
             }
-            ui.add_sized(size, Button::new("Paste text"));
+            if ui.add_sized(size, Button::new("Paste text")).clicked() {
+                app.new_pasted_tab();
+            }
             open::samples_menu(app, ui, Button::new("Samples").min_size(size));
         });
         open::recent_list(app, ui);
@@ -226,6 +228,10 @@ fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
 /// The active document: its tree, or the input view with the decode error.
 fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
     let Some(tab) = app.tabs.get_mut(index) else { return };
+    let mut session_changed = false;
+    egui::Panel::top("view_switch").show(ui, |ui| {
+        session_changed |= input_panel::view_switch(ui, tab, &app.schemas);
+    });
     match tab.view {
         TabView::Tree => {
             let ctx = ViewCtx { oids: &app.oids, toggles: &app.settings.view, tab_id: index };
@@ -246,21 +252,16 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
                 app.settings.view = toggles;
                 app.save_settings();
             }
-            if out.selection_changed || hex_selected {
-                app.mark_session_changed();
-            }
+            session_changed |= out.selection_changed || hex_selected;
         }
         TabView::Input => {
-            if let Some(error) = &tab.input_error {
-                let fill = ui.visuals().error_fg_color.gamma_multiply(0.12);
-                let stroke = egui::Stroke::new(1.0, ui.visuals().error_fg_color);
-                egui::Frame::new().fill(fill).stroke(stroke).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(icon(icons::status("invalid"), 18.0));
-                        ui.label(error);
-                    });
-                });
-            }
+            let now = ui.input(|i| i.time);
+            egui::CentralPanel::default().show(ui, |ui| {
+                session_changed |= ui.push_id(index, |ui| input_panel::show_input(ui, tab, now, &app.schemas)).inner;
+            });
         }
+    }
+    if session_changed {
+        app.mark_session_changed();
     }
 }
