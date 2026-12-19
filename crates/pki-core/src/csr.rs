@@ -7,6 +7,7 @@ use crate::der_util::{self, DerReader, Tlv};
 use crate::key::Spki;
 use crate::name::Name;
 use crate::oids;
+use crate::sig::{self, SigOutcome};
 use const_oid::ObjectIdentifier;
 use std::ops::Range;
 
@@ -117,6 +118,17 @@ impl Csr {
     /// The original CertificationRequestInfo bytes, which the signature covers.
     pub fn info(&self) -> &[u8] {
         &self.der[self.info_range.clone()]
+    }
+
+    /// Checks the request's signature with the key it contains.
+    pub fn verify_self_signature(&self) -> SigOutcome {
+        sig::verify(
+            &self.signature_alg,
+            self.info(),
+            &self.signature,
+            &self.spki,
+            None,
+        )
     }
 
     /// Extensions from the extensionRequest attribute; `range` is relative to `der`.
