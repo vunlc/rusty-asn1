@@ -217,4 +217,15 @@ mod tests {
         assert_eq!(decode_input(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), Err(InputError::NotRecognised));
         assert_eq!(decode_input(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]), Err(InputError::NotRecognised));
     }
+    #[test] fn ordinary_non_asn1_files_are_not_recognised() {
+        assert_eq!(decode_input(b"{\n  \"a\": 1\n}\n"), Err(InputError::NotRecognised));
+        let prose = b"The quick brown fox jumps over the lazy dog, and then it wanders off into the forest to look for lunch.";
+        assert_eq!(decode_input(prose), Err(InputError::NotRecognised));
+        let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0x3e, 0, 1, 0, 0, 0];
+        elf.extend([0x40, 0x10, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0]);
+        elf.extend([0u8; 24]);
+        elf.extend([0x40, 0, 0x38, 0, 0x0d, 0, 0x40, 0, 0x1e, 0, 0x1d, 0]);
+        elf.extend(b"\x55\x48\x89\xe5\xb8\x01\x00\x00\x00\x5d\xc3".repeat(20));
+        assert_eq!(decode_input(&elf), Err(InputError::NotRecognised));
+    }
 }

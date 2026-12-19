@@ -175,6 +175,7 @@ fn malformed_node(tree: &mut Tree, tag: Tag, tag_bytes: std::ops::Range<usize>, 
         children: Vec::new(),
         depth: depth.min(usize::from(u16::MAX)) as u16,
         error: Some(message.to_string()),
+        truncated: false,
     });
     if let Some(p) = parent {
         tree.nodes[p].children.push(id);
@@ -227,6 +228,7 @@ fn add_element(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize, parent: 
         parent,
         children: Vec::new(),
         depth: depth.min(usize::from(u16::MAX)) as u16,
+        truncated: err.is_some(),
         error: err,
     };
     let mut child_start = h.header_end;
@@ -331,7 +333,7 @@ pub fn parse(bytes: &[u8]) -> Result<Tree, ParseError> {
 
 /// Whether `bytes` are plausibly a (possibly damaged) DER/BER file.
 /// Either every root is error-free and roots plus trailing zero padding
-/// cover the input, or the first root is constructed with children and its
+/// cover the input, or the first root is truncated and constructed with children and its
 /// first-child chain is sound: each node is error-free, or truncated,
 /// constructed and itself has a first child to continue with.
 pub fn is_plausible_der(bytes: &[u8]) -> bool {
@@ -341,18 +343,18 @@ pub fn is_plausible_der(bytes: &[u8]) -> bool {
         return true;
     }
     let mut id = tree.roots[0];
-    if !tree.node(id).tag.constructed || tree.node(id).children.is_empty() {
+    let root = tree.node(id);
+    if !root.truncated || !root.tag.constructed || root.children.is_empty() {
         return false;
     }
     loop {
         let n = tree.node(id);
-        match &n.error {
-            None => return true,
-            Some(e) if e.starts_with("declared length") && n.tag.constructed => match n.children.first() {
-                Some(&c) => id = c,
-                None => return false,
-            },
-            Some(_) => return false,
+        if n.error.is_none() {
+            return true;
+        }
+        match n.children.first() {
+            Some(&c) if n.truncated && n.tag.constructed => id = c,
+            _ => return false,
         }
     }
 }

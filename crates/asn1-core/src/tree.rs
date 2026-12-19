@@ -19,6 +19,8 @@ pub struct Node {
     pub children: Vec<NodeId>,
     pub depth: u16,
     pub error: Option<String>,
+    /// Declared length exceeds the bytes available.
+    pub truncated: bool,
 }
 
 impl Node {
