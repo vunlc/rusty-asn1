@@ -7,7 +7,7 @@ use crate::icons;
 use crate::state::ViewToggles;
 use asn1_core::oid::OidRegistry;
 use asn1_core::search;
-use asn1_core::tree::{NodeId, NodePath, Tree};
+use asn1_core::tree::{NodeId, Tree};
 use asn1_core::value::preview;
 use egui::epaint::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
@@ -49,59 +49,66 @@ pub struct TreeOutput {
     pub actions: Vec<NodeAction>,
 }
 
-/// Every node at depth 0 or 1 that has children.
-pub fn default_expanded(tree: &Tree) -> HashSet<NodePath> {
-    tree.nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.depth <= 1 && !n.children.is_empty())
-        .map(|(id, _)| tree.path_of(id))
-        .collect()
+/// The start value of the path hashes; a root's hash mixes this with its index.
+const PATH_SEED: u64 = 0x5253_4E31_2E70_6174;
+
+/// The hash of the child at `index` of the element whose path hashes to `parent`.
+/// Equal paths give equal hashes in any tree, so expansion follows paths across edits.
+fn mix(parent: u64, index: usize) -> u64 {
+    // SplitMix64's finaliser, a bijection, over the parent hash and an odd multiple of the index.
+    let mut z = parent
+        ^ (index as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
-/// Every node that has children.
-pub fn expand_all(tree: &Tree) -> HashSet<NodePath> {
-    tree.nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| !n.children.is_empty())
-        .map(|(id, _)| tree.path_of(id))
-        .collect()
+/// The path hash of every node, indexed by node id: one pass over the tree.
+pub(crate) fn path_hashes(tree: &Tree) -> Vec<u64> {
+    let mut hashes = vec![0; tree.count()];
+    let mut stack: Vec<NodeId> = Vec::new();
+    for (i, &root) in tree.roots.iter().enumerate() {
+        hashes[root] = mix(PATH_SEED, i);
+        stack.push(root);
+    }
+    while let Some(id) = stack.pop() {
+        let parent = hashes[id];
+        for (i, &child) in tree.node(id).children.iter().enumerate() {
+            hashes[child] = mix(parent, i);
+            stack.push(child);
+        }
+    }
+    hashes
 }
 
-/// Rows in pre-order, descending only into expanded nodes. Iterative, so depth is not limited by the stack.
-pub fn visible_rows(tree: &Tree, expanded: &HashSet<NodePath>) -> Vec<NodeId> {
+/// The path hash of one node, from its path: O(depth).
+pub(crate) fn path_hash(tree: &Tree, id: NodeId) -> u64 {
+    tree.path_of(id)
+        .0
+        .iter()
+        .fold(PATH_SEED, |hash, &index| mix(hash, index))
+}
+
+/// Rows in pre-order, descending only into nodes whose path hash is in `expanded`. Iterative, so depth is not
+/// limited by the stack.
+pub fn visible_rows(tree: &Tree, expanded: &HashSet<u64>, hashes: &[u64]) -> Vec<NodeId> {
     let mut rows = Vec::new();
-    let mut path = NodePath(Vec::new());
     let mut stack: Vec<(&[NodeId], usize)> = vec![(&tree.roots, 0)];
     while let Some(top) = stack.last_mut() {
         let Some(&id) = top.0.get(top.1) else {
             stack.pop();
-            path.0.pop();
             continue;
         };
-        let index = top.1;
         top.1 += 1;
         rows.push(id);
         let children = &tree.node(id).children;
-        if !children.is_empty() {
-            path.0.push(index);
-            if expanded.contains(&path) {
-                stack.push((children, 0));
-            } else {
-                path.0.pop();
-            }
+        if !children.is_empty() && expanded.contains(&hashes[id]) {
+            stack.push((children, 0));
         }
     }
     rows
-}
-
-/// Expand every ancestor of `id`.
-pub fn reveal(tree: &Tree, expanded: &mut HashSet<NodePath>, id: NodeId) {
-    let path = tree.path_of(id).0;
-    for len in 1..path.len() {
-        expanded.insert(NodePath(path[..len].to_vec()));
-    }
 }
 
 impl DocTab {
@@ -114,32 +121,10 @@ impl DocTab {
     /// Select `id`, expand its ancestors and scroll it into view.
     pub fn select(&mut self, id: NodeId) {
         let Some(doc) = &self.doc else { return };
-        let tree = doc.tree();
-        let before = self.expanded.len();
-        reveal(tree, &mut self.expanded, id);
-        let path = tree.path_of(id);
-        if self.expanded.len() != before {
-            self.invalidate_rows();
-        }
+        let path = doc.tree().path_of(id);
+        self.reveal(id);
         self.selected = Some(path);
         self.scroll_to_selected = true;
-    }
-
-    fn set_expanded(&mut self, id: NodeId, open: bool) {
-        let Some(doc) = &self.doc else { return };
-        let path = doc.tree().path_of(id);
-        if open {
-            self.expanded.insert(path);
-        } else {
-            self.expanded.remove(&path);
-        }
-        self.invalidate_rows();
-    }
-
-    fn is_expanded(&self, id: NodeId) -> bool {
-        self.doc
-            .as_ref()
-            .is_some_and(|d| self.expanded.contains(&d.tree().path_of(id)))
     }
 
     /// Recompute the search hits and select the first one.
@@ -271,8 +256,7 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
                 icon(icons::ui(&egui_ctx, "collapse-all"), 16.0).alt_text("Collapse all"),
             );
             if ui.add(collapse).on_hover_text("Collapse all").clicked() {
-                tab.expanded.clear();
-                tab.invalidate_rows();
+                tab.collapse_all();
             }
             let expand = Button::image(
                 icon(icons::ui(&egui_ctx, "expand-all"), 16.0).alt_text("Expand all"),
@@ -282,10 +266,8 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
                 .on_hover_text("Expand all")
                 .on_disabled_hover_text("Too many elements to expand at once")
                 .clicked()
-                && let Some(doc) = &tab.doc
             {
-                tab.expanded = expand_all(doc.tree());
-                tab.invalidate_rows();
+                tab.expand_all();
             }
             if let Some(labels) = &tab.labels {
                 let accent = ui.visuals().selection.bg_fill;
@@ -494,7 +476,7 @@ fn row(
     let chevron_rect = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(16.0, ROW_HEIGHT));
     let mut clicked_chevron = false;
     if !node.children.is_empty() {
-        let open = tab.expanded.contains(&tree.path_of(id));
+        let open = tab.is_expanded(id);
         let name = if open {
             "chevron-down"
         } else {
@@ -614,14 +596,92 @@ fn ctx_label(tab: &DocTab, id: NodeId) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+
+    fn tab(bytes: &[u8]) -> DocTab {
+        let schemas = asn1_core::schema::SchemaSet::bundled();
+        DocTab::from_bytes("t", bytes.to_vec(), None, &schemas)
+    }
 
     #[test]
     fn crl_default_expansion_is_small() {
-        let raw = include_bytes!("../../../assets/samples/X509_CRL.crl");
-        let b = asn1_core::input::decode_input(raw).unwrap().bytes;
-        let t = asn1_core::parse::parse(&b).unwrap();
-        assert!(visible_rows(&t, &default_expanded(&t)).len() <= 200);
+        let mut t = tab(include_bytes!("../../../assets/samples/X509_CRL.crl"));
+        assert!(t.visible_rows().len() <= 200);
+    }
+
+    /// A chain of SEQUENCEs `depth` deep around a NULL.
+    fn chain(depth: usize) -> Vec<u8> {
+        let mut len = 2usize;
+        let mut headers = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let mut h = vec![0x30];
+            match len {
+                0..0x80 => h.push(len as u8),
+                0x80..0x100 => h.extend([0x81, len as u8]),
+                0x100..0x10000 => h.extend([0x82, (len >> 8) as u8, len as u8]),
+                _ => h.extend([0x83, (len >> 16) as u8, (len >> 8) as u8, len as u8]),
+            }
+            len += h.len();
+            headers.push(h);
+        }
+        let mut out = Vec::with_capacity(len);
+        for h in headers.iter().rev() {
+            out.extend(h);
+        }
+        out.extend([0x05, 0x00]);
+        out
+    }
+
+    #[test]
+    fn selecting_the_deepest_node_is_linear() {
+        let depth = 50_000;
+        let mut t = tab(&chain(depth));
+        let deepest = t.doc.as_ref().unwrap().tree().count() - 1;
+        assert_eq!(deepest, depth);
+        let started = std::time::Instant::now();
+        t.select(deepest);
+        assert_eq!(t.visible_rows().len(), depth + 1);
+        // Selecting again, as a search hit or a hex click would, finds everything expanded already.
+        t.select(deepest);
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 2.0, "took {elapsed:?}");
+        assert!(t.expanded_count() <= depth, "{}", t.expanded_count());
+        assert_eq!(
+            t.selected,
+            Some(t.doc.as_ref().unwrap().tree().path_of(deepest))
+        );
+    }
+
+    #[test]
+    fn expansion_follows_paths_across_edits() {
+        let mut t = tab(&[0x30, 0x07, 0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x01]);
+        t.collapse_all();
+        t.reveal(3);
+        assert_eq!(t.visible_rows(), &[0, 1, 2, 3]);
+        // Re-parsing the same bytes gives a new document; the same paths stay expanded.
+        t.doc = Some(
+            asn1_core::document::Document::from_bytes(t.doc.as_ref().unwrap().bytes().to_vec())
+                .unwrap(),
+        );
+        t.doc_changed();
+        assert_eq!(t.visible_rows(), &[0, 1, 2, 3]);
+        t.collapse_subtree(1);
+        assert_eq!(t.visible_rows(), &[0, 1]);
+        assert!(t.is_expanded(0) && !t.is_expanded(1) && !t.is_expanded(2));
+        t.expand_subtree(0);
+        assert_eq!(t.visible_rows(), &[0, 1, 2, 3]);
+        assert_eq!(t.expanded_count(), 3);
+    }
+
+    #[test]
+    fn path_hashes_match_the_per_node_hash() {
+        let t = tab(include_bytes!("../../../assets/samples/X509.cer"));
+        let tree = t.doc.as_ref().unwrap().tree();
+        let all = path_hashes(tree);
+        for id in tree.preorder() {
+            assert_eq!(all[id], path_hash(tree, id));
+        }
+        let distinct: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len());
     }
 
     #[test]
@@ -629,9 +689,9 @@ mod tests {
         let b = asn1_core::input::decode_text("30 05 30 03 02 01 01")
             .unwrap()
             .bytes;
-        let t = asn1_core::parse::parse(&b).unwrap();
-        let mut e = HashSet::new();
-        reveal(&t, &mut e, 2);
-        assert_eq!(visible_rows(&t, &e), vec![0, 1, 2]);
+        let mut t = tab(&b);
+        t.collapse_all();
+        t.reveal(2);
+        assert_eq!(t.visible_rows(), &[0, 1, 2]);
     }
 }

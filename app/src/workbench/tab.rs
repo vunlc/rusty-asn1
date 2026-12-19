@@ -21,7 +21,11 @@ pub struct DocTab {
     pub doc: Option<Document>,
     pub view: TabView,
     pub selected: Option<NodePath>,
-    pub expanded: HashSet<NodePath>,
+    /// The expanded elements, by path hash (see `tree_view::path_hashes`): changed only through the methods
+    /// below, which keep the visible rows in step.
+    expanded: HashSet<u64>,
+    /// The path hash of every node of the current document, computed once per document generation.
+    path_hashes: Option<PathHashes>,
     pub labels: Option<Labels>,
     pub input_text: String,
     pub input_error: Option<String>,
@@ -67,6 +71,12 @@ pub struct DocTab {
     pub(crate) derived_private: bool,
 }
 
+/// Path hashes plus the document generation and node count they were computed for.
+struct PathHashes {
+    key: (u64, usize),
+    hashes: Vec<u64>,
+}
+
 /// The visible rows plus what they were computed from.
 pub(crate) struct RowsCache {
     key: (u64, u64),
@@ -110,6 +120,7 @@ impl DocTab {
             view: TabView::Input,
             selected: None,
             expanded: HashSet::new(),
+            path_hashes: None,
             labels: None,
             input_text: String::new(),
             input_error: None,
@@ -138,7 +149,7 @@ impl DocTab {
         }
     }
 
-    /// Call after changing `expanded` directly; rebuilds the visible rows.
+    /// Rebuild the visible rows on the next frame.
     pub fn invalidate_rows(&mut self) {
         self.expansion_generation += 1;
         self.rows_cache = None;
@@ -149,6 +160,7 @@ impl DocTab {
     pub fn doc_changed(&mut self) {
         self.doc_generation += 1;
         self.rows_cache = None;
+        self.path_hashes = None;
         self.hex_scrolled = None;
         self.hex_pending_scroll = None;
         self.clear_search_results();
@@ -171,13 +183,170 @@ impl DocTab {
 
     /// The rows the tree view shows, in order. Cached until the expansion or the document changes.
     pub fn visible_rows(&mut self) -> &[NodeId] {
+        self.ensure_path_hashes();
         let Some(doc) = &self.doc else { return &[] };
         let key = (self.doc_generation, self.expansion_generation);
         if self.rows_cache.as_ref().is_none_or(|c| c.key != key) {
-            let rows = super::tree_view::visible_rows(doc.tree(), &self.expanded);
+            let hashes = self.path_hashes.as_ref().map_or(&[][..], |h| &h.hashes);
+            let rows = super::tree_view::visible_rows(doc.tree(), &self.expanded, hashes);
             self.rows_cache = Some(RowsCache { key, rows });
         }
         self.rows_cache.as_ref().map_or(&[], |c| c.rows.as_slice())
+    }
+
+    /// Compute the path hashes of the current document unless they are up to date.
+    fn ensure_path_hashes(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let key = (self.doc_generation, doc.tree().count());
+        if self.path_hashes.as_ref().is_none_or(|h| h.key != key) {
+            let hashes = super::tree_view::path_hashes(doc.tree());
+            self.path_hashes = Some(PathHashes { key, hashes });
+        }
+    }
+
+    /// The path hash of `id`: from the cache when it is up to date, else from the node's path.
+    fn path_hash(&self, id: NodeId) -> Option<u64> {
+        let doc = self.doc.as_ref()?;
+        let tree = doc.tree();
+        if id >= tree.count() {
+            return None;
+        }
+        let key = (self.doc_generation, tree.count());
+        Some(match &self.path_hashes {
+            Some(h) if h.key == key => h.hashes[id],
+            _ => super::tree_view::path_hash(tree, id),
+        })
+    }
+
+    /// Whether `id` shows its children.
+    pub fn is_expanded(&self, id: NodeId) -> bool {
+        self.path_hash(id)
+            .is_some_and(|h| self.expanded.contains(&h))
+    }
+
+    /// How many elements are expanded.
+    pub fn expanded_count(&self) -> usize {
+        self.expanded.len()
+    }
+
+    /// Expand or collapse one element.
+    pub fn set_expanded(&mut self, id: NodeId, open: bool) {
+        self.ensure_path_hashes();
+        let Some(hash) = self.path_hash(id) else {
+            return;
+        };
+        let changed = if open {
+            self.expanded.insert(hash)
+        } else {
+            self.expanded.remove(&hash)
+        };
+        if changed {
+            self.invalidate_rows();
+        }
+    }
+
+    /// Expand the nodes with children that `keep` accepts (by id), replacing the expansion when `replace`.
+    fn expand_where(
+        &mut self,
+        replace: bool,
+        keep: impl Fn(&asn1_core::tree::Tree, NodeId) -> bool,
+    ) {
+        self.ensure_path_hashes();
+        if replace {
+            self.expanded.clear();
+        }
+        if let (Some(doc), Some(hashes)) = (&self.doc, &self.path_hashes) {
+            let tree = doc.tree();
+            for id in tree.preorder() {
+                if !tree.node(id).children.is_empty() && keep(tree, id) {
+                    self.expanded.insert(hashes.hashes[id]);
+                }
+            }
+        }
+        self.invalidate_rows();
+    }
+
+    /// The expansion a newly opened document starts with: every element at depth 0 or 1 that has children.
+    pub fn expand_default(&mut self) {
+        self.expand_where(true, |tree, id| tree.node(id).depth <= 1);
+    }
+
+    /// Expand every element that has children.
+    pub fn expand_all(&mut self) {
+        self.expand_where(true, |_, _| true);
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.invalidate_rows();
+    }
+
+    /// Expand `id` and everything inside it.
+    pub fn expand_subtree(&mut self, id: NodeId) {
+        let Some(range) = self.subtree(id) else {
+            return;
+        };
+        self.expand_where(false, |_, sub| range.contains(&sub));
+    }
+
+    /// Collapse `id` and everything inside it.
+    pub fn collapse_subtree(&mut self, id: NodeId) {
+        let Some(range) = self.subtree(id) else {
+            return;
+        };
+        self.ensure_path_hashes();
+        if let Some(hashes) = &self.path_hashes {
+            for sub in range {
+                self.expanded.remove(&hashes.hashes[sub]);
+            }
+        }
+        self.invalidate_rows();
+    }
+
+    /// The ids of `id` and its descendants, which follow it in the arena.
+    fn subtree(&self, id: NodeId) -> Option<std::ops::Range<NodeId>> {
+        let tree = self.doc.as_ref()?.tree();
+        let end = tree.nodes.get(id)?.end;
+        let inside = tree.nodes[id..]
+            .iter()
+            .take_while(|n| n.start < end)
+            .count();
+        Some(id..id + inside.max(1))
+    }
+
+    /// Expand every ancestor of `id`: O(depth).
+    pub fn reveal(&mut self, id: NodeId) {
+        self.ensure_path_hashes();
+        let (Some(doc), Some(hashes)) = (&self.doc, &self.path_hashes) else {
+            return;
+        };
+        let tree = doc.tree();
+        if id >= tree.count() {
+            return;
+        }
+        let mut changed = false;
+        for ancestor in tree.ancestors(id) {
+            changed |= self.expanded.insert(hashes.hashes[ancestor]);
+        }
+        if changed {
+            self.invalidate_rows();
+        }
+    }
+
+    /// After the document changed: forget expanded elements that no longer exist or no longer have children.
+    pub fn prune_expansion(&mut self) {
+        self.ensure_path_hashes();
+        let (Some(doc), Some(hashes)) = (&self.doc, &self.path_hashes) else {
+            return;
+        };
+        let tree = doc.tree();
+        let live: HashSet<u64> = tree
+            .preorder()
+            .filter(|&id| !tree.node(id).children.is_empty())
+            .map(|id| hashes.hashes[id])
+            .collect();
+        self.expanded.retain(|h| live.contains(h));
+        self.invalidate_rows();
     }
 
     /// Decode and parse `bytes`. On failure the tab opens in the input view with a message.
@@ -196,8 +365,8 @@ impl DocTab {
                     Ok(doc) => {
                         tab.format = format;
                         tab.pem_labels = pem_labels;
-                        tab.expanded = super::tree_view::default_expanded(doc.tree());
                         tab.doc = Some(doc);
+                        tab.expand_default();
                         tab.relabel(schemas);
                         tab.view = TabView::Tree;
                         None

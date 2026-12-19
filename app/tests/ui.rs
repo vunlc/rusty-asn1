@@ -569,7 +569,7 @@ fn same_size_edit_refreshes_rows() {
     let before = tab.visible_rows().len();
     let key = tab.doc_generation;
     // Same node count and byte length, different shape: a sequence of two integers becomes one nested.
-    tab.expanded.clear();
+    tab.collapse_all();
     tab.doc = Some(
         asn1_core::document::Document::from_bytes(vec![
             0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02,
@@ -602,7 +602,7 @@ fn clicking_hex_byte_selects_node_and_reveals_it() {
     let bytes = std::fs::read("../assets/samples/X509.cer").unwrap();
     h.state_mut().open_bytes("X509.cer".into(), bytes, None);
     h.run();
-    h.state_mut().tabs[0].expanded.clear();
+    h.state_mut().tabs[0].collapse_all();
     h.state_mut().tabs[0].invalidate_rows();
     h.run();
     // The first row of the hex view; the byte at offset 9 is the version INTEGER's tag.

@@ -188,14 +188,7 @@ fn error_text(e: &std::io::Error) -> String {
 /// Everything derived from the old tree is dropped; the selection follows `select` when given.
 pub fn finish_edit(tab: &mut DocTab, schemas: &SchemaSet, select: Option<NodeId>) {
     tab.doc_changed();
-    if let Some(doc) = &tab.doc {
-        let tree = doc.tree();
-        tab.expanded.retain(|p| {
-            tree.by_path(p)
-                .is_some_and(|id| !tree.node(id).children.is_empty())
-        });
-    }
-    tab.invalidate_rows();
+    tab.prune_expansion();
     tab.relabel(schemas);
     if let Some(id) = select {
         tab.select(id);
@@ -350,28 +343,15 @@ pub fn handle(app: &mut RustyApp, index: usize, action: NodeAction, ctx: &egui::
             }
         }
         NodeAction::Expand(ref path) | NodeAction::Collapse(ref path) => {
-            let expand = matches!(action, NodeAction::Expand(_));
             let tab = &mut app.tabs[index];
-            let Some(doc) = &tab.doc else { return };
-            let Some(id) = doc.tree().by_path(path) else {
+            let Some(id) = tab.doc.as_ref().and_then(|d| d.tree().by_path(path)) else {
                 return;
             };
-            if expand {
-                let tree = doc.tree();
-                let end = tree.node(id).end;
-                let inside = tree.nodes[id..]
-                    .iter()
-                    .take_while(|n| n.start < end)
-                    .count();
-                for sub in id..id + inside {
-                    if !tree.node(sub).children.is_empty() {
-                        tab.expanded.insert(tree.path_of(sub));
-                    }
-                }
+            if matches!(action, NodeAction::Expand(_)) {
+                tab.expand_subtree(id);
             } else {
-                tab.expanded.retain(|p| !p.0.starts_with(&path.0));
+                tab.collapse_subtree(id);
             }
-            tab.invalidate_rows();
         }
         NodeAction::AddElement(path) => {
             let tab = &mut app.tabs[index];

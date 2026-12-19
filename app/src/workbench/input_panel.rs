@@ -1,7 +1,7 @@
 //! The input-text view: edit PEM, Base64 or hex and watch the structure follow.
 
 use super::tab::LoadFailure;
-use super::{DocTab, TabView, tree_view};
+use super::{DocTab, TabView};
 use asn1_core::convert::{BinaryFormat, encode_as};
 use asn1_core::document::Document;
 use asn1_core::input::{InputFormat, decode_text};
@@ -54,15 +54,12 @@ pub fn apply_input(tab: &mut DocTab, schemas: &SchemaSet) -> bool {
     tab.pem_labels = pem_labels;
     tab.dirty_outside_history = if changed { true } else { was_dirty };
     tab.input_error = None;
-    if let Some(doc) = &tab.doc {
-        if first {
-            tab.expanded = tree_view::default_expanded(doc.tree());
-        } else {
-            tab.expanded.retain(|p| doc.tree().by_path(p).is_some());
-        }
-    }
-    tab.invalidate_rows();
     tab.doc_changed();
+    if first {
+        tab.expand_default();
+    } else {
+        tab.prune_expansion();
+    }
     tab.input_generation = Some(tab.doc_generation);
     tab.relabel(schemas);
     true

@@ -4,7 +4,7 @@ use crate::app::{RustyApp, Screen, ToolKind};
 use crate::icons;
 use crate::theme::ThemePref;
 use crate::workbench::actions::{self, NodeAction};
-use crate::workbench::tree_view::{self, EXPAND_ALL_LIMIT};
+use crate::workbench::tree_view::EXPAND_ALL_LIMIT;
 use crate::workbench::{TabView, input_panel, open};
 use egui::{Atom, Button, Image, Key, KeyboardShortcut, Modifiers, vec2};
 
@@ -175,11 +175,11 @@ pub fn run(app: &mut RustyApp, id: &str) {
         }
         "expand-all" | "collapse-all" => {
             if let Some(tab) = app.tabs.get_mut(index) {
-                match (&tab.doc, id) {
-                    (Some(doc), "expand-all") => tab.expanded = tree_view::expand_all(doc.tree()),
-                    _ => tab.expanded.clear(),
+                if id == "expand-all" {
+                    tab.expand_all();
+                } else {
+                    tab.collapse_all();
                 }
-                tab.invalidate_rows();
             }
         }
         "tool-dump" => app.screen = Screen::Tool(ToolKind::Dump),
