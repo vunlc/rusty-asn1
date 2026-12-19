@@ -320,7 +320,18 @@ impl RustyApp {
             .collect()
     }
 
+    /// Parse text typed in the input view whose debounced re-parse hasn't run yet, so what the text holds (a
+    /// private key, say) is known before the session is written.
+    fn apply_pending_input(&mut self) {
+        for tab in &mut self.tabs {
+            if tab.input_edited_at.is_some() {
+                crate::workbench::input_panel::reparse(tab, &self.schemas);
+            }
+        }
+    }
+
     pub fn save_session_now(&mut self) {
+        self.apply_pending_input();
         self.session_pending = false;
         self.session_since = None;
         if let Err(e) = state::save_session(&self.config_dir, &self.session_tabs()) {

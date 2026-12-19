@@ -202,7 +202,7 @@ fn paste_text(app: &mut RustyApp) {
     app.new_pasted_tab();
     if let Some(tab) = app.active.and_then(|i| app.tabs.get_mut(i)) {
         tab.input_text = text;
-        input_panel::apply_input(tab);
+        input_panel::apply_input(tab, &app.schemas);
     }
     app.mark_session_changed();
 }
@@ -379,5 +379,39 @@ mod tests {
         assert!(!app.modal_open());
         assert!(app.toasts.is_empty());
         assert!(enabled(&app, "settings"));
+    }
+
+    /// The Base64 body of a PKCS #8 private key, without the PEM armour.
+    fn bare_base64_key() -> String {
+        let pem = include_str!("../../assets/samples/PKCS8_RSA_PRIVATE.pem");
+        pem.lines().filter(|l| !l.starts_with("-----")).collect()
+    }
+
+    #[test]
+    fn pasted_base64_private_key_stays_out_of_the_session() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RustyApp::new_for_test(&ctx, dir.path().to_path_buf());
+        app.text_clipboard = actions::TextClipboard::Fake(Some(bare_base64_key()));
+        run(&mut app, "paste-text");
+        assert!(app.tabs[0].doc.is_some());
+        assert!(app.tabs[0].holds_private_key());
+        app.save_session_now();
+        let stored = crate::state::load_session(dir.path());
+        assert!(stored.iter().all(|t| t.unsaved_b64.is_none()), "{stored:?}");
+    }
+
+    #[test]
+    fn a_key_typed_just_before_quitting_stays_out_of_the_session() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RustyApp::new_for_test(&ctx, dir.path().to_path_buf());
+        app.new_input_tab();
+        // Typed, but the debounced re-parse hasn't run yet.
+        app.tabs[0].input_text = bare_base64_key();
+        input_panel::text_edited(&mut app.tabs[0], 0.0);
+        app.save_session_now();
+        let stored = crate::state::load_session(dir.path());
+        assert!(stored.is_empty(), "{stored:?}");
     }
 }

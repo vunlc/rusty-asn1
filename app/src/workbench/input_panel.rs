@@ -21,10 +21,10 @@ pub(crate) fn text_edited(tab: &mut DocTab, now: f64) {
     tab.restore_failed = None;
 }
 
-/// Parse the input text. On success the document is replaced (an edit of the bytes leaves the tab dirty);
-/// on failure the last good document stays and `input_error` says why. Blank text changes nothing.
-/// Returns whether the document was replaced.
-pub fn apply_input(tab: &mut DocTab) -> bool {
+/// Parse the input text. On success the document is replaced (an edit of the bytes leaves the tab dirty) and
+/// its schema labels recomputed, so a pasted key is known to be one at once; on failure the last good document
+/// stays and `input_error` says why. Blank text changes nothing. Returns whether the document was replaced.
+pub fn apply_input(tab: &mut DocTab, schemas: &SchemaSet) -> bool {
     if tab.input_text.trim().is_empty() {
         tab.input_error = None;
         return false;
@@ -54,7 +54,6 @@ pub fn apply_input(tab: &mut DocTab) -> bool {
     tab.pem_labels = pem_labels;
     tab.dirty_outside_history = if changed { true } else { was_dirty };
     tab.input_error = None;
-    tab.labels = None;
     if let Some(doc) = &tab.doc {
         if first {
             tab.expanded = tree_view::default_expanded(doc.tree());
@@ -65,17 +64,14 @@ pub fn apply_input(tab: &mut DocTab) -> bool {
     tab.invalidate_rows();
     tab.doc_changed();
     tab.input_generation = Some(tab.doc_generation);
+    tab.relabel(schemas);
     true
 }
 
-/// Re-parse now and recompute the schema labels. Returns whether the document was replaced.
+/// Re-parse now, without waiting for the debounce. Returns whether the document was replaced.
 pub fn reparse(tab: &mut DocTab, schemas: &SchemaSet) -> bool {
     tab.input_edited_at = None;
-    let ok = apply_input(tab);
-    if ok {
-        tab.relabel(schemas);
-    }
-    ok
+    apply_input(tab, schemas)
 }
 
 /// Regenerate the text from the document when the document changed since the text was made.
@@ -201,10 +197,18 @@ mod tests {
 
     const GOOD: [u8; 5] = [0x30, 3, 2, 1, 1];
 
+    fn schemas() -> SchemaSet {
+        SchemaSet::bundled()
+    }
+
+    fn apply(tab: &mut DocTab) -> bool {
+        apply_input(tab, &schemas())
+    }
+
     fn parsed(text: &str) -> DocTab {
         let mut tab = DocTab::new_input("t");
         tab.input_text = text.into();
-        apply_input(&mut tab);
+        apply(&mut tab);
         tab
     }
 
@@ -212,10 +216,10 @@ mod tests {
     fn apply_input_parses_and_keeps_last_good_doc() {
         let mut tab = DocTab::new_input("t");
         tab.input_text = "MAMCAQE=".into();
-        apply_input(&mut tab);
+        apply(&mut tab);
         assert_eq!(tab.doc.as_ref().unwrap().bytes(), &GOOD);
         tab.input_text = "%%".into();
-        apply_input(&mut tab);
+        apply(&mut tab);
         assert_eq!(
             tab.input_error.as_deref(),
             Some(
@@ -253,7 +257,7 @@ mod tests {
         let mut tab = parsed("MAMCAQE=");
         assert!(!tab.is_dirty(), "the first parse is not an edit");
         tab.input_text = "30 03 02 01 02".into();
-        apply_input(&mut tab);
+        apply(&mut tab);
         assert!(tab.is_dirty());
     }
 
@@ -261,11 +265,11 @@ mod tests {
     fn reparse_with_identical_bytes_keeps_dirtiness() {
         let mut tab = parsed("MAMCAQE=");
         tab.input_text = "30 03 02 01 01".into();
-        apply_input(&mut tab);
+        apply(&mut tab);
         assert!(!tab.is_dirty());
         tab.dirty_outside_history = true;
         tab.input_text = "MAMCAQE=".into();
-        apply_input(&mut tab);
+        apply(&mut tab);
         assert!(tab.is_dirty());
     }
 
@@ -287,10 +291,10 @@ mod tests {
     fn empty_text_clears_error_and_keeps_doc() {
         let mut tab = parsed("MAMCAQE=");
         tab.input_text = "%%".into();
-        apply_input(&mut tab);
+        apply(&mut tab);
         assert!(tab.input_error.is_some());
         tab.input_text = "  \n".into();
-        apply_input(&mut tab);
+        apply(&mut tab);
         assert!(tab.input_error.is_none());
         assert_eq!(tab.doc.as_ref().unwrap().bytes(), &GOOD);
     }
@@ -317,7 +321,7 @@ mod tests {
     fn regeneration_never_overwrites_failing_text() {
         let mut tab = parsed("MAMCAQE=");
         tab.input_text = "%%".into();
-        apply_input(&mut tab);
+        apply(&mut tab);
         tab.doc_changed(); // as if edited in the tree
         sync_input_text(&mut tab);
         assert_eq!(tab.input_text, "%%");

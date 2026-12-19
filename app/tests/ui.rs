@@ -690,7 +690,8 @@ fn input_view_snapshot() {
     h.run();
     // Text that is not ASN.1 input: the real parse error banner.
     h.state_mut().tabs[0].input_text = "30 82 01 91 30 81 xyz!".into();
-    rusty_asn1::workbench::input_panel::apply_input(&mut h.state_mut().tabs[0]);
+    let app = h.state_mut();
+    rusty_asn1::workbench::input_panel::apply_input(&mut app.tabs[0], &app.schemas);
     assert!(h.state().tabs[0].input_error.is_some());
     h.run();
     h.hover_at(egui::pos2(900.0, 700.0));
