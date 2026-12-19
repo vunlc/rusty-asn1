@@ -89,16 +89,20 @@ impl Atv {
     }
 }
 
-fn is_spoofy(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+/// Characters displayed unescaped: ASCII graphic, space, and non-ASCII
+/// alphanumerics. The Hangul filler letters count as alphabetic but are blank, so
+/// they are excluded.
+fn shown_as_is(c: char) -> bool {
+    c.is_ascii_graphic()
+        || c == ' '
+        || (!c.is_ascii()
+            && c.is_alphanumeric()
+            && !matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'))
 }
 
-/// Escapes a value for display per RFC 4514 section 2.4. Control and invisible
-/// formatting characters become `\XX` UTF-8 hex escapes. `=` is left as is.
+/// Escapes a value for display per RFC 4514 section 2.4. Only ASCII graphic
+/// characters, spaces and non-ASCII alphanumerics are shown as is; every other
+/// character becomes `\XX` UTF-8 hex escapes. `=` is left as is.
 fn escape_value(s: &str) -> String {
     let n = s.chars().count();
     let mut out = String::new();
@@ -113,7 +117,7 @@ fn escape_value(s: &str) -> String {
                 out.push(c);
             }
             ' ' if i == n - 1 => out.push_str("\\ "),
-            c if is_spoofy(c) => {
+            c if !shown_as_is(c) {
                 let mut buf = [0u8; 4];
                 for b in c.encode_utf8(&mut buf).bytes() {
                     out.push_str(&format!("\\{b:02X}"));
@@ -449,6 +453,14 @@ mod tests {
         assert_eq!(one("a\u{200b}\u{feff}"), "CN=a\\E2\\80\\8B\\EF\\BB\\BF");
         assert_eq!(one("a\u{85}"), "CN=a\\C2\\85");
         assert_eq!(one("Zoë"), "CN=Zoë");
+        assert_eq!(one("a\u{e0041}"), "CN=a\\F3\\A0\\81\\81");
+        assert_eq!(one("a\u{fe0f}"), "CN=a\\EF\\B8\\8F");
+        assert_eq!(one("a\u{3164}"), "CN=a\\E3\\85\\A4");
+        assert_eq!(one("a\u{a0}b"), "CN=a\\C2\\A0b");
+        assert_eq!(one("a\u{2003}b"), "CN=a\\E2\\80\\83b");
+        for ok in ["Zürich", "東京", "Ελλάδα", "a b"] {
+            assert_eq!(one(ok), format!("CN={ok}"));
+        }
     }
 
     #[test]
