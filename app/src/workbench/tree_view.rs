@@ -32,6 +32,8 @@ pub struct ViewCtx<'a> {
     pub tab_id: usize,
     /// The app's element clipboard holds something to paste.
     pub has_clipboard: bool,
+    /// A modal dialog is open: the tree ignores the keyboard.
+    pub modal_open: bool,
 }
 
 /// What the tree view asks the app to do.
@@ -167,7 +169,9 @@ pub fn show_tree(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> TreeOutput {
     toolbar(ui, tab, ctx, &mut out);
     ui.add_space(2.0);
     ui.separator();
-    handle_keys(ui, tab, &mut out);
+    if !ctx.modal_open {
+        handle_keys(ui, tab, &mut out);
+    }
     rows(ui, tab, ctx, &mut out);
     out
 }
@@ -180,6 +184,8 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
     let egui_ctx = ui.ctx().clone();
     let big = tab.doc.as_ref().is_some_and(|d| d.tree().count() > EXPAND_ALL_LIMIT);
     let (can_undo, can_redo) = tab.doc.as_ref().map_or((false, false), |d| (d.can_undo(), d.can_redo()));
+    // A clean tab with a file is already saved; rewriting it would only normalise the file.
+    let can_save = tab.is_dirty() || tab.path.is_none();
     ui.horizontal(|ui| {
         let tool = |ui: &mut Ui, name: &str, text: &str, enabled: bool| {
             let button = Button::image(icon(icons::ui(&egui_ctx, name), 16.0).alt_text(text)).frame(false);
@@ -188,7 +194,7 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
         for (name, text, enabled, action) in [
             ("undo", "Undo", can_undo, NodeAction::Undo),
             ("redo", "Redo", can_redo, NodeAction::Redo),
-            ("save", "Save", true, NodeAction::Save),
+            ("save", "Save", can_save, NodeAction::Save),
             ("save-as", "Save As…", true, NodeAction::SaveAs),
         ] {
             if tool(ui, name, text, enabled) {

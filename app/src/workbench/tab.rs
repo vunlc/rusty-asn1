@@ -14,6 +14,8 @@ pub enum TabView {
 }
 
 pub struct DocTab {
+    /// Unique for the life of the app; dialogs refer to a tab by this, never by its position.
+    pub uid: u64,
     pub name: String,
     pub path: Option<PathBuf>,
     pub doc: Option<Document>,
@@ -95,7 +97,9 @@ impl LoadFailure {
 impl DocTab {
     /// A new, empty input-text document.
     pub fn new_input(name: impl Into<String>) -> Self {
+        static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             name: name.into(),
             path: None,
             doc: None,

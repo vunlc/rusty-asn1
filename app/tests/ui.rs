@@ -901,3 +901,44 @@ fn large_value_is_not_editable() {
     h.get_by_label("This value is 70000 bytes, too large to edit here. Use Save element as… to export it.");
     assert!(h.query_by_label("Apply").is_none());
 }
+
+#[test]
+fn shortcuts_are_ignored_while_the_close_prompt_is_open() {
+    let mut h = harness();
+    open_small(&mut h);
+    h.get_by_label("INTEGER").click();
+    h.run();
+    retype(&mut h, "Value", "2");
+    h.get_by_label("Apply").click();
+    h.run();
+    h.get_by_label("Close t").click();
+    h.run();
+    h.get_by_label_contains("Save changes to");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run();
+    assert_eq!(doc_bytes(&h), vec![0x30, 0x03, 0x02, 0x01, 0x02], "no undo behind the dialog");
+    assert!(h.state().close_prompt.is_some());
+    assert!(h.query_by_label("Save As").is_none(), "no Save As behind the dialog");
+}
+
+#[test]
+fn save_is_disabled_for_a_clean_file() {
+    let mut h = harness();
+    h.run();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.der");
+    std::fs::write(&path, [0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
+    h.state_mut().open_path(&path);
+    h.run();
+    assert!(h.get_by_label("Save").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Save As…").accesskit_node().is_disabled());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run();
+    assert!(!h.state().modal_open(), "Save on a clean file does nothing");
+    // An untitled tab can always be saved.
+    h.state_mut().open_bytes("u".into(), vec![0x05, 0x00], None);
+    h.run();
+    assert!(!h.get_by_label("Save").accesskit_node().is_disabled());
+}

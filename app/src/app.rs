@@ -69,12 +69,14 @@ pub struct RustyApp {
     pub config_dir: PathBuf,
     /// Element bytes from Copy element or Cut, pasted by the Paste items.
     pub clipboard: Option<Vec<u8>>,
+    /// The clipboard's element came from a tab holding a private key; a tab it is pasted into becomes one too.
+    pub clipboard_private: bool,
     /// Input for a tool opened from the workbench: a title and the bytes (View hashes).
     pub tool_input: Option<(String, Vec<u8>)>,
     /// The open Save As dialog.
     pub(crate) save_dialog: Option<crate::workbench::actions::SaveDialog>,
-    /// The tab whose close is waiting for "Save changes?".
-    pub close_prompt: Option<usize>,
+    /// The tab (by `DocTab::uid`) whose close is waiting for "Save changes?".
+    pub close_prompt: Option<u64>,
     pub(crate) untitled_counter: usize,
     session_pending: bool,
     session_since: Option<f64>,
@@ -151,6 +153,7 @@ impl RustyApp {
             pending_files: Vec::new(),
             config_dir,
             clipboard: None,
+            clipboard_private: false,
             tool_input: None,
             save_dialog: None,
             close_prompt: None,
@@ -264,6 +267,11 @@ impl RustyApp {
             self.last_save_error = Some(std::time::Instant::now());
             self.toast(text);
         }
+    }
+
+    /// Whether a modal dialog is open; the document behind it then ignores the keyboard.
+    pub fn modal_open(&self) -> bool {
+        self.close_prompt.is_some() || self.save_dialog.is_some()
     }
 
     /// Open decoded-or-not bytes as a new tab and activate it.

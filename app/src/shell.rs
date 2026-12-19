@@ -225,6 +225,7 @@ fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
 
 /// The active document: its tree, or the input view with the decode error.
 fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
+    let modal_open = app.modal_open();
     let Some(tab) = app.tabs.get_mut(index) else { return };
     let mut session_changed = false;
     egui::Panel::top("view_switch").show(ui, |ui| {
@@ -237,6 +238,7 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
                 toggles: &app.settings.view,
                 tab_id: index,
                 has_clipboard: app.clipboard.is_some(),
+                modal_open,
             };
             let mut out = None;
             let mut details_out = None;
@@ -262,7 +264,7 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
             // Actions name elements by path in the tree drawn this frame: once one edits, the rest are stale.
             let generation = app.tabs.get(index).map(|t| t.doc_generation);
             for action in out.actions.into_iter().chain(details_actions) {
-                if app.tabs.get(index).map(|t| t.doc_generation) != generation {
+                if app.tabs.get(index).map(|t| t.doc_generation) != generation || app.modal_open() {
                     break;
                 }
                 actions::handle(app, index, action, &ctx);
