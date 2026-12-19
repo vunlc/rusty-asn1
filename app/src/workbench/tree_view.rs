@@ -1,5 +1,7 @@
 //! The tree view: expansion helpers, row rendering, keyboard handling and the toolbar.
 
+use super::actions::{self, NodeAction};
+use super::details;
 use super::tab::DocTab;
 use crate::icons;
 use crate::state::ViewToggles;
@@ -28,6 +30,8 @@ pub struct ViewCtx<'a> {
     pub toggles: &'a ViewToggles,
     /// Keeps the scroll position of each tab apart.
     pub tab_id: usize,
+    /// The app's element clipboard holds something to paste.
+    pub has_clipboard: bool,
 }
 
 /// What the tree view asks the app to do.
@@ -37,6 +41,8 @@ pub struct TreeOutput {
     pub toggles: Option<ViewToggles>,
     /// The selection changed, so the session should be saved.
     pub selection_changed: bool,
+    /// Edits, clipboard and save requests for the app to carry out.
+    pub actions: Vec<NodeAction>,
 }
 
 /// Every node at depth 0 or 1 that has children.
@@ -173,9 +179,27 @@ fn icon<'a>(source: egui::ImageSource<'a>, size: f32) -> Image<'a> {
 fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
     let egui_ctx = ui.ctx().clone();
     let big = tab.doc.as_ref().is_some_and(|d| d.tree().count() > EXPAND_ALL_LIMIT);
+    let (can_undo, can_redo) = tab.doc.as_ref().map_or((false, false), |d| (d.can_undo(), d.can_redo()));
     ui.horizontal(|ui| {
+        let tool = |ui: &mut Ui, name: &str, text: &str, enabled: bool| {
+            let button = Button::image(icon(icons::ui(&egui_ctx, name), 16.0).alt_text(text)).frame(false);
+            ui.add_enabled(enabled, button).on_hover_text(text).clicked()
+        };
+        for (name, text, enabled, action) in [
+            ("undo", "Undo", can_undo, NodeAction::Undo),
+            ("redo", "Redo", can_redo, NodeAction::Redo),
+            ("save", "Save", true, NodeAction::Save),
+            ("save-as", "Save As…", true, NodeAction::SaveAs),
+        ] {
+            if tool(ui, name, text, enabled) {
+                out.actions.push(action);
+            }
+        }
+        ui.add_space(4.0);
         ui.add(icon(icons::ui(&egui_ctx, "search"), 16.0));
-        let field = ui.add(TextEdit::singleline(&mut tab.search).hint_text("Search").desired_width((ui.available_width() - 230.0).clamp(90.0, 220.0)));
+        let field = ui
+            .add(TextEdit::singleline(&mut tab.search).hint_text("Search").desired_width((ui.available_width() - 230.0).clamp(90.0, 220.0)))
+            .accessible_name("Search");
         let live = tab.doc.as_ref().is_some_and(|d| d.tree().count() <= LIVE_SEARCH_LIMIT);
         if field.changed() {
             if live || tab.search.is_empty() {
@@ -256,6 +280,7 @@ fn view_menu(ui: &mut Ui, ctx: &ViewCtx, out: &mut TreeOutput) {
 }
 
 fn handle_keys(ui: &mut Ui, tab: &mut DocTab, out: &mut TreeOutput) {
+    actions::shortcuts(ui, &mut out.actions);
     if ui.ctx().egui_wants_keyboard_input() {
         return;
     }
@@ -320,6 +345,7 @@ fn rows(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
     }
     let mut clicked = None;
     let mut toggled = None;
+    let mut menu_actions = Vec::new();
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let output = area.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
@@ -330,9 +356,12 @@ fn rows(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
                 let response = row(ui, tab, tree, bytes, id, selected == Some(id), ctx, &opts);
                 if response.clicked_chevron || response.row.double_clicked() {
                     toggled = Some(id);
-                } else if response.row.clicked() {
+                } else if response.row.clicked() || response.row.secondary_clicked() {
                     clicked = Some(id);
                 }
+                response.row.context_menu(|ui| {
+                    details::node_menu(ui, tree, id, ctx.has_clipboard, &mut menu_actions);
+                });
             }
         });
         if std::mem::take(&mut tab.scroll_to_selected)
@@ -354,6 +383,7 @@ fn rows(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
             }
         }
     });
+    out.actions.append(&mut menu_actions);
     if let Some(id) = toggled {
         let open = tab.is_expanded(id);
         tab.set_expanded(id, !open);

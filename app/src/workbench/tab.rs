@@ -55,6 +55,12 @@ pub struct DocTab {
     pub doc_generation: u64,
     /// Bumped whenever `expanded` changes; part of the rows cache key.
     pub(crate) expansion_generation: u64,
+    /// The value editor of the selected element.
+    pub(crate) editor: Option<super::details::EditorSlot>,
+    /// The open "Add element…" form.
+    pub(crate) add_form: Option<super::details::AddForm>,
+    /// The content came out of a tab holding a private key ("Parse as ASN.1"), so it is treated as one.
+    pub(crate) derived_private: bool,
 }
 
 /// The visible rows plus what they were computed from.
@@ -117,6 +123,9 @@ impl DocTab {
             search_for: String::new(),
             doc_generation: 0,
             expansion_generation: 0,
+            editor: None,
+            add_form: None,
+            derived_private: false,
         }
     }
 
@@ -203,7 +212,8 @@ impl DocTab {
     pub fn holds_private_key(&self) -> bool {
         const TYPES: [&str; 5] =
             ["RSAPrivateKey", "ECPrivateKey", "DSAPrivateKey", "PrivateKeyInfo", "EncryptedPrivateKeyInfo"];
-        self.input_text.contains("PRIVATE KEY")
+        self.derived_private
+            || self.input_text.contains("PRIVATE KEY")
             || self.pem_labels.iter().any(|l| l.contains("PRIVATE KEY"))
             || self.labels.as_ref().is_some_and(|l| TYPES.contains(&l.type_name.as_str()))
     }

@@ -2,7 +2,7 @@
 
 use crate::app::{RustyApp, Screen, TOAST_SECONDS, ToolKind};
 use crate::theme::ThemePref;
-use crate::workbench::{hex_view, input_panel, open};
+use crate::workbench::{actions, details, hex_view, input_panel, open};
 use crate::workbench::tree_view::{self, ViewCtx};
 use crate::workbench::TabView;
 use crate::{fonts, icons};
@@ -28,6 +28,7 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
         Screen::Settings => heading(ui, "Settings"),
         Screen::About => heading(ui, "About"),
     });
+    actions::show_dialogs(app, ui.ctx());
     toasts(app, ui.ctx());
 }
 
@@ -174,7 +175,7 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
     } else if add {
         app.new_input_tab();
     } else if let Some(i) = close {
-        app.close_tab(i);
+        actions::request_close(app, i);
     } else if let Some(i) = activate {
         app.active = Some(i);
     }
@@ -195,9 +196,6 @@ fn status_bar(app: &mut RustyApp, ui: &mut Ui) {
         }
     }
 }
-
-/// The area under the hex view. Filled in by the details view.
-fn details_pane(_ui: &mut Ui, _tab: &mut crate::workbench::DocTab) {}
 
 fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
@@ -234,15 +232,21 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
     });
     match tab.view {
         TabView::Tree => {
-            let ctx = ViewCtx { oids: &app.oids, toggles: &app.settings.view, tab_id: index };
+            let ctx = ViewCtx {
+                oids: &app.oids,
+                toggles: &app.settings.view,
+                tab_id: index,
+                has_clipboard: app.clipboard.is_some(),
+            };
             let mut out = None;
+            let mut details_out = None;
             let mut hex_selected = false;
             egui::Panel::left("tree_pane").resizable(true).default_size(440.0).size_range(260.0..=1000.0).show(ui, |ui| {
                 out = Some(tree_view::show_tree(ui, tab, &ctx));
             });
             egui::Panel::bottom("details_pane").resizable(true).default_size(180.0).size_range(40.0..=600.0).show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
-                details_pane(ui, tab);
+                details_out = Some(ui.push_id(("details", index), |ui| details::show_details(ui, tab, &ctx)).inner);
             });
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.push_id(index, |ui| hex_selected = hex_view::show_hex(ui, tab));
@@ -253,6 +257,17 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
                 app.save_settings();
             }
             session_changed |= out.selection_changed || hex_selected;
+            let ctx = ui.ctx().clone();
+            let details_actions = details_out.map(|d| d.actions).unwrap_or_default();
+            // Actions name elements by path in the tree drawn this frame: once one edits, the rest are stale.
+            let generation = app.tabs.get(index).map(|t| t.doc_generation);
+            for action in out.actions.into_iter().chain(details_actions) {
+                if app.tabs.get(index).map(|t| t.doc_generation) != generation {
+                    break;
+                }
+                actions::handle(app, index, action, &ctx);
+                ctx.request_repaint();
+            }
         }
         TabView::Input => {
             let now = ui.input(|i| i.time);

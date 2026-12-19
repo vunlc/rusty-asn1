@@ -67,6 +67,14 @@ pub struct RustyApp {
     /// Files from the command line or the open dialog, opened by the tree view task.
     pub pending_files: Vec<PathBuf>,
     pub config_dir: PathBuf,
+    /// Element bytes from Copy element or Cut, pasted by the Paste items.
+    pub clipboard: Option<Vec<u8>>,
+    /// Input for a tool opened from the workbench: a title and the bytes (View hashes).
+    pub tool_input: Option<(String, Vec<u8>)>,
+    /// The open Save As dialog.
+    pub(crate) save_dialog: Option<crate::workbench::actions::SaveDialog>,
+    /// The tab whose close is waiting for "Save changes?".
+    pub close_prompt: Option<usize>,
     pub(crate) untitled_counter: usize,
     session_pending: bool,
     session_since: Option<f64>,
@@ -142,6 +150,10 @@ impl RustyApp {
             toasts: Vec::new(),
             pending_files: Vec::new(),
             config_dir,
+            clipboard: None,
+            tool_input: None,
+            save_dialog: None,
+            close_prompt: None,
             untitled_counter: 0,
             session_pending: false,
             session_since: None,

@@ -311,7 +311,7 @@ fn left_on_a_leaf_selects_its_parent() {
 }
 
 fn type_search(h: &mut egui_kittest::Harness<'static, RustyApp>, text: &str) {
-    let field = h.get_by_role(egui::Role::TextInput);
+    let field = h.get_by_label("Search");
     field.click();
     field.type_text(text);
     h.run();
@@ -455,7 +455,7 @@ fn backspace_to_previous_query_searches_again() {
     h.run();
     open_sample(&mut h, "X509_CRL.crl");
     assert!(h.state().tabs[0].doc.as_ref().unwrap().tree().count() > 20_000);
-    let field = h.get_by_role(egui::Role::TextInput);
+    let field = h.get_by_label("Search");
     field.click();
     field.type_text("integer");
     h.run();
@@ -463,7 +463,7 @@ fn backspace_to_previous_query_searches_again() {
     h.run();
     let hits = h.state().tabs[0].search_hits.len();
     assert!(hits > 0);
-    h.get_by_role(egui::Role::TextInput).type_text("x");
+    h.get_by_label("Search").type_text("x");
     h.run();
     assert!(h.state().tabs[0].search_hits.is_empty());
     h.key_press(egui::Key::Backspace);
@@ -649,4 +649,255 @@ fn clearing_the_editor_is_not_refilled() {
         h.step();
     }
     assert!(h.state().tabs[0].input_text.is_empty());
+}
+
+fn open_small(h: &mut egui_kittest::Harness<'static, RustyApp>) {
+    h.run();
+    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.run();
+}
+
+fn doc_bytes(h: &egui_kittest::Harness<'static, RustyApp>) -> Vec<u8> {
+    h.state().tabs[0].doc.as_ref().unwrap().bytes().to_vec()
+}
+
+/// The tree row with this label (the details pane repeats the selected row's type).
+fn tree_row<'a>(h: &'a egui_kittest::Harness<'static, RustyApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    h.get_all_by_label(label).find(|n| n.accesskit_node().role() == egui::Role::Button).unwrap()
+}
+
+/// The button with this label nearest the middle of the window: the one in a modal dialog.
+fn modal_button<'a>(h: &'a egui_kittest::Harness<'static, RustyApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    let middle = egui::pos2(640.0, 400.0);
+    h.get_all_by_label(label)
+        .min_by(|a, b| a.rect().center().distance(middle).total_cmp(&b.rect().center().distance(middle)))
+        .unwrap()
+}
+
+/// Click a text field, select everything in it and type `text` over it.
+fn retype(h: &mut egui_kittest::Harness<'static, RustyApp>, label: &str, text: &str) {
+    h.get_by_label(label).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.key_press(egui::Key::Backspace);
+    h.run();
+    h.get_by_label(label).type_text(text);
+    h.run();
+}
+
+#[test]
+fn edit_integer_via_details() {
+    let mut h = harness();
+    open_small(&mut h);
+    h.get_by_label("INTEGER").click();
+    h.run();
+    retype(&mut h, "Value", "2");
+    h.get_by_label("Apply").click();
+    h.run();
+    assert_eq!(doc_bytes(&h), vec![0x30, 0x03, 0x02, 0x01, 0x02]);
+    assert!(h.state().tabs[0].is_dirty());
+    h.get_by_label_contains("t ●");
+}
+
+#[test]
+fn closing_dirty_tab_asks_to_save() {
+    let mut h = harness();
+    open_small(&mut h);
+    h.get_by_label("INTEGER").click();
+    h.run();
+    retype(&mut h, "Value", "2");
+    h.get_by_label("Apply").click();
+    h.run();
+    h.get_by_label("Close t").click();
+    h.run();
+    h.get_by_label_contains("Save changes to");
+    assert_eq!(h.state().tabs.len(), 1);
+    // Escape is Cancel: the tab stays.
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.query_by_label_contains("Save changes to").is_none());
+    assert_eq!(h.state().tabs.len(), 1);
+    // Don't save closes it.
+    h.get_by_label("Close t").click();
+    h.run();
+    h.get_by_label("Don't save").click();
+    h.run();
+    assert!(h.state().tabs.is_empty());
+}
+
+#[test]
+fn closing_clean_tab_closes_at_once() {
+    let mut h = harness();
+    open_small(&mut h);
+    h.get_by_label("Close t").click();
+    h.run();
+    assert!(h.state().tabs.is_empty());
+    assert!(h.query_by_label_contains("Save changes to").is_none());
+}
+
+#[test]
+fn save_from_close_dialog_writes_the_file_and_closes() {
+    let mut h = harness();
+    h.run();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.der");
+    std::fs::write(&path, [0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
+    h.state_mut().open_path(&path);
+    h.run();
+    h.get_by_label("INTEGER").click();
+    h.run();
+    retype(&mut h, "Value", "7");
+    h.get_by_label("Apply").click();
+    h.run();
+    h.get_by_label("Close t.der").click();
+    h.run();
+    modal_button(&h, "Save").click();
+    h.run();
+    assert_eq!(std::fs::read(&path).unwrap(), vec![0x30, 0x03, 0x02, 0x01, 0x07]);
+    assert!(h.state().tabs.is_empty());
+    assert!(h.state().toasts.iter().any(|t| t.text == "Saved t.der"));
+}
+
+#[test]
+fn delete_via_context_menu() {
+    let mut h = harness();
+    h.run();
+    h.state_mut().open_bytes("t".into(), vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00, 0x00], None);
+    h.state_mut().tabs[0].doc = Some(asn1_core::document::Document::from_bytes(vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x05, 0x00]).unwrap());
+    h.state_mut().tabs[0].doc_changed();
+    h.run();
+    h.get_by_label("NULL").click_secondary();
+    h.run();
+    h.get_by_label("Delete").click();
+    h.run();
+    assert_eq!(doc_bytes(&h), vec![0x30, 0x03, 0x02, 0x01, 0x01]);
+    assert!(h.query_by_label("NULL").is_none());
+    // Undo with the keyboard brings it back.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run();
+    assert_eq!(doc_bytes(&h), vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x05, 0x00]);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    h.run();
+    assert_eq!(doc_bytes(&h), vec![0x30, 0x03, 0x02, 0x01, 0x01]);
+}
+
+#[test]
+fn copy_element_and_paste_after_duplicates_a_node() {
+    let mut h = harness();
+    open_small(&mut h);
+    h.get_by_label("INTEGER").click_secondary();
+    h.run();
+    h.get_by_label("Copy element").click();
+    h.run();
+    assert_eq!(h.state().clipboard, Some(vec![0x02, 0x01, 0x01]));
+    tree_row(&h, "INTEGER").click_secondary();
+    h.run();
+    h.get_by_label("Paste after").click();
+    h.run();
+    assert_eq!(doc_bytes(&h), vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+    assert_eq!(h.query_all_by_label("INTEGER").count(), 3, "two rows and the details header");
+    assert_eq!(h.state().tabs[0].selected, Some(asn1_core::tree::NodePath(vec![0, 1])));
+}
+
+#[test]
+fn undo_toolbar_button_follows_history() {
+    let mut h = harness();
+    open_small(&mut h);
+    assert!(h.get_by_label("Undo").accesskit_node().is_disabled());
+    h.get_by_label("INTEGER").click();
+    h.run();
+    retype(&mut h, "Value", "5");
+    h.get_by_label("Apply").click();
+    h.run();
+    assert!(!h.get_by_label("Undo").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Redo").accesskit_node().is_disabled());
+    h.get_by_label("Undo").click();
+    h.run();
+    assert_eq!(doc_bytes(&h), vec![0x30, 0x03, 0x02, 0x01, 0x01]);
+    assert!(!h.state().tabs[0].is_dirty());
+    h.get_by_label("Redo").click();
+    h.run();
+    assert_eq!(doc_bytes(&h), vec![0x30, 0x03, 0x02, 0x01, 0x05]);
+}
+
+#[test]
+fn view_hashes_hands_the_element_to_the_tool() {
+    let mut h = harness();
+    open_small(&mut h);
+    h.get_by_label("INTEGER").click_secondary();
+    h.run();
+    h.get_by_label("View hashes").click();
+    h.run();
+    let app = h.state();
+    assert_eq!(app.screen, Screen::Tool(rusty_asn1::app::ToolKind::Hashes));
+    assert_eq!(app.tool_input, Some(("t › INTEGER".to_owned(), vec![0x02, 0x01, 0x01])));
+}
+
+#[test]
+fn parse_as_asn1_opens_a_new_tab() {
+    let mut h = harness();
+    h.run();
+    // An OCTET STRING holding two elements, which isn't shown as encapsulated.
+    h.state_mut().open_bytes("t".into(), vec![0x30, 0x06, 0x04, 0x04, 0x05, 0x00, 0x05, 0x00], None);
+    h.run();
+    tree_row(&h, "OCTET STRING").click_secondary();
+    h.run();
+    h.get_by_label("Parse as ASN.1").click();
+    h.run();
+    let app = h.state();
+    assert_eq!(app.tabs.len(), 2);
+    let title = &app.tabs[1].name;
+    assert!(title.starts_with("t › "), "{title}");
+    assert_eq!(app.tabs[1].doc.as_ref().unwrap().bytes(), &[0x05, 0x00, 0x05, 0x00]);
+    assert_eq!(app.tabs[1].view, rusty_asn1::workbench::TabView::Tree);
+    assert_eq!(app.active, Some(1));
+}
+
+#[test]
+fn details_editor_snapshot() {
+    let mut h = harness();
+    ensure_dark(&mut h, false);
+    let bytes = std::fs::read("../assets/samples/X509.cer").unwrap();
+    h.state_mut().open_bytes("X509.cer".into(), bytes, None);
+    h.run();
+    // The serial number.
+    let id = h.state().tabs[0].doc.as_ref().unwrap().tree().by_path(&asn1_core::tree::NodePath(vec![0, 0, 1])).unwrap();
+    h.state_mut().tabs[0].select(id);
+    h.run();
+    retype(&mut h, "Value", "12a");
+    h.get_by_label_contains("INTEGER must be");
+    h.hover_at(egui::pos2(900.0, 300.0));
+    h.run();
+    h.snapshot("details_editor");
+}
+
+#[test]
+fn add_element_inserts_after() {
+    let mut h = harness();
+    open_small(&mut h);
+    h.get_by_label("INTEGER").click_secondary();
+    h.run();
+    h.get_by_label("Add element…").click();
+    h.run();
+    h.get_by_label("Add element");
+    h.get_by_label("Insert after").click();
+    h.run();
+    assert_eq!(doc_bytes(&h), vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x30, 0x00]);
+    assert!(h.query_by_label("Insert after").is_none(), "the form closes after inserting");
+    assert_eq!(h.state().tabs[0].selected, Some(asn1_core::tree::NodePath(vec![0, 1])));
+}
+
+#[test]
+fn large_value_is_not_editable() {
+    let mut h = harness();
+    h.run();
+    let content = vec![0x41u8; 70_000];
+    let mut bytes = vec![0x04, 0x83, 0x01, 0x11, 0x70];
+    bytes.extend(&content);
+    h.state_mut().open_bytes("big".into(), bytes, None);
+    h.state_mut().tabs[0].select(0);
+    h.run();
+    h.get_by_label("This value is 70000 bytes, too large to edit here. Use Save element as… to export it.");
+    assert!(h.query_by_label("Apply").is_none());
 }
