@@ -2,12 +2,16 @@
 
 use crate::app::{RustyApp, Screen, TOAST_SECONDS, ToolKind};
 use crate::theme::ThemePref;
+use crate::workbench::open;
+use crate::workbench::tree_view::{self, ViewCtx};
+use crate::workbench::TabView;
 use crate::{fonts, icons};
 use egui::{Align, Atom, Button, Image, Layout, RichText, Sense, Ui, vec2};
 
 const SIDEBAR_WIDTH: f32 = 200.0;
 
 pub fn show(app: &mut RustyApp, ui: &mut Ui) {
+    open::handle_dropped(app, ui.ctx());
     sidebar(app, ui);
     egui::Panel::bottom("status_bar").show(ui, |ui| status_bar(app, ui));
     if app.screen == Screen::Workbench {
@@ -15,8 +19,9 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
     }
     egui::CentralPanel::default().show(ui, |ui| match app.screen {
         Screen::Workbench => {
-            if app.active.is_none() {
-                empty_state(app, ui);
+            match app.active {
+                None => empty_state(app, ui),
+                Some(i) => document(app, ui, i),
             }
         }
         Screen::Tool(kind) => heading(ui, kind.title()),
@@ -125,6 +130,7 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
     let mut activate = None;
     let mut close = None;
     let mut add = false;
+    let mut open_file = false;
     ui.horizontal(|ui| {
         ui.add_space(2.0);
         for (i, tab) in app.tabs.iter().enumerate() {
@@ -154,8 +160,18 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
         if ui.add(Button::image(image).frame(false)).clicked() {
             add = true;
         }
+        if !app.tabs.is_empty() {
+            let image = icon(icons::ui(&ctx, "open"), 16.0).alt_text("Open file…");
+            if ui.add(Button::image(image).frame(false)).on_hover_text("Open file…").clicked() {
+                open_file = true;
+            }
+            let image = icon(icons::ui(&ctx, "samples"), 16.0).alt_text("Samples");
+            open::samples_menu(app, ui, Button::image(image).frame(false));
+        }
     });
-    if add {
+    if open_file {
+        open::open_dialog(app);
+    } else if add {
         app.new_input_tab();
     } else if let Some(i) = close {
         app.close_tab(i);
@@ -183,13 +199,42 @@ fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
             let width = 3.0 * 110.0 + 2.0 * ui.spacing().item_spacing.x;
             ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
             let size = vec2(110.0, 30.0);
-            if ui.add_sized(size, Button::new("Open file…")).clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_file()
-            {
-                app.pending_files.push(path);
+            if ui.add_sized(size, Button::new("Open file…")).clicked() {
+                open::open_dialog(app);
             }
             ui.add_sized(size, Button::new("Paste text"));
-            ui.add_sized(size, Button::new("Samples"));
+            open::samples_menu(app, ui, Button::new("Samples").min_size(size));
         });
+        open::recent_list(app, ui);
     });
+}
+
+/// The active document: its tree, or the input view with the decode error.
+fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
+    let Some(tab) = app.tabs.get_mut(index) else { return };
+    match tab.view {
+        TabView::Tree => {
+            let ctx = ViewCtx { oids: &app.oids, toggles: &app.settings.view, tab_id: index };
+            let out = tree_view::show_tree(ui, tab, &ctx);
+            if let Some(toggles) = out.toggles {
+                app.settings.view = toggles;
+                app.save_settings();
+            }
+            if out.selection_changed {
+                app.mark_session_changed();
+            }
+        }
+        TabView::Input => {
+            if let Some(error) = &tab.input_error {
+                let fill = ui.visuals().error_fg_color.gamma_multiply(0.12);
+                let stroke = egui::Stroke::new(1.0, ui.visuals().error_fg_color);
+                egui::Frame::new().fill(fill).stroke(stroke).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(icon(icons::status("invalid"), 18.0));
+                        ui.label(error);
+                    });
+                });
+            }
+        }
+    }
 }

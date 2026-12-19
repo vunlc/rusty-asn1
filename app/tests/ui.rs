@@ -1,4 +1,4 @@
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use rusty_asn1::app::{RustyApp, Screen};
 use rusty_asn1::theme::ThemePref;
 
@@ -238,4 +238,213 @@ fn config_files_are_owner_only() {
     assert_eq!(mode(&cfg), 0o700);
     assert_eq!(mode(&cfg.join("settings.json")), 0o600);
     assert_eq!(mode(&cfg.join("session.json")), 0o600);
+}
+
+fn open_sample(h: &mut egui_kittest::Harness<'static, RustyApp>, file: &str) {
+    let bytes = std::fs::read(format!("../assets/samples/{file}")).unwrap();
+    h.state_mut().open_bytes(file.into(), bytes, None);
+    h.run();
+}
+
+#[test]
+fn opens_sample_and_shows_certificate() {
+    let mut h = harness();
+    h.run();
+    open_sample(&mut h, "X509.cer");
+    assert!(h.query_all_by_label("SEQUENCE").next().is_some());
+    h.get_by_label("Certificate");
+}
+
+#[test]
+fn garbage_input_shows_error_banner() {
+    let mut h = harness();
+    h.run();
+    h.state_mut().open_bytes("pic.png".into(), b"\x89PNG\r\n\x1a\n....".to_vec(), None);
+    h.run();
+    h.get_by_label_contains("This doesn't look like ASN.1");
+}
+
+fn selected_id(h: &egui_kittest::Harness<'static, RustyApp>) -> Option<usize> {
+    h.state().tabs[0].selected_id()
+}
+
+#[test]
+fn arrow_keys_navigate_the_tree() {
+    let mut h = harness();
+    h.run();
+    open_sample(&mut h, "X509.cer");
+    h.state_mut().tabs[0].select(0);
+    h.run();
+    h.key_press(egui::Key::ArrowDown);
+    h.run();
+    assert_eq!(selected_id(&h), Some(1));
+    // Node 1 (tbsCertificate) is expanded by default: Left collapses it, Right expands it again.
+    h.key_press(egui::Key::ArrowLeft);
+    h.run();
+    assert_eq!(selected_id(&h), Some(1));
+    let collapsed = h.state_mut().tabs[0].visible_rows().len();
+    h.key_press(egui::Key::ArrowRight);
+    h.run();
+    assert!(h.state_mut().tabs[0].visible_rows().len() > collapsed);
+    // Down goes into the children; Left on a collapsed node goes to its parent.
+    h.key_press(egui::Key::ArrowDown);
+    h.run();
+    let child = selected_id(&h).unwrap();
+    let tree = h.state().tabs[0].doc.as_ref().unwrap().tree();
+    assert_eq!(tree.node(child).parent, Some(1));
+    h.key_press(egui::Key::ArrowLeft);
+    h.run();
+    assert_eq!(selected_id(&h), Some(1));
+}
+
+#[test]
+fn left_on_a_leaf_selects_its_parent() {
+    let mut h = harness();
+    h.run();
+    h.state_mut().open_bytes("t".into(), vec![0x30, 0x03, 0x02, 0x01, 0x01], None);
+    h.run();
+    h.state_mut().tabs[0].select(1);
+    h.run();
+    h.key_press(egui::Key::ArrowLeft);
+    h.run();
+    assert_eq!(selected_id(&h), Some(0));
+}
+
+fn type_search(h: &mut egui_kittest::Harness<'static, RustyApp>, text: &str) {
+    let field = h.get_by_role(egui::Role::TextInput);
+    field.click();
+    field.type_text(text);
+    h.run();
+}
+
+#[test]
+fn search_finds_and_cycles() {
+    let mut h = harness();
+    h.run();
+    open_sample(&mut h, "X509.cer");
+    type_search(&mut h, "commonName");
+    let n = h.state().tabs[0].search_hits.len();
+    assert!(n >= 2, "{n} hits");
+    h.get_by_label(&format!("1 of {n}"));
+    h.key_press(egui::Key::Enter);
+    h.run();
+    h.get_by_label(&format!("2 of {n}"));
+    assert_eq!(h.state().tabs[0].selected_id(), Some(h.state().tabs[0].search_hits[1]));
+}
+
+#[test]
+fn search_finds_dotted_oid() {
+    let mut h = harness();
+    h.run();
+    open_sample(&mut h, "X509.cer");
+    type_search(&mut h, "2.5.4.3");
+    assert!(!h.state().tabs[0].search_hits.is_empty());
+}
+
+#[test]
+fn expand_all_is_disabled_for_large_trees() {
+    let mut h = harness();
+    h.run();
+    open_sample(&mut h, "X509_CRL.crl");
+    assert!(h.state().tabs[0].doc.as_ref().unwrap().tree().count() > 5_000);
+    assert!(h.get_by_label("Expand all").accesskit_node().is_disabled());
+    open_sample(&mut h, "X509.cer");
+    assert!(!h.get_by_label("Expand all").accesskit_node().is_disabled());
+}
+
+#[test]
+fn opens_a_sample_from_the_menu() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Samples").click();
+    h.run();
+    h.get_by_label("X509.cer").click();
+    h.run();
+    assert_eq!(h.state().tabs.len(), 1);
+    assert_eq!(h.state().tabs[0].name, "X509.cer");
+    h.get_by_label("Certificate");
+}
+
+#[test]
+fn missing_recent_file_toasts_and_disappears() {
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("gone.cer");
+    let mut h = dir_harness(dir.path().join("cfg"));
+    h.state_mut().settings.recent = vec![gone.clone()];
+    h.run();
+    h.get_by_label("Recent");
+    h.get_by_label("gone.cer").click();
+    h.run();
+    assert!(h.state().tabs.is_empty());
+    assert_eq!(h.state().toasts[0].text, format!("\"gone.cer\" is no longer at {}.", gone.display()));
+    assert!(h.state().settings.recent.is_empty());
+    assert!(h.query_by_label("gone.cer").is_none());
+}
+
+#[test]
+fn recent_file_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.cer");
+    std::fs::copy("../assets/samples/X509.cer", &file).unwrap();
+    let mut h = dir_harness(dir.path().join("cfg"));
+    h.state_mut().settings.recent = vec![file];
+    h.run();
+    h.get_by_label("a.cer").click();
+    h.run();
+    assert_eq!(h.state().tabs.len(), 1);
+}
+
+#[test]
+fn view_toggle_is_saved_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    open_sample(&mut h, "X509.cer");
+    h.get_by_label("View options").click();
+    h.run();
+    h.get_by_label("Show path").click();
+    h.run();
+    assert!(h.state().settings.view.show_path);
+    assert!(rusty_asn1::state::Settings::load(dir.path()).view.show_path);
+}
+
+#[test]
+fn very_deep_nesting_opens_and_renders() {
+    let mut der = vec![0x02, 0x01, 0x00];
+    for _ in 0..2_000 {
+        let len = der.len();
+        let mut hdr = vec![0x30];
+        if len < 0x80 {
+            hdr.push(len as u8);
+        } else if len < 0x100 {
+            hdr.extend([0x81, len as u8]);
+        } else {
+            hdr.extend([0x82, (len >> 8) as u8, len as u8]);
+        }
+        hdr.extend(der);
+        der = hdr;
+    }
+    let mut h = harness();
+    h.run();
+    h.state_mut().open_bytes("deep.der".into(), der, None);
+    h.run();
+    let tab = &mut h.state_mut().tabs[0];
+    let Some(doc) = &tab.doc else { panic!("deep file should parse") };
+    let deepest = doc.tree().count() - 1;
+    tab.select(deepest);
+    assert_eq!(tab.visible_rows().len(), deepest + 1);
+    h.run();
+}
+
+#[test]
+fn tree_certificate_snapshot() {
+    let mut h = harness();
+    ensure_dark(&mut h, false);
+    let bytes = std::fs::read("../assets/samples/X509.cer").unwrap();
+    h.state_mut().open_bytes("X509.cer".into(), bytes, None);
+    h.state_mut().tabs[0].select(3);
+    h.run();
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+    h.snapshot("tree_certificate");
 }

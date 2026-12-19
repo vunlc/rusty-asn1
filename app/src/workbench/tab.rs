@@ -32,6 +32,20 @@ pub struct DocTab {
     pub restored_dirty: bool,
     /// The stored session entry this tab could not be restored from; re-saved unchanged.
     pub restore_failed: Option<crate::state::SessionTab>,
+    /// Visible rows of the tree view, rebuilt when the expansion or the document changes.
+    pub(crate) rows_cache: Option<RowsCache>,
+    /// A scroll offset the tree view applies on its next frame.
+    pub(crate) pending_scroll: Option<f32>,
+    /// Scroll the selected row into view on the next frame.
+    pub(crate) scroll_to_selected: bool,
+    /// The query `search_hits` was computed for.
+    pub(crate) search_for: String,
+}
+
+/// The visible rows plus what they were computed from.
+pub(crate) struct RowsCache {
+    key: (usize, usize, usize),
+    rows: Vec<NodeId>,
 }
 
 impl DocTab {
@@ -54,7 +68,27 @@ impl DocTab {
             pem_labels: Vec::new(),
             restored_dirty: false,
             restore_failed: None,
+            rows_cache: None,
+            pending_scroll: None,
+            scroll_to_selected: false,
+            search_for: String::new(),
         }
+    }
+
+    /// Drop the cached visible rows; call after changing `expanded` or the document in place.
+    pub fn invalidate_rows(&mut self) {
+        self.rows_cache = None;
+    }
+
+    /// The rows the tree view shows, in order. Cached until the expansion or the document changes.
+    pub fn visible_rows(&mut self) -> &[NodeId] {
+        let Some(doc) = &self.doc else { return &[] };
+        let key = (doc.tree().count(), doc.bytes().len(), self.expanded.len());
+        if self.rows_cache.as_ref().is_none_or(|c| c.key != key) {
+            let rows = super::tree_view::visible_rows(doc.tree(), &self.expanded);
+            self.rows_cache = Some(RowsCache { key, rows });
+        }
+        self.rows_cache.as_ref().map_or(&[], |c| c.rows.as_slice())
     }
 
     /// Decode and parse `bytes`. On failure the tab opens in the input view with a message.
@@ -73,6 +107,7 @@ impl DocTab {
                             .and_then(|&root| schemas.auto_label(doc.tree(), doc.bytes(), root));
                         tab.format = format;
                         tab.pem_labels = pem_labels;
+                        tab.expanded = super::tree_view::default_expanded(doc.tree());
                         tab.doc = Some(doc);
                         tab.view = TabView::Tree;
                         None
