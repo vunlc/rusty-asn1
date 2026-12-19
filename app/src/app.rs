@@ -73,6 +73,8 @@ pub struct RustyApp {
     pub clipboard_private: bool,
     /// Input for a tool opened from the workbench: a title and the bytes (View hashes).
     pub tool_input: Option<(String, Vec<u8>)>,
+    /// What the tools remember between frames.
+    pub tools: crate::tools::ToolsState,
     /// The open Save As dialog.
     pub(crate) save_dialog: Option<crate::workbench::actions::SaveDialog>,
     /// The tab (by `DocTab::uid`) whose close is waiting for "Save changes?".
@@ -155,6 +157,7 @@ impl RustyApp {
             clipboard: None,
             clipboard_private: false,
             tool_input: None,
+            tools: Default::default(),
             save_dialog: None,
             close_prompt: None,
             untitled_counter: 0,

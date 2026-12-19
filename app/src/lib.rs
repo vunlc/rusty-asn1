@@ -6,6 +6,7 @@ pub mod icons;
 pub mod shell;
 pub mod state;
 pub mod theme;
+pub mod tools;
 pub mod workbench;
 
 use std::path::PathBuf;

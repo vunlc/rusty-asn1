@@ -1,0 +1,295 @@
+use asn1_core::oid::OidRegistry;
+use asn1_core::tree::NodePath;
+use egui_kittest::kittest::{NodeT, Queryable};
+use rusty_asn1::app::{RustyApp, Screen, ToolKind};
+
+type Harness = egui_kittest::Harness<'static, RustyApp>;
+
+fn dir_harness(dir: std::path::PathBuf) -> Harness {
+    egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .build_eframe(|cc| RustyApp::new_for_test(&cc.egui_ctx, dir))
+}
+
+fn harness() -> Harness {
+    dir_harness(tempfile::tempdir().unwrap().keep())
+}
+
+fn tool(h: &mut Harness, kind: ToolKind) {
+    h.run();
+    h.state_mut().screen = Screen::Tool(kind);
+    h.run();
+}
+
+fn open(h: &mut Harness, name: &str, bytes: &[u8]) {
+    h.run();
+    h.state_mut().open_bytes(name.into(), bytes.to_vec(), None);
+    h.run();
+}
+
+const SMALL: [u8; 5] = [0x30, 0x03, 0x02, 0x01, 0x01];
+const SMALL2: [u8; 5] = [0x30, 0x03, 0x02, 0x01, 0x02];
+
+fn toast_texts(h: &Harness) -> Vec<String> {
+    h.state().toasts.iter().map(|t| t.text.clone()).collect()
+}
+
+#[test]
+fn converter_hex_to_pem() {
+    let mut h = harness();
+    tool(&mut h, ToolKind::Converter);
+    {
+        use rusty_asn1::tools::converter::FormatKind;
+        let st = &mut h.state_mut().tools.converter;
+        st.input_kind = FormatKind::Hex;
+        st.output_kind = FormatKind::Pem;
+        st.label = "TEST".into();
+    }
+    h.run();
+    h.get_by_label("Converter input").click();
+    h.run();
+    h.get_by_label("Converter input").type_text("30 03 02 01 01");
+    h.run();
+    h.run();
+    let output = h.get_by_label("Converter output").value().unwrap_or_default();
+    assert!(output.contains("MAMCAQE="), "output was {output:?}");
+    assert!(output.contains("BEGIN TEST"));
+}
+
+#[test]
+fn converter_invalid_pem_label_shows_an_error() {
+    let mut h = harness();
+    tool(&mut h, ToolKind::Converter);
+    {
+        use rusty_asn1::tools::converter::FormatKind;
+        let st = &mut h.state_mut().tools.converter;
+        st.input = "30 03 02 01 01".into();
+        st.output_kind = FormatKind::Pem;
+        st.label = "BAD-LABEL".into();
+    }
+    h.run();
+    h.get_by_label("PEM label").click();
+    h.run();
+    h.get_by_label("PEM label").type_text("X");
+    h.run();
+    h.get_by_label("The label can't contain dashes.");
+    assert_eq!(h.get_by_label("Converter output").value().unwrap_or_default(), "");
+}
+
+#[test]
+fn converter_open_in_workbench_creates_a_tab() {
+    let mut h = harness();
+    tool(&mut h, ToolKind::Converter);
+    assert!(h.get_by_label("Open in workbench").accesskit_node().is_disabled());
+    h.state_mut().tools.converter.input = "30 03 02 01 01".into();
+    h.get_by_label("Converter input").click();
+    h.get_by_label("Converter input").type_text(" ");
+    h.run();
+    h.get_by_label("Open in workbench").click();
+    h.run();
+    assert_eq!(h.state().tabs[0].name, "Converted");
+    assert_eq!(h.state().screen, Screen::Workbench);
+}
+
+#[test]
+fn oid_user_entry_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    tool(&mut h, ToolKind::OidDictionary);
+    h.get_by_label("Add OID").click();
+    h.run();
+    h.get_by_label("New OID").click();
+    h.get_by_label("New OID").type_text("1.2.3.4");
+    h.run();
+    h.get_by_label("New OID name").click();
+    h.get_by_label("New OID name").type_text("my test oid");
+    h.run();
+    h.get_by_label("Add").click();
+    h.run();
+    h.run();
+    let h2 = dir_harness(dir.path().to_path_buf());
+    assert_eq!(h2.state().oids.name("1.2.3.4"), Some("my test oid"));
+    let mut oids = OidRegistry::builtin();
+    oids.load_user(&dir.path().join("oids.user.json")).unwrap();
+    assert_eq!(oids.name("1.2.3.4"), Some("my test oid"));
+}
+
+#[test]
+fn oid_invalid_entry_shows_an_error() {
+    let mut h = harness();
+    tool(&mut h, ToolKind::OidDictionary);
+    h.get_by_label("Add OID").click();
+    h.run();
+    h.get_by_label("New OID").click();
+    h.get_by_label("New OID").type_text("nonsense");
+    h.get_by_label("New OID name").click();
+    h.get_by_label("New OID name").type_text("x");
+    h.run();
+    h.get_by_label("Add").click();
+    h.run();
+    h.get_by_label("Enter an OID such as 1.2.840.113549.1.1.11.");
+    assert!(h.state().oids.user_entries().is_empty());
+}
+
+#[test]
+fn oid_delete_removes_a_user_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    h.run();
+    h.state_mut().oids.set_user("1.2.3.4", "my test oid").unwrap();
+    tool(&mut h, ToolKind::OidDictionary);
+    h.get_by_label("Delete 1.2.3.4").click();
+    h.run();
+    assert_eq!(h.state().oids.name("1.2.3.4"), None);
+    let saved = std::fs::read_to_string(dir.path().join("oids.user.json")).unwrap();
+    assert!(!saved.contains("1.2.3.4"));
+}
+
+#[test]
+fn hashes_show_sha256_of_the_selected_node() {
+    let mut h = harness();
+    open(&mut h, "t", &SMALL);
+    h.state_mut().tabs[0].selected = Some(NodePath(vec![0]));
+    tool(&mut h, ToolKind::Hashes);
+    // SHA-256 of 30 03 02 01 01.
+    h.get_by_label("1b65f68a522c858715f5dd951cd0402dc16691778814bf0759822b7a257421d0");
+    h.get_by_label("Copy SHA-256 whole element").click();
+    h.run();
+    assert!(toast_texts(&h).contains(&"Copied".to_owned()));
+}
+
+#[test]
+fn hashes_without_a_selection_show_the_empty_state() {
+    let mut h = harness();
+    open(&mut h, "t", &SMALL);
+    tool(&mut h, ToolKind::Hashes);
+    h.get_by_label("Select an element in the workbench to see its hashes.");
+}
+
+#[test]
+fn tool_input_is_dropped_when_the_selection_changes() {
+    let mut h = harness();
+    open(&mut h, "t", &SMALL);
+    h.state_mut().tool_input = Some(("t › INTEGER".into(), vec![0x02, 0x01, 0x01]));
+    tool(&mut h, ToolKind::Hashes);
+    h.get_by_label("t › INTEGER");
+    h.state_mut().tabs[0].selected = Some(NodePath(vec![0]));
+    h.run();
+    assert!(h.state().tool_input.is_none());
+}
+
+#[test]
+fn dump_shows_text_and_empty_state() {
+    let mut h = harness();
+    tool(&mut h, ToolKind::Dump);
+    h.get_by_label("Open a file in the workbench to see its text dump.");
+    open(&mut h, "t", &SMALL);
+    tool(&mut h, ToolKind::Dump);
+    h.get_by_label_contains("INTEGER");
+}
+
+#[test]
+fn modules_apply_failure_toasts() {
+    let mut h = harness();
+    open(&mut h, "t", &SMALL);
+    h.state_mut().tabs[0].selected = Some(NodePath(vec![0]));
+    select_type(&mut h, "Certificate");
+    tool(&mut h, ToolKind::Modules);
+    h.get_by_label("Apply to selection").click();
+    h.run();
+    assert!(toast_texts(&h).contains(&"This element doesn't match Certificate.".to_owned()));
+}
+
+#[test]
+fn modules_apply_success_replaces_labels() {
+    let mut h = harness();
+    let (_, cert) = rusty_asn1::workbench::open::SAMPLES.iter().find(|(n, _)| *n == "X509.cer").unwrap();
+    open(&mut h, "X509.cer", cert);
+    h.state_mut().tabs[0].labels = None;
+    h.state_mut().tabs[0].selected = Some(NodePath(vec![0]));
+    select_type(&mut h, "Certificate");
+    tool(&mut h, ToolKind::Modules);
+    h.get_by_label("Apply to selection").click();
+    h.run();
+    assert!(toast_texts(&h).contains(&"Applied Certificate".to_owned()));
+    assert_eq!(h.state().tabs[0].labels.as_ref().unwrap().type_name, "Certificate");
+}
+
+fn select_type(h: &mut Harness, name: &str) {
+    h.run();
+    let app = h.state_mut();
+    let (m, t) = app
+        .schemas
+        .modules
+        .iter()
+        .enumerate()
+        .find_map(|(m, module)| module.types.iter().position(|(n, _)| n == name).map(|t| (m, t)))
+        .unwrap();
+    app.tools.modules.module = Some(m);
+    app.tools.modules.ty = Some(t);
+}
+
+#[test]
+fn compare_shows_difference_count() {
+    let mut h = harness();
+    open(&mut h, "a", &SMALL);
+    open(&mut h, "b", &SMALL2);
+    tool(&mut h, ToolKind::Compare);
+    h.get_by_label("1 difference");
+}
+
+#[test]
+fn compare_identical_documents_has_no_differences() {
+    let mut h = harness();
+    open(&mut h, "a", &SMALL);
+    open(&mut h, "b", &SMALL);
+    tool(&mut h, ToolKind::Compare);
+    h.get_by_label("No differences");
+}
+
+#[test]
+fn compare_needs_two_documents() {
+    let mut h = harness();
+    open(&mut h, "a", &SMALL);
+    tool(&mut h, ToolKind::Compare);
+    h.get_by_label("Open two documents in the workbench to compare them.");
+}
+
+#[test]
+fn tool_list_switches_tools() {
+    let mut h = harness();
+    tool(&mut h, ToolKind::Dump);
+    h.get_by_label("Converter").click();
+    h.run();
+    assert_eq!(h.state().screen, Screen::Tool(ToolKind::Converter));
+}
+
+#[test]
+fn tool_converter_snapshot() {
+    let mut h = harness();
+    tool(&mut h, ToolKind::Converter);
+    {
+        use rusty_asn1::tools::converter::FormatKind;
+        let st = &mut h.state_mut().tools.converter;
+        st.input = "30 03 02 01 01".into();
+        st.input_kind = FormatKind::HexSpaced;
+        st.output_kind = FormatKind::Pem;
+        st.label = "TEST".into();
+    }
+    h.get_by_label("Converter input").click();
+    h.get_by_label("Converter input").type_text(" ");
+    h.run();
+    h.run();
+    h.snapshot("tool_converter");
+}
+
+#[test]
+fn tool_compare_snapshot() {
+    let mut h = harness();
+    let (_, a) = rusty_asn1::workbench::open::SAMPLES.iter().find(|(n, _)| *n == "X509.cer").unwrap();
+    let (_, b) = rusty_asn1::workbench::open::SAMPLES.iter().find(|(n, _)| *n == "Test_MultiBytesTag.crt").unwrap();
+    open(&mut h, "X509.cer", a);
+    open(&mut h, "Test_MultiBytesTag.crt", b);
+    tool(&mut h, ToolKind::Compare);
+    h.snapshot("tool_compare");
+}

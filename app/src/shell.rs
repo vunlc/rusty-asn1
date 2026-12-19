@@ -12,6 +12,7 @@ const SIDEBAR_WIDTH: f32 = 200.0;
 
 pub fn show(app: &mut RustyApp, ui: &mut Ui) {
     open::handle_dropped(app, ui.ctx());
+    crate::tools::sync_input(app);
     sidebar(app, ui);
     egui::Panel::bottom("status_bar").show(ui, |ui| status_bar(app, ui));
     if app.screen == Screen::Workbench {
@@ -24,7 +25,7 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
                 Some(i) => document(app, ui, i),
             }
         }
-        Screen::Tool(kind) => heading(ui, kind.title()),
+        Screen::Tool(kind) => crate::tools::show_tool(ui, app, kind),
         Screen::Settings => heading(ui, "Settings"),
         Screen::About => heading(ui, "About"),
     });
@@ -64,7 +65,7 @@ fn strong_text(ui: &mut Ui, text: &str, size: f32) {
     ui.label(RichText::new(text).font(egui::FontId::new(size, fonts::semibold())).color(color));
 }
 
-fn heading(ui: &mut Ui, text: &str) {
+pub(crate) fn heading(ui: &mut Ui, text: &str) {
     strong_text(ui, text, 20.0);
 }
 
