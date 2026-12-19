@@ -479,12 +479,15 @@ impl RustyApp {
         );
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         // A second tab on the same file would let each overwrite the other's saves: focus the open one. A tab
-        // that failed to restore holds nothing of the file, so the file is read into it instead.
-        let open = self
+        // that failed to restore holds nothing of the file, so the file is read into it instead, unless a
+        // healthy tab has the file too.
+        let on_file = |t: &DocTab| t.path.as_deref().is_some_and(|p| same_file(p, &path));
+        let healthy = self
             .tabs
             .iter()
-            .position(|t| t.path.as_deref().is_some_and(|p| same_file(p, &path)));
-        if let Some(index) = open.filter(|&i| self.tabs[i].restore_failed.is_none()) {
+            .position(|t| on_file(t) && t.restore_failed.is_none());
+        let open = self.tabs.iter().position(on_file);
+        if let Some(index) = healthy {
             self.active = Some(index);
             self.screen = Screen::Workbench;
             self.settings.push_recent(path);

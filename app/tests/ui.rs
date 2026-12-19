@@ -1552,6 +1552,37 @@ fn command_q_runs_the_quit_prompt() {
 }
 
 #[test]
+fn opening_a_file_open_in_a_healthy_tab_and_a_failed_one_focuses_the_healthy_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.der");
+    std::fs::write(&path, [0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
+    let failed = rusty_asn1::state::SessionTab {
+        name: "t.der".into(),
+        path: Some(path.clone()),
+        unsaved_b64: Some("!!!not base64".into()),
+        ..Default::default()
+    };
+    let healthy = rusty_asn1::state::SessionTab {
+        name: "t.der".into(),
+        path: Some(path.clone()),
+        ..Default::default()
+    };
+    rusty_asn1::state::save_session(dir.path(), &[failed, healthy]).unwrap();
+    let mut h = dir_harness(dir.path().to_path_buf());
+    assert!(h.state().tabs[0].restore_failed.is_some());
+    assert!(h.state().tabs[1].doc.is_some());
+    h.state_mut().open_path(&path);
+    h.run();
+    let app = h.state();
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, Some(1), "the healthy tab is focused");
+    assert!(
+        app.tabs[0].restore_failed.is_some(),
+        "the failed tab is left alone"
+    );
+}
+
+#[test]
 fn opening_the_file_of_a_tab_that_failed_to_restore_reads_it_into_that_tab() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.der");
