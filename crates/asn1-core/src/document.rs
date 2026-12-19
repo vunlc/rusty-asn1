@@ -111,7 +111,7 @@ impl Document {
             new: content,
         }];
         let mut delta = new_len as isize - old_len as isize;
-        if !n.indefinite && !n.truncated && new_len != old_len {
+        if !n.indefinite && self.declared_len(id) != new_len {
             let new_header = encode_length(new_len);
             delta += new_header.len() as isize - (n.content_start - n.tag_bytes.end) as isize;
             splices.push(self.length_splice(id, new_header));
@@ -222,6 +222,17 @@ impl Document {
                 Ok(())
             }
             _ => Err(EditError::NotSingleElement),
+        }
+    }
+
+    /// The length written in a definite-length header, which for a truncated
+    /// element is larger than the content actually present.
+    fn declared_len(&self, id: NodeId) -> usize {
+        let n = self.tree.node(id);
+        let len = &self.bytes[n.tag_bytes.end..n.content_start];
+        match len[0] {
+            b if b < 0x80 => b as usize,
+            b => len[1..1 + (b & 0x7F) as usize].iter().fold(0, |acc, &x| (acc << 8) | x as usize),
         }
     }
 
@@ -383,6 +394,16 @@ mod tests {
         assert_eq!(d.bytes(), hx("30 10 02 01 02"));
         d.set_content(1, hx("02 03")).unwrap();
         assert_eq!(d.bytes(), hx("30 10 02 02 02 03"));
+    }
+    #[test] fn set_content_on_truncated_target_rewrites_its_header() {
+        let mut d = doc("04 05 41 42");
+        assert!(d.tree().node(0).truncated);
+        d.set_content(0, hx("41 42 43")).unwrap();
+        assert_eq!(d.bytes(), hx("04 03 41 42 43"));
+        assert!(!d.tree().node(0).truncated);
+        assert_eq!(d.tree().roots.len(), 1);
+        assert!(d.undo());
+        assert_eq!(d.bytes(), hx("04 05 41 42"));
     }
     #[test] fn replace_element_and_undo() {
         let original = hx("30 06 02 01 01 04 01 41");
