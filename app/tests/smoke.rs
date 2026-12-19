@@ -157,14 +157,9 @@ fn milestone_smoke() {
     h.run();
     h.state_mut().screen = Screen::Tool(ToolKind::Compare);
     h.run();
-    assert!(h.query_by_label("No differences").is_none());
-    assert!(
-        h.query_by_label("1 difference").is_some()
-            || h.query_all_by_label_contains(" differences")
-                .next()
-                .is_some(),
-        "the compare tool should report differences"
-    );
+    // One OCTET STRING value was replaced, so the diff has one changed element.
+    h.get_by_label("1 difference");
+
     h.state_mut().screen = Screen::Workbench;
     h.run();
 

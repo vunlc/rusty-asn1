@@ -96,7 +96,10 @@ pub fn show(ui: &mut Ui) {
                         ui.label(text);
                     }
                     Block::Table(rows) => {
-                        let width = ui.available_width();
+                        // Room for the cells: the width minus the two gaps between three columns and the scrollbar.
+                        let width = (ui.available_width() - 2.0 * 16.0 - 16.0).max(300.0);
+                        let (first, second) = (width * 0.2, width * 0.27);
+                        let last = width - first - second;
                         Grid::new("notice_table")
                             .striped(true)
                             .spacing(vec2(16.0, 6.0))
@@ -109,13 +112,13 @@ pub fn show(ui: &mut Ui) {
                                             RichText::new(cell)
                                         };
                                         let max = match c {
-                                            0 => width * 0.2,
-                                            1 => width * 0.12,
-                                            _ => width * 0.55,
+                                            0 => first,
+                                            1 => second,
+                                            _ => last,
                                         };
                                         ui.scope(|ui| {
                                             ui.set_max_width(max);
-                                            ui.label(text);
+                                            ui.add(egui::Label::new(text).wrap());
                                         });
                                     }
                                     ui.end_row();
