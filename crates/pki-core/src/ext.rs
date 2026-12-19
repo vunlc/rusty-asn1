@@ -836,22 +836,47 @@ fn cidr_text(addr: &[u8], mask: &[u8]) -> String {
 }
 
 /// A label and the escaped value of a name.
-fn name_parts(n: &GeneralName) -> (&'static str, String) {
+fn name_parts(n: &GeneralName, summary: bool) -> (&'static str, String) {
     match n {
-        GeneralName::Dns(s) => ("DNS", escape_value(s)),
-        GeneralName::Email(s) => ("Email", escape_value(s)),
-        GeneralName::Uri(s) => ("URI", escape_value(s)),
+        GeneralName::Dns(s) => ("DNS", text_value(s, summary)),
+        GeneralName::Email(s) => ("Email", text_value(s, summary)),
+        GeneralName::Uri(s) => ("URI", uri_value(s, summary)),
         GeneralName::Ip(b) => ("IP", ip_text(b)),
         GeneralName::Directory(n) => ("DN", n.display()),
         GeneralName::Other(f) => ("Other", (*f).to_string()),
     }
 }
 
-fn constraint_parts(c: &Constraint) -> (&'static str, String) {
+/// A dNSName or rfc822Name. Commas are never legal in one, so a summary
+/// escapes them (with the rest of the DN escaping) to keep a hostile value from
+/// faking list entries. A detail row holds one value and only drops
+/// invisible and control characters.
+fn text_value(s: &str, summary: bool) -> String {
+    if summary {
+        escape_value(s)
+    } else {
+        sanitize_text(s)
+    }
+}
+
+/// A URI. URIs may contain commas (LDAP URLs always do), so they are never
+/// escaped as DN values. In a comma-joined summary a URI that contains a
+/// comma is shown in double quotes (with `"` written as `\"`) so it can't
+/// be mistaken for several entries.
+fn uri_value(s: &str, summary: bool) -> String {
+    let text = sanitize_text(s);
+    if summary && text.contains(',') {
+        format!("\"{}\"", text.replace('"', "\\\""))
+    } else {
+        text
+    }
+}
+
+fn constraint_parts(c: &Constraint, summary: bool) -> (&'static str, String) {
     match c {
-        Constraint::Dns(s) => ("DNS", escape_value(s)),
-        Constraint::Email(s) => ("Email", escape_value(s)),
-        Constraint::Uri(s) => ("URI", escape_value(s)),
+        Constraint::Dns(s) => ("DNS", text_value(s, summary)),
+        Constraint::Email(s) => ("Email", text_value(s, summary)),
+        Constraint::Uri(s) => ("URI", uri_value(s, summary)),
         Constraint::Ip { addr, mask } => ("IP", cidr_text(addr, mask)),
         Constraint::Directory(n) => ("DN", n.display()),
         Constraint::Other(f) => ("Other", (*f).to_string()),
@@ -868,21 +893,24 @@ fn join_parts(parts: impl Iterator<Item = (&'static str, String)>) -> String {
 fn name_rows(names: &[GeneralName]) -> Rows {
     names
         .iter()
-        .map(name_parts)
+        .map(|n| name_parts(n, false))
         .map(|(l, v)| row(l, v))
         .collect()
 }
 
 fn names_summary(names: &[GeneralName]) -> (String, Rows) {
-    (join_parts(names.iter().map(name_parts)), name_rows(names))
+    (
+        join_parts(names.iter().map(|n| name_parts(n, true))),
+        name_rows(names),
+    )
 }
 
 /// The URL of a URI name, else the labelled name.
-fn location_text(n: &GeneralName) -> String {
+fn location_text(n: &GeneralName, summary: bool) -> String {
     match n {
-        GeneralName::Uri(u) => escape_value(u),
+        GeneralName::Uri(u) => uri_value(u, summary),
         other => {
-            let (l, v) = name_parts(other);
+            let (l, v) = name_parts(other, summary);
             format!("{l}: {v}")
         }
     }
@@ -1037,10 +1065,10 @@ fn summarize(ext: &Extension) -> Result<(String, Rows), ParseError> {
         let mut rows = Rows::new();
         for dp in &dps {
             for n in &dp.names {
-                let (l, val) = name_parts(n);
-                rows.push(row(l, val.clone()));
+                let (l, val) = name_parts(n, false);
+                rows.push(row(l, val));
                 if matches!(n, GeneralName::Uri(_)) {
-                    urls.push(val);
+                    urls.push(name_parts(n, true).1);
                 }
             }
             if dp.relative_name {
@@ -1072,9 +1100,8 @@ fn summarize(ext: &Extension) -> Result<(String, Rows), ParseError> {
                 }
                 AccessMethod::Other(o) => o.to_string(),
             };
-            let loc = location_text(&a.location);
-            parts.push(format!("{label}: {loc}"));
-            rows.push(row(&label, loc));
+            parts.push(format!("{label}: {}", location_text(&a.location, true)));
+            rows.push(row(&label, location_text(&a.location, false)));
         }
         Ok((parts.join(", "), rows))
     } else if *oid == oids::CERTIFICATE_POLICIES {
@@ -1143,7 +1170,7 @@ fn summarize(ext: &Extension) -> Result<(String, Rows), ParseError> {
         let mut rows = Rows::new();
         for (kind, list) in [("Permitted", &nc.permitted), ("Excluded", &nc.excluded)] {
             for c in list {
-                let (l, val) = constraint_parts(c);
+                let (l, val) = constraint_parts(c, false);
                 rows.push(row(&format!("{kind} {l}"), val));
             }
         }
@@ -1152,7 +1179,7 @@ fn summarize(ext: &Extension) -> Result<(String, Rows), ParseError> {
             if !list.is_empty() {
                 sections.push(format!(
                     "{word}: {}",
-                    join_parts(list.iter().map(constraint_parts))
+                    join_parts(list.iter().map(|c| constraint_parts(c, true)))
                 ));
             }
         }
@@ -1199,10 +1226,10 @@ fn summarize(ext: &Extension) -> Result<(String, Rows), ParseError> {
         let mut rows = Rows::new();
         if let Some(names) = &idp.full_names {
             for n in names {
-                let (l, val) = name_parts(n);
-                rows.push(row(l, val.clone()));
+                let (l, val) = name_parts(n, false);
+                rows.push(row(l, val));
                 if matches!(n, GeneralName::Uri(_)) {
-                    parts.push(val);
+                    parts.push(name_parts(n, true).1);
                 }
             }
         }
@@ -1541,6 +1568,40 @@ mod tests {
         // Netscape comment text is sanitised too.
         let c = ext(oids::NETSCAPE_COMMENT, false, tlv(0x16, b"hi\r\nthere\\0A"));
         assert_eq!(describe(&c).summary, "hi\\0D\\0Athere\\\\0A");
+    }
+
+    #[test]
+    fn urls_are_not_dn_escaped_and_quoted_in_summaries_when_they_hold_commas() {
+        let ldap = "ldap:///CN=CA,CN=CDP,CN=Public Key Services,DC=corp,DC=test?certificateRevocationList?base?objectClass=cRLDistributionPoint";
+        let dp = tlv(0x30, &tlv(0xa0, &tlv(0xa0, &tlv(0x86, ldap.as_bytes()))));
+        let http = tlv(
+            0x30,
+            &tlv(0xa0, &tlv(0xa0, &tlv(0x86, b"http://crl.test/a+b;c"))),
+        );
+        let e = ext(
+            oids::CRL_DISTRIBUTION_POINTS,
+            false,
+            tlv(0x30, &[dp, http].concat()),
+        );
+        let d = describe(&e);
+        assert_eq!(d.summary, format!("\"{ldap}\", http://crl.test/a+b;c"));
+        assert_eq!(d.details[0], ("URI".to_string(), ldap.to_string()));
+        assert_eq!(d.details[1].1, "http://crl.test/a+b;c");
+        // AIA: the row is the plain URL, the summary quotes it.
+        let ad = tlv(
+            0x30,
+            &[oid_tlv("1.3.6.1.5.5.7.48.2"), tlv(0x86, ldap.as_bytes())].concat(),
+        );
+        let d = describe(&ext(oids::AUTHORITY_INFO_ACCESS, false, tlv(0x30, &ad)));
+        assert_eq!(d.summary, format!("CA issuers: \"{ldap}\""));
+        assert_eq!(d.details[0].1, ldap);
+        // A quote in a URI that needs quoting can't close the quotes early.
+        let d = describe(&ext(
+            oids::SUBJECT_ALT_NAME,
+            false,
+            san_of(&[tlv(0x86, b"x:a\",DNS: evil")]),
+        ));
+        assert_eq!(d.summary, r#"URI: "x:a\",DNS: evil""#);
     }
 
     #[test]
