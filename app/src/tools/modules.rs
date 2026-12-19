@@ -180,7 +180,7 @@ fn apply_type(app: &mut RustyApp, type_name: &str) {
             if tab.holds_private_key() {
                 tab.derived_private = true;
             }
-            tab.labels = Some(labels);
+            tab.set_labels(Some(labels));
             tab.invalidate_rows();
             app.toast(format!("Applied {type_name}"));
         }

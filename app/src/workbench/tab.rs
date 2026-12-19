@@ -52,6 +52,10 @@ pub struct DocTab {
     pub restore_failed: Option<crate::state::SessionTab>,
     /// Visible rows of the tree view, rebuilt when the expansion or the document changes.
     pub(crate) rows_cache: Option<RowsCache>,
+    /// The path text of each visible row (Show path), rebuilt with the rows or when the labels change.
+    paths_cache: Option<PathsCache>,
+    /// Bumped whenever `labels` changes; part of the paths cache key.
+    labels_generation: u64,
     /// A scroll offset the tree view applies on its next frame.
     pub(crate) pending_scroll: Option<f32>,
     /// Scroll the selected row into view on the next frame.
@@ -84,6 +88,12 @@ struct PathHashes {
 pub(crate) struct RowsCache {
     key: (u64, u64),
     rows: Vec<NodeId>,
+}
+
+/// The path text of each visible row plus what it was computed from.
+struct PathsCache {
+    key: (u64, u64, u64),
+    paths: Vec<String>,
 }
 
 /// Why text or bytes could not become a document.
@@ -140,6 +150,8 @@ impl DocTab {
             focus_search: false,
             restore_failed: None,
             rows_cache: None,
+            paths_cache: None,
+            labels_generation: 0,
             pending_scroll: None,
             scroll_to_selected: false,
             hex_scrolled: None,
@@ -196,6 +208,47 @@ impl DocTab {
             self.rows_cache = Some(RowsCache { key, rows });
         }
         self.rows_cache.as_ref().map_or(&[], |c| c.rows.as_slice())
+    }
+
+    /// The path text of each visible row, in row order (Show path). Cached with the rows.
+    pub fn row_paths(&mut self) -> &[String] {
+        self.visible_rows();
+        let key = self.paths_key();
+        if self.paths_cache.as_ref().is_none_or(|c| c.key != key) {
+            let paths = match (&self.doc, &self.rows_cache) {
+                (Some(doc), Some(rows)) => {
+                    super::tree_view::row_paths(doc.tree(), self.labels.as_ref(), &rows.rows)
+                }
+                _ => Vec::new(),
+            };
+            self.paths_cache = Some(PathsCache { key, paths });
+        }
+        self.paths_cache
+            .as_ref()
+            .map_or(&[], |c| c.paths.as_slice())
+    }
+
+    /// The path text of the visible row at `index`, when `row_paths` is up to date.
+    pub(crate) fn cached_row_path(&self, index: usize) -> Option<&str> {
+        let cache = self
+            .paths_cache
+            .as_ref()
+            .filter(|c| c.key == self.paths_key())?;
+        cache.paths.get(index).map(String::as_str)
+    }
+
+    fn paths_key(&self) -> (u64, u64, u64) {
+        (
+            self.doc_generation,
+            self.expansion_generation,
+            self.labels_generation,
+        )
+    }
+
+    /// Replace the schema labels.
+    pub fn set_labels(&mut self, labels: Option<Labels>) {
+        self.labels = labels;
+        self.labels_generation += 1;
     }
 
     /// Compute the path hashes of the current document unless they are up to date.
@@ -402,10 +455,11 @@ impl DocTab {
 
     /// Recompute the schema labels of the current document.
     pub fn relabel(&mut self, schemas: &SchemaSet) {
-        self.labels = self.doc.as_ref().and_then(|doc| {
+        let labels = self.doc.as_ref().and_then(|doc| {
             let &root = doc.tree().roots.first()?;
             schemas.auto_label(doc.tree(), doc.bytes(), root)
         });
+        self.set_labels(labels);
     }
 
     /// Whether the content is a private key, which is never written to the session file.

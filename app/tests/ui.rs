@@ -1535,3 +1535,40 @@ fn opening_the_file_of_a_tab_that_failed_to_restore_reads_it_into_that_tab() {
         Some(vec![0x30, 0x03, 0x02, 0x01, 0x01])
     );
 }
+
+/// A chain of SEQUENCEs `depth` deep around a NULL.
+fn chain(depth: usize) -> Vec<u8> {
+    let mut der = vec![0x05, 0x00];
+    for _ in 0..depth {
+        let len = der.len();
+        let mut hdr = vec![0x30];
+        match len {
+            0..0x80 => hdr.push(len as u8),
+            0x80..0x100 => hdr.extend([0x81, len as u8]),
+            0x100..0x10000 => hdr.extend([0x82, (len >> 8) as u8, len as u8]),
+            _ => hdr.extend([0x83, (len >> 16) as u8, (len >> 8) as u8, len as u8]),
+        }
+        hdr.extend(der);
+        der = hdr;
+    }
+    der
+}
+
+#[test]
+fn show_path_on_a_very_deep_file_draws_quickly() {
+    let mut h = harness();
+    h.state_mut().settings.view.show_path = true;
+    h.run();
+    h.state_mut()
+        .open_bytes("deep.der".into(), chain(50_000), None);
+    let tab = &mut h.state_mut().tabs[0];
+    let deepest = tab.doc.as_ref().unwrap().tree().count() - 1;
+    tab.select(deepest);
+    let started = std::time::Instant::now();
+    // The deepest rows are on screen: each one's path is 50,000 elements long.
+    for _ in 0..10 {
+        h.step();
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs_f64() < 1.0, "took {elapsed:?}");
+}

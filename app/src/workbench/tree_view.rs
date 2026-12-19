@@ -13,7 +13,7 @@ use egui::epaint::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
     Align, Button, Image, Key, Layout, Modifiers, Role, Sense, TextEdit, Ui, WidgetInfo, vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Height of a tree row in points.
 pub const ROW_HEIGHT: f32 = 22.0;
@@ -25,6 +25,10 @@ const MAX_INDENT_DEPTH: usize = 40;
 pub const EXPAND_ALL_LIMIT: usize = 5_000;
 /// Searches run on every keystroke up to this many nodes; larger trees search on Enter.
 const LIVE_SEARCH_LIMIT: usize = 20_000;
+/// A row's path (Show path) shows at most this many parts: the last ones, after an ellipsis.
+pub(crate) const MAX_PATH_PARTS: usize = 32;
+/// What stands for the parts of a long path that are not shown.
+const ELIDED: &str = "….";
 
 /// What the tree view needs from the app.
 pub struct ViewCtx<'a> {
@@ -109,6 +113,78 @@ pub fn visible_rows(tree: &Tree, expanded: &HashSet<u64>, hashes: &[u64]) -> Vec
         }
     }
     rows
+}
+
+/// A path as a row shows it: its last `MAX_PATH_PARTS` parts, joined with `.`.
+#[derive(Clone, Default)]
+struct ShownPath {
+    text: String,
+    parts: usize,
+}
+
+impl ShownPath {
+    /// This path with `part` added at the end.
+    fn with(&self, part: &str) -> ShownPath {
+        let parts = self.parts + 1;
+        let text = if self.text.is_empty() {
+            part.to_owned()
+        } else {
+            format!("{}.{part}", self.text)
+        };
+        if parts <= MAX_PATH_PARTS {
+            return ShownPath { text, parts };
+        }
+        // One part too many: the oldest one shown goes.
+        let shown = text.strip_prefix(ELIDED).unwrap_or(&text);
+        let rest = shown.split_once('.').map_or("", |(_, rest)| rest);
+        ShownPath {
+            text: format!("{ELIDED}{rest}"),
+            parts,
+        }
+    }
+}
+
+/// The path text of each row (Show path): the field names from the schema labels, or the child indices when
+/// no element on the path is named. Built from each row's parent, which comes before it, so the cost is
+/// linear in the rows; a long path shows its last `MAX_PATH_PARTS` parts.
+pub(crate) fn row_paths(
+    tree: &Tree,
+    labels: Option<&asn1_core::schema::Labels>,
+    rows: &[NodeId],
+) -> Vec<String> {
+    let mut at: HashMap<NodeId, usize> = HashMap::with_capacity(rows.len());
+    // Per row: (child indices, field names).
+    let mut built: Vec<(ShownPath, ShownPath)> = Vec::with_capacity(rows.len());
+    let root = (ShownPath::default(), ShownPath::default());
+    for (i, &id) in rows.iter().enumerate() {
+        let node = tree.node(id);
+        let siblings = node
+            .parent
+            .map_or(&tree.roots[..], |p| &tree.node(p).children);
+        let index = siblings.binary_search(&id).unwrap_or(0);
+        // Every ancestor of a visible row is a visible row before it.
+        let parent = node
+            .parent
+            .and_then(|p| at.get(&p))
+            .map_or(&root, |&j| &built[j]);
+        let numbers = parent.0.with(&index.to_string());
+        let names = match labels.and_then(|l| l.fields.get(&id)) {
+            Some(name) => parent.1.with(name),
+            None => parent.1.clone(),
+        };
+        built.push((numbers, names));
+        at.insert(id, i);
+    }
+    built
+        .into_iter()
+        .map(|(numbers, names)| {
+            if names.text.is_empty() {
+                numbers.text
+            } else {
+                names.text
+            }
+        })
+        .collect()
 }
 
 impl DocTab {
@@ -369,6 +445,9 @@ fn node_text_format(ui: &Ui, style: egui::TextStyle, color: egui::Color32) -> Te
 
 fn rows(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
     let rows = tab.visible_rows().to_vec();
+    if ctx.toggles.show_path {
+        tab.row_paths();
+    }
     let selected = tab.selected_id();
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("tree", ctx.tab_id))
@@ -385,8 +464,19 @@ fn rows(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
             let Some(doc) = &tab.doc else { return };
             let (tree, bytes) = (doc.tree(), doc.bytes());
             let opts = ctx.toggles.view_options();
-            for &id in &rows[range] {
-                let response = row(ui, tab, tree, bytes, id, selected == Some(id), ctx, &opts);
+            for (index, &id) in rows.iter().enumerate().skip(range.start).take(range.len()) {
+                let path = tab.cached_row_path(index);
+                let response = row(
+                    ui,
+                    tab,
+                    tree,
+                    bytes,
+                    id,
+                    path,
+                    selected == Some(id),
+                    ctx,
+                    &opts,
+                );
                 if response.clicked_chevron || response.row.double_clicked() {
                     toggled = Some(id);
                 } else if response.row.clicked() || response.row.secondary_clicked() {
@@ -441,6 +531,7 @@ fn row(
     tree: &Tree,
     bytes: &[u8],
     id: NodeId,
+    path: Option<&str>,
     selected: bool,
     ctx: &ViewCtx,
     opts: &asn1_core::value::ViewOptions,
@@ -539,21 +630,15 @@ fn row(
             weak_color,
         );
     }
-    if toggles.show_path {
-        let path = tab
-            .labels
-            .as_ref()
-            .map(|l| l.path(tree, id))
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| {
-                tree.path_of(id)
-                    .0
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(".")
-            });
-        text(&mut x, path, egui::TextStyle::Monospace, weak_color);
+    if toggles.show_path
+        && let Some(path) = path
+    {
+        text(
+            &mut x,
+            path.to_owned(),
+            egui::TextStyle::Monospace,
+            weak_color,
+        );
     }
 
     // The preview takes the rest of the row, cut with an ellipsis.
@@ -649,6 +734,57 @@ mod tests {
             t.selected,
             Some(t.doc.as_ref().unwrap().tree().path_of(deepest))
         );
+    }
+
+    /// A row's path as it was built before the paths were cached: from the root, for each row on its own.
+    fn full_path(t: &DocTab, id: NodeId) -> String {
+        let tree = t.doc.as_ref().unwrap().tree();
+        t.labels
+            .as_ref()
+            .map(|l| l.path(tree, id))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| {
+                let parts: Vec<_> = tree.path_of(id).0.iter().map(usize::to_string).collect();
+                parts.join(".")
+            })
+    }
+
+    #[test]
+    fn row_paths_match_the_full_paths() {
+        let mut t = tab(include_bytes!("../../../assets/samples/X509.cer"));
+        assert!(t.labels.is_some());
+        t.expand_all();
+        let rows = t.visible_rows().to_vec();
+        let paths = t.row_paths().to_vec();
+        assert_eq!(paths.len(), rows.len());
+        for (&id, path) in rows.iter().zip(&paths) {
+            assert_eq!(*path, full_path(&t, id));
+        }
+        // New labels give new paths.
+        t.set_labels(None);
+        assert_eq!(t.row_paths()[1], "0.0");
+    }
+
+    #[test]
+    fn row_paths_of_a_very_deep_file_are_built_in_linear_time() {
+        let depth = 50_000;
+        let mut t = tab(&chain(depth));
+        t.select(depth);
+        let started = std::time::Instant::now();
+        let paths = t.row_paths().to_vec();
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 2.0, "took {elapsed:?}");
+        assert_eq!(paths.len(), depth + 1);
+        assert_eq!(paths[0], "0");
+        let parts = |p: &str| p.split('.').filter(|s| *s == "0").count();
+        assert_eq!(parts(&paths[MAX_PATH_PARTS - 1]), MAX_PATH_PARTS);
+        assert!(!paths[MAX_PATH_PARTS - 1].starts_with('…'));
+        assert!(paths[MAX_PATH_PARTS].starts_with(ELIDED));
+        assert_eq!(parts(&paths[depth]), MAX_PATH_PARTS);
+        // Cached: asking again builds nothing.
+        let again = std::time::Instant::now();
+        t.row_paths();
+        assert!(again.elapsed() < elapsed);
     }
 
     #[test]
