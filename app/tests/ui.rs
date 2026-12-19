@@ -198,6 +198,21 @@ fn too_large_file_is_refused() {
     );
 }
 
+#[test]
+fn too_large_file_reports_its_real_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.bin");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(40 * 1024 * 1024).unwrap();
+    let mut h = dir_harness(dir.path().join("cfg"));
+    h.state_mut().open_path(&big);
+    assert!(h.state().tabs.is_empty());
+    assert_eq!(
+        h.state().toasts[0].text,
+        "This file is 40.0 MB. Rusty ASN.1 opens files up to 16 MiB."
+    );
+}
+
 fn write_session(dir: &std::path::Path, tab: rusty_asn1::state::SessionTab) {
     rusty_asn1::state::save_session(dir, &[tab]).unwrap();
 }

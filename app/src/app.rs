@@ -111,14 +111,15 @@ fn lost_on_quit(tab: &DocTab) -> bool {
 }
 
 enum ReadFailure {
-    TooLarge,
+    /// Over the input cap; the size in bytes, as far as it is known.
+    TooLarge(usize),
     Io(std::io::Error),
 }
 
 impl std::fmt::Display for ReadFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ReadFailure::TooLarge => write!(f, "{}", InputError::TooLarge(MAX_INPUT_BYTES + 1)),
+            ReadFailure::TooLarge(size) => write!(f, "{}", InputError::TooLarge(*size)),
             ReadFailure::Io(e) => write!(f, "{e}"),
         }
     }
@@ -128,12 +129,15 @@ impl std::fmt::Display for ReadFailure {
 fn read_capped(path: &Path) -> Result<Vec<u8>, ReadFailure> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(ReadFailure::Io)?;
+    // The size the file reports, when it does; what was read otherwise.
+    let reported = file.metadata().map_or(0, |m| m.len());
     let mut bytes = Vec::new();
     file.take(MAX_INPUT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(ReadFailure::Io)?;
     if bytes.len() > MAX_INPUT_BYTES {
-        Err(ReadFailure::TooLarge)
+        let size = usize::try_from(reported).unwrap_or(usize::MAX);
+        Err(ReadFailure::TooLarge(size.max(bytes.len())))
     } else {
         Ok(bytes)
     }
@@ -141,7 +145,7 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, ReadFailure> {
 
 fn decode_unsaved(b64: &str) -> Result<Vec<u8>, ReadFailure> {
     if b64.len() > MAX_INPUT_BYTES * 4 / 3 + 4 {
-        return Err(ReadFailure::TooLarge);
+        return Err(ReadFailure::TooLarge(b64.len() / 4 * 3));
     }
     let bytes = Base64::decode_vec(b64).map_err(|_| {
         ReadFailure::Io(std::io::Error::new(
@@ -150,7 +154,7 @@ fn decode_unsaved(b64: &str) -> Result<Vec<u8>, ReadFailure> {
         ))
     })?;
     if bytes.len() > MAX_INPUT_BYTES {
-        Err(ReadFailure::TooLarge)
+        Err(ReadFailure::TooLarge(bytes.len()))
     } else {
         Ok(bytes)
     }
@@ -432,9 +436,7 @@ impl RustyApp {
                 self.save_settings();
                 self.open_bytes(name, bytes, Some(path));
             }
-            Err(ReadFailure::TooLarge) => {
-                self.toast(InputError::TooLarge(MAX_INPUT_BYTES + 1).to_string())
-            }
+            Err(reason @ ReadFailure::TooLarge(_)) => self.toast(reason.to_string()),
             Err(ReadFailure::Io(e)) => self.toast(format!("Couldn't open {name}: {e}.")),
         }
     }
