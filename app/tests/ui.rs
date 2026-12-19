@@ -1505,3 +1505,33 @@ fn command_q_runs_the_quit_prompt() {
     h.get_by_label_contains("Save changes to key.pem");
     assert_eq!(h.state().tabs.len(), 1);
 }
+
+#[test]
+fn opening_the_file_of_a_tab_that_failed_to_restore_reads_it_into_that_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.der");
+    std::fs::write(&path, [0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
+    write_session(
+        dir.path(),
+        rusty_asn1::state::SessionTab {
+            name: "t.der".into(),
+            path: Some(path.clone()),
+            unsaved_b64: Some("!!!not base64".into()),
+            ..Default::default()
+        },
+    );
+    let mut h = dir_harness(dir.path().to_path_buf());
+    assert!(h.state().tabs[0].restore_failed.is_some());
+    h.state_mut().open_path(&path);
+    h.run();
+    let app = h.state();
+    assert_eq!(app.tabs.len(), 1, "replaced in place, not a second tab");
+    assert_eq!(app.active, Some(0));
+    let tab = &app.tabs[0];
+    assert!(tab.restore_failed.is_none());
+    assert_eq!(tab.path.as_deref(), Some(path.as_path()));
+    assert_eq!(
+        tab.doc.as_ref().map(|d| d.bytes().to_vec()),
+        Some(vec![0x30, 0x03, 0x02, 0x01, 0x01])
+    );
+}

@@ -441,12 +441,13 @@ impl RustyApp {
             |n| n.to_string_lossy().into_owned(),
         );
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        // A second tab on the same file would let each overwrite the other's saves: focus the open one.
-        if let Some(index) = self
+        // A second tab on the same file would let each overwrite the other's saves: focus the open one. A tab
+        // that failed to restore holds nothing of the file, so the file is read into it instead.
+        let open = self
             .tabs
             .iter()
-            .position(|t| t.path.as_deref().is_some_and(|p| same_file(p, &path)))
-        {
+            .position(|t| t.path.as_deref().is_some_and(|p| same_file(p, &path)));
+        if let Some(index) = open.filter(|&i| self.tabs[i].restore_failed.is_none()) {
             self.active = Some(index);
             self.screen = Screen::Workbench;
             self.settings.push_recent(path);
@@ -457,7 +458,16 @@ impl RustyApp {
             Ok(bytes) => {
                 self.settings.push_recent(path.clone());
                 self.save_settings();
-                self.open_bytes(name, bytes, Some(path));
+                match open {
+                    Some(index) => {
+                        self.tabs[index] =
+                            DocTab::from_bytes(name, bytes, Some(path), &self.schemas);
+                        self.active = Some(index);
+                        self.screen = Screen::Workbench;
+                        self.mark_session_changed();
+                    }
+                    None => self.open_bytes(name, bytes, Some(path)),
+                }
             }
             Err(reason @ ReadFailure::TooLarge(_)) => self.toast(reason.to_string()),
             Err(ReadFailure::Io(e)) => self.toast(format!("Couldn't open {name}: {e}.")),
