@@ -38,17 +38,23 @@ pub fn decode_input(raw: &[u8]) -> Result<Decoded, InputError> {
     if raw.is_empty() {
         return Err(InputError::Empty);
     }
-    // A byte-order mark means text, however the bytes would parse as DER.
-    if let Some(text) = text_from_bom(raw) {
-        return text.map_or(Err(InputError::NotRecognised), |t| decode_text(&t));
+    // Text first: a BOM, or valid UTF-8, that decodes as PEM/hex/Base64 is
+    // text even when its ASCII bytes happen to parse as ASN.1.
+    let text = match text_from_bom(raw) {
+        Some(t) => t,
+        None => std::str::from_utf8(raw).ok().map(str::to_owned),
+    };
+    let mut text_err = InputError::NotRecognised;
+    if let Some(t) = &text {
+        match decode_text(t) {
+            Ok(d) => return Ok(d),
+            Err(e) => text_err = e,
+        }
     }
-    if crate::parse::looks_like_der(raw) {
+    if crate::parse::is_plausible_der(raw) {
         return Ok(Decoded { bytes: raw.to_vec(), format: InputFormat::Der, pem_labels: Vec::new() });
     }
-    match std::str::from_utf8(raw) {
-        Ok(text) => decode_text(text),
-        Err(_) => Err(InputError::NotRecognised),
-    }
+    Err(text_err)
 }
 
 /// Decodes UTF-16 (either endianness) or UTF-8 text announced by a BOM.
@@ -193,5 +199,22 @@ mod tests {
     #[test] fn decode_input_falls_back_to_text() {
         assert_eq!(decode_input(b"30 03 02 01 01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
         assert_eq!(decode_input(&[0xff, 0xfe]), Err(InputError::NotRecognised));
+    }
+    #[test] fn text_that_parses_as_asn1_is_still_text() {
+        // Found by brute force: these ASCII bytes parse as error-free DER covering the input.
+        let pem = "-----BEGIN X-----\nHLSUcfKQX40M\n-----END X-----\n";
+        assert!(crate::parse::is_plausible_der(pem.as_bytes()));
+        let d = decode_input(pem.as_bytes()).unwrap();
+        assert_eq!(d.format, InputFormat::Pem);
+    }
+    #[test] fn truncated_der_still_opens() {
+        let d = decode_input(&[0x30, 0x82, 0x01, 0x00, 0x02, 0x01, 0x01, 0xff, 0x80]).unwrap();
+        assert_eq!(d.format, InputFormat::Der);
+        let t = crate::parse::parse(&d.bytes).unwrap();
+        assert!(t.node(t.roots[0]).error.as_deref().unwrap().contains("exceeds"));
+    }
+    #[test] fn binary_non_asn1_is_not_recognised() {
+        assert_eq!(decode_input(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), Err(InputError::NotRecognised));
+        assert_eq!(decode_input(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]), Err(InputError::NotRecognised));
     }
 }

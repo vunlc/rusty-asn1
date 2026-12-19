@@ -298,8 +298,10 @@ fn parse_subtree(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize) -> Res
 pub fn parse(bytes: &[u8]) -> Result<Tree, ParseError> {
     let mut tree = Tree { nodes: Vec::new(), roots: Vec::new(), trailing_padding: 0 };
     let mut pos = 0;
+    // Everything from here on is zero padding; computed once to stay linear.
+    let data_end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     while pos < bytes.len() {
-        if bytes[pos] == 0 && bytes[pos..].iter().all(|&b| b == 0) {
+        if pos >= data_end {
             tree.trailing_padding = bytes.len() - pos;
             break;
         }
@@ -320,18 +322,34 @@ pub fn parse(bytes: &[u8]) -> Result<Tree, ParseError> {
             }
         }
     }
+    if tree.roots.is_empty() {
+        return Err(ParseError { offset: 0, message: "no ASN.1 elements found".to_string() });
+    }
     Ok(tree)
 }
 
-/// True when the input parses into error-free roots (a malformed trailing
-/// root means the bytes are not DER), so roots plus trailing zero padding
-/// cover every byte.
-pub fn looks_like_der(bytes: &[u8]) -> bool {
+/// Whether `bytes` are plausibly a (possibly damaged) DER/BER file.
+/// Either every root is error-free and roots plus trailing zero padding
+/// cover the input, or the first root is constructed with a sound first
+/// child (a cut-off real file: the root itself is flagged as truncated).
+pub fn is_plausible_der(bytes: &[u8]) -> bool {
     let Ok(tree) = parse(bytes) else { return false };
     let covered = tree.roots.last().map_or(0, |&r| tree.node(r).end);
-    !tree.roots.is_empty()
-        && tree.roots.iter().all(|&r| tree.node(r).error.is_none())
-        && covered + tree.trailing_padding == bytes.len()
+    if tree.roots.iter().all(|&r| tree.node(r).error.is_none()) && covered + tree.trailing_padding == bytes.len() {
+        return true;
+    }
+    let first = tree.node(tree.roots[0]);
+    if !first.tag.constructed {
+        return false;
+    }
+    match first.children.first() {
+        Some(&c) => tree.node(c).error.is_none(),
+        // A cut-off root gets no children, so look at what its first child would be.
+        None => {
+            first.error.as_deref().is_some_and(|e| e.starts_with("declared length"))
+                && measure(bytes, first.content_start, bytes.len(), 0).is_some()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -425,9 +443,23 @@ mod tests {
         let t = parse(&d).unwrap();
         assert_eq!(t.count(), 50_000);
     }
-    #[test] fn looks_like_der_rules() {
-        assert!(looks_like_der(&hex("30 03 02 01 01 00 00")));
-        assert!(!looks_like_der(&hex("30 03 02 01")));
-        assert!(!looks_like_der(b"30 03 02 01 01"));
+    #[test] fn plausible_der_rules() {
+        assert!(is_plausible_der(&hex("30 03 02 01 01 00 00")));
+        assert!(is_plausible_der(&hex("30 06 02 01 01 02")), "cut-off DER is still plausible");
+        assert!(!is_plausible_der(b"30 03 02 01 01"));
+        assert!(!is_plausible_der(&[0, 0, 0]));
+    }
+    #[test] fn no_roots_is_an_error() {
+        assert!(parse(&[0, 0, 0]).is_err());
+    }
+    #[test] fn long_zero_run_is_linear() {
+        let mut d = vec![0u8; 1 << 20];
+        d.push(1);
+        let t = parse(&d).unwrap();
+        assert!(!t.roots.is_empty());
+        let mut z = vec![0x30, 3, 2, 1, 1];
+        z.extend(vec![0u8; 1 << 20]);
+        let t = parse(&z).unwrap();
+        assert_eq!((t.roots.len(), t.trailing_padding), (1, 1 << 20));
     }
 }
