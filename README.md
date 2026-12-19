@@ -90,4 +90,4 @@ Bundled data and fonts come from other projects. See [NOTICE.md](NOTICE.md) for 
 
 ## Licence
 
-Licence: not yet chosen. The Cargo manifests carry `license = "MIT"`, but the repository has no LICENSE file yet.
+Rusty ASN.1 is released under the MIT licence. See [LICENSE](LICENSE). Bundled data and fonts keep their own licences, listed in [NOTICE.md](NOTICE.md).
