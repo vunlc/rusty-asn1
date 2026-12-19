@@ -558,10 +558,15 @@ fn clicking_hex_byte_selects_node_and_reveals_it() {
 #[test]
 fn hex_selection_snapshot() {
     let mut h = harness();
-    ensure_dark(&mut h, false);
+    ensure_dark(&mut h, true);
     let bytes = std::fs::read("../assets/samples/X509.cer").unwrap();
     h.state_mut().open_bytes("X509.cer".into(), bytes, None);
-    h.state_mut().tabs[0].select(3);
+    // An OID deep in the tree, so the hex view highlights an inner element rather than a top-level one.
+    let oid = {
+        let tree = h.state().tabs[0].doc.as_ref().unwrap().tree();
+        tree.preorder().filter(|&id| tree.node(id).tag.number == 6).max_by_key(|&id| tree.node(id).depth).unwrap()
+    };
+    h.state_mut().tabs[0].select(oid);
     h.run();
     h.hover_at(egui::pos2(900.0, 700.0));
     h.run();
@@ -1139,10 +1144,8 @@ fn settings_links_to_about() {
 
 #[test]
 fn paste_text_from_the_tools_screen_shows_the_workbench() {
-    if arboard::Clipboard::new().and_then(|mut c| c.set_text("MAMCAQE=")).is_err() {
-        return; // no system clipboard here
-    }
     let mut h = harness();
+    h.state_mut().text_clipboard = rusty_asn1::workbench::actions::TextClipboard::Fake(Some("MAMCAQE=".into()));
     h.run();
     h.state_mut().screen = Screen::Tool(rusty_asn1::app::ToolKind::Dump);
     h.run();
