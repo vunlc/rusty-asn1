@@ -24,7 +24,3 @@ arboard = { version = "3.7.0", default-features = false }
 [dev-dependencies]
 egui_kittest.workspace = true
 tempfile = "3"
-
-# Dependencies are declared up front; later tasks use them.
-[lints.cargo]
-unused_dependencies = "allow"

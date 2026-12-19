@@ -248,7 +248,7 @@ fn structured(tag: &Tag, content: &[u8]) -> Option<ValueInput> {
         22 => ValueInput::Ia5(text()?),
         26 => ValueInput::Visible(text()?),
         30 => {
-            if content.len() % 2 != 0 {
+            if !content.len().is_multiple_of(2) {
                 return None;
             }
             let units = content.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]]));

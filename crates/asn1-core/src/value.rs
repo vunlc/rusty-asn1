@@ -112,7 +112,7 @@ pub fn preview(tree: &Tree, bytes: &[u8], id: NodeId, oids: &OidRegistry, opts: 
         30 => {
             let cap = max.saturating_mul(2).saturating_add(2).min(c.len());
             truncate_text(
-                char::decode_utf16(c[..cap].chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]])))
+                char::decode_utf16(c[..cap].as_chunks::<2>().0.iter().map(|p| u16::from_be_bytes([p[0], p[1]])))
                     .map(|r| r.unwrap_or('\u{FFFD}'))
                     .collect(),
                 max,
@@ -123,7 +123,7 @@ pub fn preview(tree: &Tree, bytes: &[u8], id: NodeId, oids: &OidRegistry, opts: 
             let cap = max.saturating_mul(4).min(c.len());
             truncate_text(
                 c[..cap]
-                    .chunks_exact(4)
+                    .as_chunks::<4>().0.iter()
                     .map(|p| char::from_u32(u32::from_be_bytes([p[0], p[1], p[2], p[3]])).unwrap_or('\u{FFFD}'))
                     .collect(),
                 max,

@@ -243,7 +243,6 @@ dependencies = [
  "hex",
  "md-5",
  "num-bigint",
- "serde",
  "serde_json",
  "sha1",
  "sha2",

@@ -14,9 +14,4 @@ num-bigint.workspace = true
 chrono.workspace = true
 similar.workspace = true
 thiserror.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-
-# Dependencies are declared up front; later tasks use them.
-[lints.cargo]
-unused_dependencies = "allow"
