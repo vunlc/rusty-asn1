@@ -10,6 +10,9 @@ use crate::tree::{NodeId, Tree};
 /// Matching gives up beyond this nesting, which also stops reference cycles.
 const MAX_DEPTH: usize = 256;
 
+/// Matcher calls allowed per top-level attempt; bounds work that depth alone does not.
+const MAX_STEPS: usize = 2_000_000;
+
 /// Field names assigned to the nodes of one successful match.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Labels {
@@ -108,8 +111,8 @@ impl SchemaSet {
         if root >= tree.nodes.len() {
             return None;
         }
-        let mut m = Matcher { set: self, tree, fields: HashMap::new(), log: Vec::new() };
-        if m.matches(mi, ty, root, false, 0) {
+        let mut m = Matcher { set: self, tree, root, fields: HashMap::new(), log: Vec::new(), steps: 0 };
+        if m.matches(mi, ty, root, false, 0) && m.steps <= MAX_STEPS {
             Some(Labels { type_name: type_name.to_string(), fields: m.fields })
         } else {
             None
@@ -125,13 +128,22 @@ impl SchemaSet {
 struct Matcher<'a> {
     set: &'a SchemaSet,
     tree: &'a Tree,
+    root: NodeId,
     fields: HashMap<NodeId, String>,
     /// Nodes labelled so far, in order, so a failed attempt can be undone.
     log: Vec<NodeId>,
+    /// Calls to `matches` so far; the attempt fails once it passes `MAX_STEPS`.
+    steps: usize,
 }
 
 impl<'a> Matcher<'a> {
+    /// Records a name for `id`. The root never gets one. A node can be named
+    /// twice (CHOICE alternative, then the enclosing field); the later,
+    /// field name takes precedence over the alternative name.
     fn label(&mut self, id: NodeId, name: &str) {
+        if id == self.root {
+            return;
+        }
         self.fields.insert(id, name.to_string());
         self.log.push(id);
     }
@@ -145,7 +157,8 @@ impl<'a> Matcher<'a> {
     /// Matches `ty` (defined in module `mi`) against `id`. When `tag_ok` the
     /// node's class and number were already checked by an implicit tag.
     fn matches(&mut self, mi: usize, ty: &'a Type, id: NodeId, tag_ok: bool, depth: usize) -> bool {
-        if depth > MAX_DEPTH {
+        self.steps += 1;
+        if depth > MAX_DEPTH || self.steps > MAX_STEPS {
             return false;
         }
         let mark = self.log.len();
@@ -391,7 +404,7 @@ mod tests {
         let b = [0x30, 0x09, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x01, 0x01, 0xff];
         let t = crate::parse::parse(&b).unwrap();
         let l = s.match_type("T", &t, &b, 0).unwrap();
-        assert_eq!(names(&l, &t), ["second", "u", "v", "w"]);
+        assert_eq!(names(&l, &t), ["u", "v", "w"]);
         assert!(!l.fields.values().any(|v| v == "p" || v == "q"));
     }
 
@@ -401,5 +414,25 @@ mod tests {
         let b = [0x05, 0x00];
         let t = crate::parse::parse(&b).unwrap();
         assert!(s.match_type("A", &t, &b, 0).is_none());
+    }
+
+    #[test]
+    fn choice_root_is_unlabelled() {
+        let s = custom("M DEFINITIONS ::= BEGIN T ::= CHOICE { n NULL, i INTEGER } END");
+        let b = [0x05, 0x00];
+        let t = crate::parse::parse(&b).unwrap();
+        let l = s.match_type("T", &t, &b, 0).unwrap();
+        assert!(!l.fields.contains_key(&0));
+        assert_eq!(l.path(&t, 0), "");
+    }
+
+    #[test]
+    fn branching_cycle_terminates() {
+        let s = custom("M DEFINITIONS ::= BEGIN A ::= CHOICE { x A, y A } END");
+        let b = [0x05, 0x00];
+        let t = crate::parse::parse(&b).unwrap();
+        let start = std::time::Instant::now();
+        assert!(s.match_type("A", &t, &b, 0).is_none());
+        assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
     }
 }
