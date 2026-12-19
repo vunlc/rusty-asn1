@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use const_oid::ObjectIdentifier;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::ops::Range;
 
 /// Uppercase, colon-separated hex: `4F:1C:93`.
@@ -62,6 +63,9 @@ pub struct Extension {
     pub range: Range<usize>,
 }
 
+/// The most extensions one certificate, CRL, CRL entry or request may carry.
+const MAX_EXTENSIONS: usize = 1024;
+
 /// Reads a SEQUENCE OF Extension; a repeated OID is an error.
 pub(crate) fn read_extensions(seq: &Tlv) -> Result<Vec<Extension>, ParseError> {
     if seq.tag != 0x30 {
@@ -71,8 +75,15 @@ pub(crate) fn read_extensions(seq: &Tlv) -> Result<Vec<Extension>, ParseError> {
         });
     }
     let mut out: Vec<Extension> = Vec::new();
+    let mut seen: HashSet<ObjectIdentifier> = HashSet::new();
     let mut r = DerReader::sub(seq);
     while !r.is_empty() {
+        if out.len() >= MAX_EXTENSIONS {
+            return Err(ParseError {
+                what: "DER data",
+                detail: format!("it has more than {MAX_EXTENSIONS} extensions"),
+            });
+        }
         let e = r.read_tag(0x30)?;
         let mut f = DerReader::sub(&e);
         let oid = der_util::oid(&f.read()?)?;
@@ -82,7 +93,7 @@ pub(crate) fn read_extensions(seq: &Tlv) -> Result<Vec<Extension>, ParseError> {
         };
         let value = f.read_tag(0x04)?.value.to_vec();
         f.expect_end()?;
-        if out.iter().any(|x| x.oid == oid) {
+        if !seen.insert(oid) {
             return Err(ParseError {
                 what: "DER data",
                 detail: format!("it has two {oid} extensions"),
@@ -346,6 +357,31 @@ mod tests {
         let e = read_extensions(&r.read().unwrap()).unwrap_err();
         assert!(e.detail.starts_with("it has two "), "{}", e.detail);
         assert!(e.detail.ends_with(" extensions"), "{}", e.detail);
+    }
+
+    /// An Extension whose OID is 1.2.3.n and whose value is an empty OCTET STRING.
+    fn numbered_extension(n: u32) -> Vec<u8> {
+        let mut arc = vec![(n & 0x7f) as u8];
+        if n >= 0x80 {
+            arc.insert(0, 0x80 | (n >> 7) as u8);
+        }
+        let oid = tlv(0x06, &[&[0x2a, 0x03][..], &arc].concat());
+        tlv(0x30, &[oid, tlv(0x04, &[])].concat())
+    }
+
+    #[test]
+    fn extension_count_is_capped_at_1024() {
+        let build = |n: u32| {
+            let body: Vec<u8> = (0..n).flat_map(numbered_extension).collect();
+            tlv(0x30, &body)
+        };
+        let ok = build(1024);
+        let mut r = crate::der_util::DerReader::new(&ok);
+        assert_eq!(read_extensions(&r.read().unwrap()).unwrap().len(), 1024);
+        let too_many = build(1025);
+        let mut r = crate::der_util::DerReader::new(&too_many);
+        let e = read_extensions(&r.read().unwrap()).unwrap_err();
+        assert_eq!(e.detail, "it has more than 1024 extensions");
     }
 
     pub(crate) fn tlv(tag: u8, c: &[u8]) -> Vec<u8> {
