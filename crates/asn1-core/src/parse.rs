@@ -230,7 +230,8 @@ fn add_element(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize, parent: 
         error: err,
     };
     let mut child_start = h.header_end;
-    let mut has_children = node.error.is_none() && tag.constructed;
+    // A truncated constructed node still parses what it has, clamped to its parent.
+    let mut has_children = tag.constructed;
     if node.error.is_none() && !tag.constructed && tag.class == TagClass::Universal && (h.first_byte == 0x04 || h.first_byte == 0x03) {
         let range_start = if h.first_byte == 0x03 { h.header_end + 1 } else { h.header_end };
         if is_single_element(bytes, range_start, content_end) {
@@ -330,24 +331,28 @@ pub fn parse(bytes: &[u8]) -> Result<Tree, ParseError> {
 
 /// Whether `bytes` are plausibly a (possibly damaged) DER/BER file.
 /// Either every root is error-free and roots plus trailing zero padding
-/// cover the input, or the first root is constructed with a sound first
-/// child (a cut-off real file: the root itself is flagged as truncated).
+/// cover the input, or the first root is constructed with children and its
+/// first-child chain is sound: each node is error-free, or truncated,
+/// constructed and itself has a first child to continue with.
 pub fn is_plausible_der(bytes: &[u8]) -> bool {
     let Ok(tree) = parse(bytes) else { return false };
     let covered = tree.roots.last().map_or(0, |&r| tree.node(r).end);
     if tree.roots.iter().all(|&r| tree.node(r).error.is_none()) && covered + tree.trailing_padding == bytes.len() {
         return true;
     }
-    let first = tree.node(tree.roots[0]);
-    if !first.tag.constructed {
+    let mut id = tree.roots[0];
+    if !tree.node(id).tag.constructed || tree.node(id).children.is_empty() {
         return false;
     }
-    match first.children.first() {
-        Some(&c) => tree.node(c).error.is_none(),
-        // A cut-off root gets no children, so look at what its first child would be.
-        None => {
-            first.error.as_deref().is_some_and(|e| e.starts_with("declared length"))
-                && measure(bytes, first.content_start, bytes.len(), 0).is_some()
+    loop {
+        let n = tree.node(id);
+        match &n.error {
+            None => return true,
+            Some(e) if e.starts_with("declared length") && n.tag.constructed => match n.children.first() {
+                Some(&c) => id = c,
+                None => return false,
+            },
+            Some(_) => return false,
         }
     }
 }
@@ -448,6 +453,25 @@ mod tests {
         assert!(is_plausible_der(&hex("30 06 02 01 01 02")), "cut-off DER is still plausible");
         assert!(!is_plausible_der(b"30 03 02 01 01"));
         assert!(!is_plausible_der(&[0, 0, 0]));
+    }
+    #[test] fn truncated_constructed_keeps_children() {
+        let t = parse(&hex("30 06 02 01 01 02")).unwrap();
+        let r = t.node(0);
+        assert!(r.error.as_deref().unwrap().contains("exceeds"));
+        assert_eq!(r.children.len(), 2);
+        assert!(t.node(r.children[0]).error.is_none());
+        assert!(t.node(r.children[1]).error.is_some());
+    }
+    #[test] fn truncated_certificate_keeps_nested_children() {
+        let der = crate::input::decode_input(include_bytes!("../../../assets/samples/X509.cer")).unwrap().bytes;
+        let cut = &der[..der.len() * 6 / 10];
+        let d = crate::input::decode_input(cut).unwrap();
+        assert_eq!(d.format, crate::input::InputFormat::Der);
+        let t = parse(&d.bytes).unwrap();
+        let r = t.node(t.roots[0]);
+        assert!(r.error.as_deref().unwrap().contains("exceeds"));
+        assert!(!r.children.is_empty());
+        assert!(!t.node(r.children[0]).children.is_empty());
     }
     #[test] fn no_roots_is_an_error() {
         assert!(parse(&[0, 0, 0]).is_err());
