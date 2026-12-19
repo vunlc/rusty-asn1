@@ -632,7 +632,7 @@ fn save_dialog(app: &mut RustyApp, ctx: &egui::Context) {
         return;
     };
     let title = match &dialog.target {
-        SaveTarget::Tab { .. } => "Save As".to_owned(),
+        SaveTarget::Tab { .. } => "Save as".to_owned(),
         SaveTarget::Element { name, .. } => format!("Save {name} as"),
     };
     let (mut go, mut cancel) = (false, false);

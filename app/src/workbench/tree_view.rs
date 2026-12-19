@@ -199,7 +199,7 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
             ("undo", "Undo", can_undo, NodeAction::Undo),
             ("redo", "Redo", can_redo, NodeAction::Redo),
             ("save", "Save", can_save, NodeAction::Save),
-            ("save-as", "Save As…", true, NodeAction::SaveAs),
+            ("save-as", "Save as…", true, NodeAction::SaveAs),
         ] {
             if tool(ui, name, text, enabled) {
                 out.actions.push(action);
@@ -297,9 +297,9 @@ fn view_menu(ui: &mut Ui, ctx: &ViewCtx, out: &mut TreeOutput) {
             ui.checkbox(&mut v.show_tag_number, "Show tag number");
             ui.checkbox(&mut v.show_path, "Show path");
             ui.separator();
-            ui.checkbox(&mut v.integer_as_hex, "Integers as hex");
-            ui.checkbox(&mut v.iso_dates, "Dates as ISO 8601");
-            ui.checkbox(&mut v.raw_hex, "Values as raw hex");
+            ui.checkbox(&mut v.integer_as_hex, "Show integers as hex");
+            ui.checkbox(&mut v.iso_dates, "Show dates as ISO 8601");
+            ui.checkbox(&mut v.raw_hex, "Show values as raw hex");
             if v != *ctx.toggles {
                 out.toggles = Some(v);
             }

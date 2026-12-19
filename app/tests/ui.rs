@@ -1094,8 +1094,8 @@ fn shortcuts_are_ignored_while_the_close_prompt_is_open() {
     );
     assert!(h.state().close_prompt.is_some());
     assert!(
-        h.query_by_label("Save As").is_none(),
-        "no Save As behind the dialog"
+        h.query_by_label("Save as").is_none(),
+        "no Save as behind the dialog"
     );
 }
 
@@ -1109,7 +1109,7 @@ fn save_is_disabled_for_a_clean_file() {
     h.state_mut().open_path(&path);
     h.run();
     assert!(h.get_by_label("Save").accesskit_node().is_disabled());
-    assert!(!h.get_by_label("Save As…").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Save as…").accesskit_node().is_disabled());
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
     h.run();
     assert!(!h.state().modal_open(), "Save on a clean file does nothing");
@@ -1306,10 +1306,13 @@ fn palette_highlights_the_first_enabled_result_and_arrows_skip_disabled() {
     h.get_by_label("Type a command").type_text("s");
     h.run();
     h.run();
-    // With no tabs Save, Save as are disabled; Settings is the first enabled match.
+    // With no tabs Save, Save as are disabled; Schema modules is the first enabled match.
     h.key_press(egui::Key::Enter);
     h.run();
-    assert_eq!(h.state().screen, Screen::Settings);
+    assert_eq!(
+        h.state().screen,
+        Screen::Tool(rusty_asn1::app::ToolKind::Modules)
+    );
 
     let mut h = harness();
     open_palette(&mut h);

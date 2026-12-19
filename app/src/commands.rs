@@ -67,7 +67,7 @@ static COMMANDS: [Command; 20] = [
     cmd("tool-converter", "Converter", "convert", None),
     cmd("tool-hashes", "Hashes", "hash", None),
     cmd("tool-oids", "OID dictionary", "oid-dictionary", None),
-    cmd("tool-modules", "Modules", "schema-modules", None),
+    cmd("tool-modules", "Schema modules", "schema-modules", None),
     cmd("tool-compare", "Compare", "compare", None),
     cmd("settings", "Settings", "settings", None),
     cmd("about", "About", "info", None),
@@ -351,6 +351,26 @@ mod tests {
         let r = filter("sa");
         assert_eq!(r[0].label, "Save");
         assert_eq!(r[1].label, "Save as");
+    }
+
+    #[test]
+    fn tool_commands_use_the_tool_titles() {
+        for (id, kind) in [
+            ("tool-dump", ToolKind::Dump),
+            ("tool-converter", ToolKind::Converter),
+            ("tool-hashes", ToolKind::Hashes),
+            ("tool-oids", ToolKind::OidDictionary),
+            ("tool-modules", ToolKind::Modules),
+            ("tool-compare", ToolKind::Compare),
+        ] {
+            let command = all().iter().find(|c| c.id == id).unwrap();
+            assert_eq!(command.label, kind.title());
+        }
+    }
+
+    #[test]
+    fn palette_labels_never_end_in_an_ellipsis() {
+        assert!(all().iter().all(|c| !c.label.ends_with('…')));
     }
 
     #[test]
