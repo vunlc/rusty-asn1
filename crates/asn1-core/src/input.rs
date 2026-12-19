@@ -30,11 +30,6 @@ pub enum InputError {
     NotRecognised,
 }
 
-// Temporary stub, replaced in Task 3.
-fn looks_like_der(_: &[u8]) -> bool {
-    false
-}
-
 /// Decodes file bytes: DER as-is, otherwise as text (PEM, hex, Base64).
 pub fn decode_input(raw: &[u8]) -> Result<Decoded, InputError> {
     if raw.len() > MAX_INPUT_BYTES {
@@ -43,7 +38,11 @@ pub fn decode_input(raw: &[u8]) -> Result<Decoded, InputError> {
     if raw.is_empty() {
         return Err(InputError::Empty);
     }
-    if looks_like_der(raw) {
+    // A byte-order mark means text, however the bytes would parse as DER.
+    if let Some(text) = text_from_bom(raw) {
+        return text.map_or(Err(InputError::NotRecognised), |t| decode_text(&t));
+    }
+    if crate::parse::looks_like_der(raw) {
         return Ok(Decoded { bytes: raw.to_vec(), format: InputFormat::Der, pem_labels: Vec::new() });
     }
     match std::str::from_utf8(raw) {
@@ -52,8 +51,30 @@ pub fn decode_input(raw: &[u8]) -> Result<Decoded, InputError> {
     }
 }
 
+/// Decodes UTF-16 (either endianness) or UTF-8 text announced by a BOM.
+/// `None` when there is no BOM; `Some(None)` when the text is invalid.
+fn text_from_bom(raw: &[u8]) -> Option<Option<String>> {
+    let utf16 = |body: &[u8], le: bool| {
+        if body.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    match raw {
+        [0xff, 0xfe, body @ ..] if !body.is_empty() => Some(utf16(body, true)),
+        [0xfe, 0xff, body @ ..] if !body.is_empty() => Some(utf16(body, false)),
+        [0xef, 0xbb, 0xbf, ..] => Some(std::str::from_utf8(raw).ok().map(str::to_owned)),
+        _ => None,
+    }
+}
+
 /// Decodes pasted text (PEM, hex or Base64); never treats input as DER.
 pub fn decode_text(text: &str) -> Result<Decoded, InputError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.len() > MAX_INPUT_BYTES {
         return Err(InputError::TooLarge(text.len()));
     }
@@ -131,6 +152,16 @@ mod tests {
     #[test] fn decode_text_hex_with_colons_and_prefixes() {
         assert_eq!(decode_text("30:03:02:01:01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
         assert_eq!(decode_text("0x30, 0x03, 0x02, 0x01, 0x01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+    }
+    #[test] fn decode_text_strips_bom() {
+        assert_eq!(decode_text("\u{feff}30 03 02 01 01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+    }
+    #[test] fn decode_input_utf16_with_bom() {
+        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain("30 03 02 01 01".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(decode_input(&le).unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain("30 03 02 01 01".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(decode_input(&be).unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
+        assert_eq!(decode_input(b"\xef\xbb\xbf30 03 02 01 01").unwrap().bytes, vec![0x30, 3, 2, 1, 1]);
     }
     #[test] fn decode_text_bare_base64() {
         let d = decode_text("MAMCAQE=").unwrap();
