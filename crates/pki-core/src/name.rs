@@ -117,7 +117,7 @@ fn escape_value(s: &str) -> String {
                 out.push(c);
             }
             ' ' if i == n - 1 => out.push_str("\\ "),
-            c if !shown_as_is(c) {
+            c if !shown_as_is(c) => {
                 let mut buf = [0u8; 4];
                 for b in c.encode_utf8(&mut buf).bytes() {
                     out.push_str(&format!("\\{b:02X}"));
