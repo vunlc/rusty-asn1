@@ -3,8 +3,10 @@
 use crate::ParseError;
 use crate::alg::{AlgorithmId, read_algorithm};
 use crate::der_util::{self, DerReader, Tlv};
+use crate::ext::first_san_dns;
 use crate::key::Spki;
-use crate::name::Name;
+use crate::name::{Name, sanitize_text};
+use crate::oids;
 use crate::time::read_time;
 use chrono::{DateTime, Utc};
 use const_oid::ObjectIdentifier;
@@ -270,16 +272,34 @@ impl Certificate {
         colon_hex(&self.serial)
     }
 
-    /// The common name, else the subject, else a placeholder. Task 4 adds the
-    /// first SAN dNSName between the common name and the subject.
+    /// The common name, else the first SAN dNSName, else the subject, else a
+    /// placeholder. Text from the certificate is escaped for display.
     pub fn display_name(&self) -> String {
         if let Some(cn) = self.subject.common_name() {
-            return cn;
+            return sanitize_text(&cn);
+        }
+        if let Some(dns) = self
+            .extension(&oids::SUBJECT_ALT_NAME)
+            .and_then(|e| first_san_dns(&e.value))
+        {
+            return sanitize_text(&dns);
         }
         if !self.subject.is_empty() {
             return self.subject.display();
         }
         "Unnamed certificate".to_string()
+    }
+
+    /// What the certificate is, judged from its basicConstraints and whether it
+    /// is self-issued. An unreadable basicConstraints counts as "not a CA".
+    pub fn role(&self) -> CertRole {
+        let ca = matches!(self.basic_constraints(), Ok(Some(bc)) if bc.ca);
+        match (self.is_self_issued(), ca) {
+            (true, true) => CertRole::RootCa,
+            (true, false) => CertRole::SelfSigned,
+            (false, true) => CertRole::IntermediateCa,
+            (false, false) => CertRole::EndEntity,
+        }
     }
 }
 

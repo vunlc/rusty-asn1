@@ -65,7 +65,14 @@ pub const INHIBIT_ANY_POLICY: O = o("2.5.29.54");
 pub const SUBJECT_INFO_ACCESS: O = o("1.3.6.1.5.5.7.1.11");
 pub const AUTHORITY_INFO_ACCESS: O = o("1.3.6.1.5.5.7.1.1");
 pub const NETSCAPE_CERT_TYPE: O = o("2.16.840.1.113730.1.1");
+pub const NETSCAPE_BASE_URL: O = o("2.16.840.1.113730.1.2");
+pub const NETSCAPE_REVOCATION_URL: O = o("2.16.840.1.113730.1.3");
+pub const NETSCAPE_CA_REVOCATION_URL: O = o("2.16.840.1.113730.1.4");
+pub const NETSCAPE_RENEWAL_URL: O = o("2.16.840.1.113730.1.7");
+pub const NETSCAPE_CA_POLICY_URL: O = o("2.16.840.1.113730.1.8");
+pub const NETSCAPE_SSL_SERVER_NAME: O = o("2.16.840.1.113730.1.12");
 pub const NETSCAPE_COMMENT: O = o("2.16.840.1.113730.1.13");
+pub const PRIVATE_KEY_USAGE_PERIOD: O = o("2.5.29.16");
 pub const CT_PRECERT_SCTS: O = o("1.3.6.1.4.1.11129.2.4.2");
 pub const CT_PRECERT_POISON: O = o("1.3.6.1.4.1.11129.2.4.3");
 pub const OCSP_NO_CHECK: O = o("1.3.6.1.5.5.7.48.1.5");
@@ -118,3 +125,5 @@ pub const PKCS7_SIGNED_DATA: O = o("1.2.840.113549.1.7.2");
 
 // Policies
 pub const ANY_POLICY: O = o("2.5.29.32.0");
+pub const QT_CPS: O = o("1.3.6.1.5.5.7.2.1");
+pub const QT_UNOTICE: O = o("1.3.6.1.5.5.7.2.2");

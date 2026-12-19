@@ -100,10 +100,17 @@ fn shown_as_is(c: char) -> bool {
             && !matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'))
 }
 
+fn push_hex_escaped(out: &mut String, c: char) {
+    let mut buf = [0u8; 4];
+    for b in c.encode_utf8(&mut buf).bytes() {
+        out.push_str(&format!("\\{b:02X}"));
+    }
+}
+
 /// Escapes a value for display per RFC 4514 section 2.4. Only ASCII graphic
 /// characters, spaces and non-ASCII alphanumerics are shown as is; every other
 /// character becomes `\XX` UTF-8 hex escapes. `=` is left as is.
-fn escape_value(s: &str) -> String {
+pub(crate) fn escape_value(s: &str) -> String {
     let n = s.chars().count();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -117,12 +124,25 @@ fn escape_value(s: &str) -> String {
                 out.push(c);
             }
             ' ' if i == n - 1 => out.push_str("\\ "),
-            c if !shown_as_is(c) => {
-                let mut buf = [0u8; 4];
-                for b in c.encode_utf8(&mut buf).bytes() {
-                    out.push_str(&format!("\\{b:02X}"));
-                }
-            }
+            c if !shown_as_is(c) => push_hex_escaped(&mut out, c),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escapes text taken from a certificate for display as a single item (a
+/// comment, a notice, a common name). It uses the same allowlist as
+/// `escape_value`, so control characters, bidirectional overrides and
+/// invisible characters never reach the screen, but it leaves list separators
+/// such as commas alone. Backslashes are doubled so that text can't imitate an
+/// escape sequence.
+pub(crate) fn sanitize_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            c if !shown_as_is(c) => push_hex_escaped(&mut out, c),
             c => out.push(c),
         }
     }

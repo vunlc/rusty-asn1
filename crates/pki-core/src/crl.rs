@@ -44,7 +44,7 @@ impl RevocationReason {
         }
     }
 
-    fn from_code(code: u8) -> Option<RevocationReason> {
+    pub(crate) fn from_code(code: u8) -> Option<RevocationReason> {
         Some(match code {
             0 => RevocationReason::Unspecified,
             1 => RevocationReason::KeyCompromise,
@@ -276,7 +276,7 @@ const MAX_CRL_NUMBER_OCTETS: usize = 20;
 
 /// Decimal text for a CRL number of up to 20 octets (negative values get a
 /// minus sign); anything longer is shown as colon-separated hex, never converted.
-fn crl_number_text(value: &[u8]) -> String {
+pub(crate) fn crl_number_text(value: &[u8]) -> String {
     if value.len() > MAX_CRL_NUMBER_OCTETS {
         return crate::cert::colon_hex(value);
     }
