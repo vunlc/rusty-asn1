@@ -69,7 +69,27 @@ fn parse_csr(der: &[u8]) -> Result<Csr, ParseError> {
     let spki = Spki::from_tlv(&t.read_tag(0x30)?)?;
     let set = t.read_tag(0xa0)?;
     t.expect_end()?;
-    let attributes = read_attributes(&set)?
+    let raw_attributes = read_attributes(&set)?;
+    // An extensionRequest must appear once with exactly one value; otherwise
+    // different readers could pick different extensions.
+    let mut requests = raw_attributes
+        .iter()
+        .filter(|(oid, _)| *oid == oids::AT_EXTENSION_REQUEST);
+    if let Some((_, vals)) = requests.next() {
+        if requests.next().is_some() {
+            return Err(ParseError {
+                what: "DER data",
+                detail: "it has more than one extension request".into(),
+            });
+        }
+        if vals.len() != 1 {
+            return Err(ParseError {
+                what: "DER data",
+                detail: "its extension request does not have exactly one value".into(),
+            });
+        }
+    }
+    let attributes = raw_attributes
         .into_iter()
         .map(|(oid, vals)| Attribute {
             oid,
@@ -128,6 +148,69 @@ impl Csr {
 mod tests {
     use super::*;
     use crate::test_util::fixture;
+
+    fn tlv(tag: u8, c: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        if c.len() < 0x80 {
+            v.push(c.len() as u8);
+        } else {
+            v.extend([0x82, (c.len() >> 8) as u8, c.len() as u8]);
+        }
+        v.extend_from_slice(c);
+        v
+    }
+
+    /// Rebuilds req.csr with the given attribute list (signature left as is).
+    fn rebuild(attrs: &[Vec<u8>]) -> Vec<u8> {
+        let csr = Csr::from_der(&fixture("req.csr")).unwrap();
+        let info = tlv(
+            0x30,
+            &[
+                tlv(0x02, &[0]),
+                csr.subject.der.clone(),
+                csr.spki.der.clone(),
+                tlv(0xa0, &attrs.concat()),
+            ]
+            .concat(),
+        );
+        let alg = &csr.signature_alg;
+        let mut a = tlv(0x06, alg.oid.as_bytes());
+        if let Some(p) = &alg.params {
+            a.extend(p);
+        }
+        let sig = tlv(0x03, &[&[0u8][..], &csr.signature].concat());
+        tlv(0x30, &[info, tlv(0x30, &a), sig].concat())
+    }
+
+    fn ext_req(values: &[Vec<u8>]) -> Vec<u8> {
+        let oid = tlv(0x06, oids::AT_EXTENSION_REQUEST.as_bytes());
+        tlv(0x30, &[oid, tlv(0x31, &values.concat())].concat())
+    }
+
+    #[test]
+    fn rebuild_roundtrips_a_single_extension_request() {
+        let csr = Csr::from_der(&fixture("req.csr")).unwrap();
+        let a = &csr.attributes[0];
+        let good = rebuild(&[ext_req(&a.values)]);
+        assert!(Csr::from_der(&good).unwrap().requested_extensions().is_ok());
+    }
+
+    #[test]
+    fn two_extension_request_attributes_are_rejected() {
+        let csr = Csr::from_der(&fixture("req.csr")).unwrap();
+        let a = ext_req(&csr.attributes[0].values);
+        let e = Csr::from_der(&rebuild(&[a.clone(), a])).unwrap_err();
+        assert_eq!(e.what, "certificate request");
+        assert!(e.detail.contains("extension request"), "{}", e.detail);
+    }
+
+    #[test]
+    fn extension_request_needs_exactly_one_value() {
+        let csr = Csr::from_der(&fixture("req.csr")).unwrap();
+        let v = csr.attributes[0].values[0].clone();
+        assert!(Csr::from_der(&rebuild(&[ext_req(&[])])).is_err());
+        assert!(Csr::from_der(&rebuild(&[ext_req(&[v.clone(), v])])).is_err());
+    }
 
     #[test]
     fn csr_requested_san() {
