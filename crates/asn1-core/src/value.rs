@@ -1,6 +1,6 @@
 //! One-line value previews for tree rows.
 
-use crate::oid::{OidRegistry, decode_oid, decode_relative_oid};
+use crate::oid::{OidRegistry, decode_oid_prefix, decode_relative_oid_prefix};
 use crate::tag::TagClass;
 use crate::tree::{NodeId, Tree};
 use chrono::{NaiveDate, NaiveDateTime};
@@ -112,14 +112,20 @@ pub fn preview(
             Some((unused, rest)) => format!("({unused} unused bits) {}", hex_upper(rest, max)),
         },
         4 => octets(c, max),
-        6 => match decode_oid(c) {
-            Ok(d) => match oids.name(&d) {
+        // Only a bounded prefix is decoded: a crafted file can hold megabytes of arcs.
+        6 => match decode_oid_prefix(c, max) {
+            Ok((d, true)) => format!("{d}…"),
+            Ok((d, false)) => match oids.name(&d) {
                 Some(n) => format!("{d} {n}"),
                 None => d,
             },
             Err(e) => e.to_string(),
         },
-        13 => decode_relative_oid(c).unwrap_or_else(|e| e.to_string()),
+        13 => match decode_relative_oid_prefix(c, max) {
+            Ok((d, true)) => format!("{d}…"),
+            Ok((d, false)) => d,
+            Err(e) => e.to_string(),
+        },
         12 => {
             let cap = max.saturating_add(3).min(c.len());
             truncate_text(
@@ -185,7 +191,12 @@ fn latin1(c: &[u8], max: usize) -> String {
 }
 
 fn octets(c: &[u8], max: usize) -> String {
-    let printable = !c.is_empty() && c.iter().all(|&b| (0x20..=0x7E).contains(&b) || b == b'\t');
+    // Only the bytes that would be shown decide whether they are shown as text.
+    let shown = &c[..max.min(c.len())];
+    let printable = !shown.is_empty()
+        && shown
+            .iter()
+            .all(|&b| (0x20..=0x7E).contains(&b) || b == b'\t');
     if printable {
         latin1(c, max)
     } else {
@@ -236,6 +247,7 @@ fn parse_time(s: &str, utc_time: bool, iso: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oid::OidError;
 
     fn run(h: &str, id: NodeId, v: &ViewOptions) -> String {
         let o = OidRegistry::builtin();
@@ -380,6 +392,55 @@ mod tests {
         }
         let s = run(&long_content(0x0C, 1 << 20, 0x41), 0, &v);
         assert_eq!(s.chars().count(), 257);
+    }
+
+    /// One element with `n` content bytes: `first` then `fill`.
+    fn huge(tag: u8, n: usize, first: &[u8], fill: u8) -> (Vec<u8>, Tree) {
+        let mut b = vec![tag, 0x83, (n >> 16) as u8, (n >> 8) as u8, n as u8];
+        b.extend_from_slice(first);
+        b.resize(5 + n, fill);
+        let t = crate::parse::parse(&b).unwrap();
+        (b, t)
+    }
+
+    #[test]
+    fn huge_oids_are_bounded() {
+        let v = ViewOptions::default();
+        let o = OidRegistry::builtin();
+        for (tag, want) in [(0x06, "1.2.3.1.1"), (0x0D, "42.3.1.1")] {
+            let (b, t) = huge(tag, 15 << 20, &[0x2A, 0x03], 0x01);
+            let started = std::time::Instant::now();
+            let s = preview(&t, &b, 0, &o, &v);
+            let elapsed = started.elapsed();
+            assert!(s.starts_with(want), "{}", &s[..s.len().min(80)]);
+            assert!(s.ends_with('…'), "{}", s.len());
+            assert!(s.len() <= 4 * v.max_preview_bytes, "{} bytes", s.len());
+            assert!(elapsed.as_millis() < 50, "took {elapsed:?}");
+        }
+        // A short OID is shown whole, with its name.
+        let (b, t) = huge(0x06, 3, &[0x55, 0x04, 0x03], 0);
+        assert_eq!(preview(&t, &b, 0, &o, &v), "2.5.4.3 commonName");
+        // An arc too large to show is reported, not decoded at length.
+        let (b, t) = huge(0x06, 1 << 20, &[], 0xFF);
+        assert_eq!(
+            preview(&t, &b, 0, &o, &v),
+            OidError::ArcTooLarge.to_string()
+        );
+    }
+
+    #[test]
+    fn huge_octets_check_only_what_they_show() {
+        let v = ViewOptions::default();
+        let o = OidRegistry::builtin();
+        let (b, t) = huge(0x04, 15 << 20, &[], b'A');
+        let started = std::time::Instant::now();
+        let s = preview(&t, &b, 0, &o, &v);
+        assert!(
+            started.elapsed().as_millis() < 50,
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(s.starts_with("AAAA") && s.ends_with('…'), "{}", s.len());
     }
 
     #[test]

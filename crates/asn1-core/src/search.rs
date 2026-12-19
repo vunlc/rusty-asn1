@@ -1,6 +1,6 @@
 //! Tree search over node names, previews and dotted OIDs.
 
-use crate::oid::{OidRegistry, decode_oid};
+use crate::oid::{OidRegistry, decode_oid_prefix};
 use crate::tag::NodeFamily;
 use crate::tree::{NodeId, Tree};
 use crate::value::{ViewOptions, preview};
@@ -33,7 +33,7 @@ pub fn find(
             if node.family() == NodeFamily::Oid && node.error.is_none() && node.tag.number == 6 {
                 let end = node.content_end.min(bytes.len());
                 let start = node.content_start.min(end);
-                if let Ok(d) = decode_oid(&bytes[start..end]) {
+                if let Ok((d, _)) = decode_oid_prefix(&bytes[start..end], opts.max_preview_bytes) {
                     return d.contains(&q);
                 }
             }
@@ -71,5 +71,34 @@ mod tests {
         assert_eq!(find(&t, &b, &o, &v, "sequence"), vec![0]);
         assert_eq!(find(&t, &b, &o, &v, "2.5.4"), vec![1]);
         assert!(find(&t, &b, &o, &v, "").is_empty());
+    }
+
+    #[test]
+    fn huge_oids_are_searched_by_their_preview_prefix() {
+        let o = OidRegistry::builtin();
+        let v = ViewOptions {
+            raw_hex: true,
+            ..ViewOptions::default()
+        };
+        let n = 8 << 20;
+        let mut b = vec![
+            0x06,
+            0x83,
+            (n >> 16) as u8,
+            (n >> 8) as u8,
+            n as u8,
+            0x2A,
+            0x03,
+        ];
+        b.resize(5 + n, 0x01);
+        let t = crate::parse::parse(&b).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(find(&t, &b, &o, &v, "1.2.3.1"), vec![0]);
+        assert!(find(&t, &b, &o, &v, "9.9").is_empty());
+        assert!(
+            started.elapsed().as_millis() < 100,
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

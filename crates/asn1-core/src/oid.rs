@@ -56,6 +56,34 @@ pub fn decode_relative_oid(content: &[u8]) -> Result<String, OidError> {
         .join("."))
 }
 
+/// At most `max` bytes of `content`, cut after the last arc that ends within them, and whether bytes were
+/// left out. Content with no arc end in that span is cut at `max` (at least 20 bytes, so it reads as an arc
+/// too large rather than a truncated one).
+fn bounded(content: &[u8], max: usize) -> (&[u8], bool) {
+    if content.len() <= max {
+        return (content, false);
+    }
+    let span = &content[..max.max(20).min(content.len())];
+    match span.iter().rposition(|b| b & 0x80 == 0) {
+        Some(last) => (&content[..=last], true),
+        None => (span, true),
+    }
+}
+
+/// Like [`decode_oid`], but decodes no more than about `max` content bytes, for previews of huge content.
+/// Returns the dotted form and whether arcs were left out.
+pub fn decode_oid_prefix(content: &[u8], max: usize) -> Result<(String, bool), OidError> {
+    let (shown, more) = bounded(content, max);
+    decode_oid(shown).map(|d| (d, more))
+}
+
+/// Like [`decode_relative_oid`], but decodes no more than about `max` content bytes.
+/// Returns the dotted form and whether arcs were left out.
+pub fn decode_relative_oid_prefix(content: &[u8], max: usize) -> Result<(String, bool), OidError> {
+    let (shown, more) = bounded(content, max);
+    decode_relative_oid(shown).map(|d| (d, more))
+}
+
 fn decode_arcs(content: &[u8]) -> Result<Vec<u128>, OidError> {
     let mut arcs = Vec::new();
     let mut cur: u128 = 0;
