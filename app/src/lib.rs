@@ -1,0 +1,38 @@
+//! Rusty ASN.1 desktop app.
+
+pub mod app;
+pub mod fonts;
+pub mod icons;
+pub mod shell;
+pub mod theme;
+pub mod workbench;
+
+use std::path::PathBuf;
+
+/// Command-line arguments: files to open at startup.
+#[derive(Debug, Default, Clone)]
+pub struct Args {
+    pub files: Vec<PathBuf>,
+}
+
+impl Args {
+    pub fn parse() -> Self {
+        Self { files: std::env::args_os().skip(1).map(PathBuf::from).collect() }
+    }
+}
+
+pub fn run(args: Args) -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/brand/generated/app-icon-256.png"))
+        .expect("bundled app icon is a valid PNG");
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Rusty ASN.1")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([960.0, 600.0])
+        .with_icon(icon);
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native(
+        "Rusty ASN.1",
+        options,
+        Box::new(|cc| Ok(Box::new(app::RustyApp::new(cc, args)))),
+    )
+}

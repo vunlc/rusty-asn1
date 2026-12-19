@@ -10,7 +10,7 @@ license = "MIT"
 eframe = "0.38"
 egui = "0.38"
 egui_extras = { version = "0.38", features = ["svg", "image"] }
-egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot", "eframe"] }
 rfd = "0.18"
 directories = "6"
 serde = { version = "1", features = ["derive"] }
