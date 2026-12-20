@@ -11,15 +11,16 @@ use pki_core::cert::Certificate;
 use pki_core::crl::Crl;
 use pki_core::store::{CertPool, CertSource, TrustAnchors};
 use pki_core::validate::{
-    PolicyInput, Purpose, RevocationMode, ValidationInput, Verdict, validate,
+    CheckKind, PolicyInput, Purpose, RevocationMode, Status, ValidationInput, ValidationResult,
+    Verdict, validate,
 };
 
 /// Check time: 2026-06-01T00:00:00Z.
 const T: i64 = 1_780_272_000;
 
 /// Scenarios where we and openssl are known to disagree, each with the reason.
-/// Not exercised here (no scenario generates them), but expected when they are:
-/// openssl's stricter RSA signature length (== k) and PSS salt-equality rules.
+/// Other known differences, which no scenario generates yet: openssl's stricter
+/// RSA signature length (== k) and PSS salt-equality rules.
 const ALLOWED_DISAGREEMENTS: &[(&str, &str)] = &[(
     "crl_issued_after_time",
     "we use a CRL issued after the validation time; openssl says CRL_NOT_YET_VALID",
@@ -246,6 +247,43 @@ struct Scenario {
     name: &'static str,
     host: &'static str,
     expected: Verdict,
+    /// For a failing scenario, the kinds of check allowed to fail (at least one
+    /// must): the scenario fails for the reason it was built for, not another.
+    fails: &'static [CheckKind],
+    /// Words a failing check's explanation must contain, if any.
+    explains: Option<&'static str>,
+}
+
+/// Why `result` doesn't fail the way `s` says it should, if it doesn't.
+fn wrong_reason(s: &Scenario, result: &ValidationResult) -> Option<String> {
+    let failed: Vec<_> = result
+        .certs
+        .iter()
+        .flat_map(|r| &r.checks)
+        .filter(|c| c.status == Status::Fail)
+        .collect();
+    let listed: Vec<String> = failed
+        .iter()
+        .map(|c| format!("{:?}: {}", c.kind, c.explanation))
+        .collect();
+    if s.fails.is_empty() {
+        return (!failed.is_empty()).then(|| format!("unexpected failures {listed:?}"));
+    }
+    if failed.is_empty() || failed.iter().any(|c| !s.fails.contains(&c.kind)) {
+        return Some(format!(
+            "expected only {:?} to fail, got {listed:?}",
+            s.fails
+        ));
+    }
+    if s.fails == [CheckKind::Revocation] && !failed.iter().any(|c| c.revoked) {
+        return Some(format!("expected a revocation, got {listed:?}"));
+    }
+    match s.explains {
+        Some(words) if !failed.iter().any(|c| c.explanation.contains(words)) => Some(format!(
+            "expected a failure explained with {words:?}, got {listed:?}"
+        )),
+        _ => None,
+    }
 }
 
 const CA_EXT: &str = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n";
@@ -316,7 +354,13 @@ fn build(t: &Tool, name: &str) -> (String, Vec<String>, Vec<String>) {
     ("leaf.pem".into(), untrusted, crls)
 }
 
-fn ours(t: &Tool, leaf: &str, untrusted: &[String], crls: &[String], host: &str) -> Verdict {
+fn ours(
+    t: &Tool,
+    leaf: &str,
+    untrusted: &[String],
+    crls: &[String],
+    host: &str,
+) -> ValidationResult {
     let cert = |f: &str| Arc::new(Certificate::from_der(&t.der(f, "x509")).expect("parse cert"));
     let anchors = TrustAnchors::new("root", vec![cert("root.pem")]);
     let pool = CertPool::new("pool", untrusted.iter().map(|f| cert(f)).collect());
@@ -335,7 +379,7 @@ fn ours(t: &Tool, leaf: &str, untrusted: &[String], crls: &[String], host: &str)
         revocation: RevocationMode::Require,
         policy: PolicyInput::default(),
     };
-    validate(&input).verdict
+    validate(&input)
 }
 
 #[test]
@@ -349,42 +393,58 @@ fn agrees_with_openssl_verify() {
             name: "good",
             host: "good.example.test",
             expected: Verdict::Valid,
+            fails: &[],
+            explains: None,
         },
         Scenario {
             name: "expired",
             host: "good.example.test",
             expected: Verdict::Invalid,
+            fails: &[CheckKind::Validity],
+            explains: None,
         },
         Scenario {
             name: "wrong_issuer",
             host: "good.example.test",
             expected: Verdict::Invalid,
+            fails: &[CheckKind::Issuer, CheckKind::Signature],
+            explains: None,
         },
         Scenario {
             name: "revoked",
             host: "good.example.test",
             expected: Verdict::Invalid,
+            fails: &[CheckKind::Revocation],
+            explains: None,
         },
         Scenario {
             name: "pathlen",
             host: "good.example.test",
             expected: Verdict::Invalid,
+            fails: &[CheckKind::PathLength],
+            explains: Some("pathLenConstraint 0 but issues another CA"),
         },
         Scenario {
             name: "wrong_eku",
             host: "good.example.test",
             expected: Verdict::Invalid,
+            fails: &[CheckKind::ExtendedKeyUsage],
+            explains: None,
         },
         Scenario {
             name: "hostname",
             host: "other.example.test",
             expected: Verdict::Invalid,
+            fails: &[CheckKind::Hostname],
+            explains: None,
         },
         // Ours uses a CRL issued after the check time; openssl rejects it.
         Scenario {
             name: "crl_issued_after_time",
             host: "good.example.test",
             expected: Verdict::Valid,
+            fails: &[],
+            explains: None,
         },
     ];
     let mut problems = Vec::new();
@@ -424,7 +484,8 @@ fn agrees_with_openssl_verify() {
             "untrusted.pem",
             &leaf,
         ]);
-        let got = ours(&t, &leaf, &untrusted, &crls, s.host);
+        let result = ours(&t, &leaf, &untrusted, &crls, s.host);
+        let got = result.verdict;
         let allowed = ALLOWED_DISAGREEMENTS.iter().find(|(n, _)| *n == s.name);
         println!(
             "{}: ours {got:?}, openssl ok={ok} ({})",
@@ -436,6 +497,9 @@ fn agrees_with_openssl_verify() {
                 "{}: expected {:?}, ours {got:?} (openssl: {text})",
                 s.name, s.expected
             ));
+        }
+        if let Some(why) = wrong_reason(s, &result) {
+            problems.push(format!("{}: {why}", s.name));
         }
         let agree = (got == Verdict::Valid) == ok;
         match (agree, allowed) {
