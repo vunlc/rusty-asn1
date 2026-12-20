@@ -751,7 +751,7 @@ fn target_checks(c: &Certificate, input: &ValidationInput, checks: &mut Vec<Chec
         Err(_) => {}
     }
 
-    if purpose == Purpose::TlsServer {
+    if purpose.uses_hostname() {
         checks.push(match &input.hostname {
             None => Check::new(
                 CheckKind::Hostname,

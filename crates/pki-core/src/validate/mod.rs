@@ -64,6 +64,12 @@ impl Purpose {
         Purpose::ALL.into_iter().find(|p| p.id() == id)
     }
 
+    /// Whether validating for this purpose checks a hostname (TLS server
+    /// only); for the others any hostname given is ignored.
+    pub fn uses_hostname(self) -> bool {
+        self == Purpose::TlsServer
+    }
+
     /// The extended key usage that grants this purpose; `None` for `Any`.
     pub(crate) fn eku(self) -> Option<ObjectIdentifier> {
         match self {
@@ -1854,7 +1860,6 @@ mod tests {
             "Rusty ASN.1 validation report\n\
              Validated at: 2026-06-01 00:00:00 UTC\n\
              Purpose: Any purpose\n\
-             Hostname: (none)\n\
              Trust anchors: Test anchors\n\
              Result: Validation failed. The certificate has a problem.\n\
              \n\
@@ -1917,6 +1922,17 @@ mod tests {
         assert!(txt.contains(
             "PASS         Signature: Signed by Rusty Test Issuing CA (ecdsa-with-SHA384).\n"
         ));
+    }
+
+    #[test]
+    fn report_shows_a_hostname_only_for_purposes_that_check_it() {
+        // Final review M1: only TLS server checks the hostname.
+        let r = run("leaf.pem", Purpose::Any, Some("evil.test"), t("2026-06-01"));
+        let txt = crate::report::to_text(&r);
+        assert!(!txt.contains("Hostname:"), "{txt}");
+        let r = run("leaf.pem", Purpose::TlsServer, None, t("2026-06-01"));
+        let txt = crate::report::to_text(&r);
+        assert!(txt.contains("\nHostname: (none)\n"), "{txt}");
     }
 
     #[test]
