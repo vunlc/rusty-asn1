@@ -9,9 +9,8 @@ use std::sync::Arc;
 use const_oid::ObjectIdentifier;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Digest;
-use zeroize::Zeroizing;
 
-use crate::alg::read_algorithm;
+use crate::alg::{AlgorithmId, read_algorithm};
 use crate::ber;
 use crate::cert::Certificate;
 use crate::crl::Crl;
@@ -73,11 +72,70 @@ fn parse_err(e: crate::ParseError) -> KeyError {
     damaged(&e.detail)
 }
 
+/// Most key-derivation work one file may ask for in all, summed over its
+/// MAC, encrypted parts and encrypted keys (PBKDF2 and PKCS#12 rounds,
+/// scrypt counted as N·r·p): three derivations at the per-derivation cap.
+pub const MAX_PFX_ROUNDS: u64 = 30_000_000;
+
+/// Most encrypted parts and encrypted keys one file may hold.
+pub const MAX_PFX_ENCRYPTED_ITEMS: usize = 1024;
+
+/// The key-derivation work a file has asked for so far.
+#[derive(Default)]
+struct Budget {
+    rounds: u128,
+    items: usize,
+}
+
+impl Budget {
+    /// One more encrypted part or key.
+    fn item(&mut self) -> Result<(), KeyError> {
+        self.items += 1;
+        if self.items > MAX_PFX_ENCRYPTED_ITEMS {
+            return Err(KeyError::Unsupported(format!(
+                "This PKCS#12 file holds more than {MAX_PFX_ENCRYPTED_ITEMS} encrypted parts and keys; Rusty ASN.1 stops there."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Work for one more derivation, accounted for before it is done.
+    fn rounds(&mut self, rounds: u128) -> Result<(), KeyError> {
+        self.rounds = self.rounds.saturating_add(rounds);
+        if self.rounds > u128::from(MAX_PFX_ROUNDS) {
+            return Err(KeyError::Unsupported(format!(
+                "This PKCS#12 file asks for more than {MAX_PFX_ROUNDS} key-derivation rounds in all; Rusty ASN.1 stops there."
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// State while the bags of one file are read.
+struct Context<'p> {
+    password: &'p str,
+    out: PfxContents,
+    budget: Budget,
+}
+
+/// A part of the AuthenticatedSafe.
+enum Part<'a> {
+    Data(&'a [u8]),
+    Encrypted(AlgorithmId, Vec<u8>),
+    Other,
+}
+
 /// Reads a PKCS#12 file (DER or BER) with its password: the MAC is checked
 /// first, then every part is decrypted and read. Keys are matched to
 /// certificates by their public keys, not by localKeyId.
+///
+/// Every key derivation is checked against its own cap and against the
+/// file's total (`MAX_PFX_ROUNDS`, `MAX_PFX_ENCRYPTED_ITEMS`) before it is
+/// done; the MAC and the encrypted parts are all accounted for before the
+/// first derivation.
 pub fn read_pfx(bytes: &[u8], password: &str) -> Result<PfxContents, KeyError> {
-    let der = ber::to_der(bytes).map_err(parse_err)?;
+    // A `data` part may hold unencrypted keys, so these buffers are wiped.
+    let der = ber::to_der_zeroizing(bytes).map_err(parse_err)?;
     let mut r = DerReader::new(&der);
     let pfx = r.read_tag(0x30).map_err(parse_err)?;
     let mut p = DerReader::sub(&pfx);
@@ -103,40 +161,66 @@ pub fn read_pfx(bytes: &[u8], password: &str) -> Result<PfxContents, KeyError> {
     let auth_safe = data_octets(content)?;
     let mac = p.read_optional(0x30).map_err(parse_err)?;
     p.expect_end().map_err(parse_err)?;
+    let mac = mac.map(|m| read_mac(&m)).transpose()?;
 
-    let mut out = PfxContents::default();
-    match mac {
-        Some(mac) => check_mac(&mac, password, auth_safe)?,
-        None => out.notices.push(NO_MAC.into()),
-    }
-    let auth_safe = ber::to_der(auth_safe).map_err(parse_err)?;
-    let seq = DerReader::new(&auth_safe)
+    let auth_safe_der = ber::to_der_zeroizing(auth_safe).map_err(parse_err)?;
+    let seq = DerReader::new(&auth_safe_der)
         .read_tag(0x30)
         .map_err(parse_err)?;
-    let mut parts = DerReader::sub(&seq);
-    while !parts.is_empty() {
-        let (content_type, content) = content_info(&parts.read().map_err(parse_err)?)?;
-        match content_type {
-            oids::PKCS7_DATA => {
-                let safe = ber::to_der(data_octets(content)?).map_err(parse_err)?;
-                read_safe_contents(&safe, password, &mut out, 0)?;
-            }
+    let mut reader = DerReader::sub(&seq);
+    let mut parts = Vec::new();
+    while !reader.is_empty() {
+        let (content_type, content) = content_info(&reader.read().map_err(parse_err)?)?;
+        parts.push(match content_type {
+            oids::PKCS7_DATA => Part::Data(data_octets(content)?),
             ENCRYPTED_DATA => {
-                // It may hold unencrypted keys, so it is only copied when
-                // it must be rewritten, and then into a `Zeroizing` buffer.
-                let plain = decrypt_data(content, password)?;
+                let (algorithm, ciphertext) = encrypted_content(content)?;
+                Part::Encrypted(algorithm, ciphertext)
+            }
+            _ => Part::Other,
+        });
+    }
+
+    let mut cx = Context {
+        password,
+        out: PfxContents::default(),
+        budget: Budget::default(),
+    };
+    if let Some(mac) = &mac {
+        cx.budget.rounds(u128::from(mac.iterations))?;
+    }
+    for part in &parts {
+        if let Part::Encrypted(algorithm, _) = part {
+            cx.budget.item()?;
+            cx.budget.rounds(pbe::derivation_work(algorithm)?)?;
+        }
+    }
+    match &mac {
+        Some(mac) => verify_mac(mac, password, auth_safe)?,
+        None => cx.out.notices.push(NO_MAC.into()),
+    }
+    for part in parts {
+        match part {
+            Part::Data(octets) => {
+                let safe = ber::to_der_zeroizing(octets).map_err(parse_err)?;
+                read_safe_contents(&safe, &mut cx, 0)?;
+            }
+            Part::Encrypted(algorithm, ciphertext) => {
+                // It may hold unencrypted keys, so it is only copied when it
+                // must be rewritten, and then into a wiped buffer.
+                let plain = pbe::decrypt(&algorithm, password, &ciphertext)?;
                 let safe = if ber::is_der(&plain) {
                     plain
                 } else {
                     // Noise from a wrong password that happened to pad correctly.
-                    Zeroizing::new(ber::to_der(&plain).map_err(|_| KeyError::WrongPassword)?)
+                    ber::to_der_zeroizing(&plain).map_err(|_| KeyError::WrongPassword)?
                 };
-                read_safe_contents(&safe, password, &mut out, 0)?;
+                read_safe_contents(&safe, &mut cx, 0)?;
             }
-            _ => out.notices.push(OTHER_CONTENT.into()),
+            Part::Other => cx.out.notices.push(OTHER_CONTENT.into()),
         }
     }
-    Ok(out)
+    Ok(cx.out)
 }
 
 /// ContentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT ANY OPTIONAL }
@@ -216,10 +300,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// A MAC's parameters, checked.
+struct MacParams<'a> {
+    hash: Pkcs12Hash,
+    len: usize,
+    salt: &'a [u8],
+    iterations: u32,
+    expected: &'a [u8],
+}
+
 /// MacData ::= SEQUENCE { mac DigestInfo, macSalt OCTET STRING,
-/// iterations INTEGER DEFAULT 1 }. Its parameters are checked before the
-/// key is derived.
-fn check_mac(mac: &Tlv, password: &str, data: &[u8]) -> Result<(), KeyError> {
+/// iterations INTEGER DEFAULT 1 }, with its parameters checked: PBMAC1, the
+/// round cap and the digest are refused before any key is derived.
+fn read_mac<'a>(mac: &Tlv<'a>) -> Result<MacParams<'a>, KeyError> {
     let mut m = DerReader::sub(mac);
     let digest_info = m.read_tag(0x30).map_err(parse_err)?;
     let salt = m.read_tag(0x04).map_err(parse_err)?.value;
@@ -249,8 +342,18 @@ fn check_mac(mac: &Tlv, password: &str, data: &[u8]) -> Result<(), KeyError> {
             algorithm.oid
         ))
     })?;
-    let key = pbe::pkcs12_kdf(hash, password, salt, 3, iterations as u32, len);
-    if !constant_time_eq(&hmac(hash, &key, data), expected) {
+    Ok(MacParams {
+        hash,
+        len,
+        salt,
+        iterations: iterations as u32,
+        expected,
+    })
+}
+
+fn verify_mac(mac: &MacParams, password: &str, data: &[u8]) -> Result<(), KeyError> {
+    let key = pbe::pkcs12_kdf(mac.hash, password, mac.salt, 3, mac.iterations, mac.len);
+    if !constant_time_eq(&hmac(mac.hash, &key, data), mac.expected) {
         return Err(KeyError::WrongPassword);
     }
     Ok(())
@@ -258,8 +361,9 @@ fn check_mac(mac: &Tlv, password: &str, data: &[u8]) -> Result<(), KeyError> {
 
 /// EncryptedData ::= SEQUENCE { version INTEGER, encryptedContentInfo
 /// SEQUENCE { contentType, contentEncryptionAlgorithm,
-/// encryptedContent [0] IMPLICIT OCTET STRING OPTIONAL }, ... }
-fn decrypt_data(content: Option<Tlv>, password: &str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+/// encryptedContent [0] IMPLICIT OCTET STRING OPTIONAL }, ... }, as its
+/// algorithm and ciphertext.
+fn encrypted_content(content: Option<Tlv>) -> Result<(AlgorithmId, Vec<u8>), KeyError> {
     let content = content.ok_or_else(|| damaged("an encrypted part is empty"))?;
     let mut r = DerReader::sub(&content);
     r.read_tag(0x02).map_err(parse_err)?;
@@ -280,56 +384,58 @@ fn decrypt_data(content: Option<Tlv>, password: &str) -> Result<Zeroizing<Vec<u8
         }
         _ => return Err(damaged("an encrypted part holds no ciphertext")),
     };
-    pbe::decrypt(&algorithm, password, &ciphertext)
+    Ok((algorithm, ciphertext))
+}
+
+/// The algorithm of an EncryptedPrivateKeyInfo, if it reads as one.
+fn key_encryption(der: &[u8]) -> Option<AlgorithmId> {
+    let seq = DerReader::new(der).read_tag(0x30).ok()?;
+    read_algorithm(&DerReader::sub(&seq).read().ok()?).ok()
 }
 
 /// SafeContents ::= SEQUENCE OF SafeBag, already DER.
-fn read_safe_contents(
-    der: &[u8],
-    password: &str,
-    out: &mut PfxContents,
-    depth: usize,
-) -> Result<(), KeyError> {
+fn read_safe_contents(der: &[u8], cx: &mut Context, depth: usize) -> Result<(), KeyError> {
     let seq = DerReader::new(der).read_tag(0x30).map_err(parse_err)?;
     let mut bags = DerReader::sub(&seq);
     while !bags.is_empty() {
-        read_bag(
-            &bags.read_tag(0x30).map_err(parse_err)?,
-            password,
-            out,
-            depth,
-        )?;
+        read_bag(&bags.read_tag(0x30).map_err(parse_err)?, cx, depth)?;
     }
     Ok(())
 }
 
 /// SafeBag ::= SEQUENCE { bagId OID, bagValue [0] EXPLICIT ANY,
 /// bagAttributes SET OF Attribute OPTIONAL }
-fn read_bag(
-    bag: &Tlv,
-    password: &str,
-    out: &mut PfxContents,
-    depth: usize,
-) -> Result<(), KeyError> {
+fn read_bag(bag: &Tlv, cx: &mut Context, depth: usize) -> Result<(), KeyError> {
     let mut r = DerReader::sub(bag);
     let bag_id = der_util::oid(&r.read().map_err(parse_err)?).map_err(parse_err)?;
     let explicit = r.read_tag(0xa0).map_err(parse_err)?;
-    let value = DerReader::sub(&explicit).read().map_err(parse_err)?;
-    let name = r
-        .read_optional(0x31)
-        .map_err(parse_err)?
-        .and_then(|attrs| friendly_name(&attrs));
+    let mut e = DerReader::sub(&explicit);
+    let value = e.read().map_err(parse_err)?;
+    e.expect_end().map_err(parse_err)?;
+    let attrs = r.read_optional(0x31).map_err(parse_err)?;
+    r.expect_end().map_err(parse_err)?;
+    let name = attrs.and_then(|attrs| friendly_name(&attrs));
+    let out = &mut cx.out;
     let skip_key = |e: KeyError| format!("A private key in the file was skipped. {e}");
     match bag_id {
         KEY_BAG => match PrivateKey::from_der(value.raw) {
             Ok(key) => out.keys.push((key, name)),
             Err(e) => out.notices.push(skip_key(e)),
         },
-        SHROUDED_KEY_BAG => match PrivateKey::from_der_with_password(value.raw, password) {
-            Ok(key) => out.keys.push((key, name)),
-            Err(KeyError::WrongPassword) => return Err(KeyError::WrongPassword),
-            Err(e) => out.notices.push(skip_key(e)),
-        },
+        SHROUDED_KEY_BAG => {
+            if let Some(algorithm) = key_encryption(value.raw) {
+                cx.budget.item()?;
+                // A scheme over its own cap is refused by the decryption,
+                // which says why.
+                cx.budget
+                    .rounds(pbe::derivation_work(&algorithm).unwrap_or(0))?;
+            }
+            match PrivateKey::from_der_with_password(value.raw, cx.password) {
+                Ok(key) => out.keys.push((key, name)),
+                Err(KeyError::WrongPassword) => return Err(KeyError::WrongPassword),
+                Err(e) => out.notices.push(skip_key(e)),
+            }
+        }
         CERT_BAG => match typed_octets(&value)? {
             (X509_CERTIFICATE, der) => match Certificate::from_der(der) {
                 Ok(c) => out.certs.push((Arc::new(c), name)),
@@ -346,7 +452,7 @@ fn read_bag(
         },
         SECRET_BAG => out.notices.push(SECRET.into()),
         SAFE_CONTENTS_BAG if depth < MAX_BAG_DEPTH => {
-            read_safe_contents(value.raw, password, out, depth + 1)?;
+            read_safe_contents(value.raw, cx, depth + 1)?;
         }
         SAFE_CONTENTS_BAG => out.notices.push(TOO_DEEP.into()),
         _ => out.notices.push(OTHER_BAG.into()),
@@ -362,9 +468,10 @@ fn typed_octets<'a>(tlv: &Tlv<'a>) -> Result<(ObjectIdentifier, &'a [u8]), KeyEr
     let mut r = DerReader::sub(tlv);
     let kind = der_util::oid(&r.read().map_err(parse_err)?).map_err(parse_err)?;
     let explicit = r.read_tag(0xa0).map_err(parse_err)?;
-    let octets = DerReader::sub(&explicit)
-        .read_tag(0x04)
-        .map_err(parse_err)?;
+    r.expect_end().map_err(parse_err)?;
+    let mut e = DerReader::sub(&explicit);
+    let octets = e.read_tag(0x04).map_err(parse_err)?;
+    e.expect_end().map_err(parse_err)?;
     Ok((kind, octets.value))
 }
 
@@ -390,7 +497,8 @@ fn friendly_name(attrs: &Tlv) -> Option<String> {
 }
 
 /// Writes a PKCS#12 file. The first certificate is the leaf; it and the key
-/// carry `name` as friendlyName and the leaf's SHA-1 as localKeyId.
+/// carry `name` as friendlyName and, when the key is the leaf's, the leaf's
+/// SHA-1 as localKeyId.
 /// Modern files use PBES2 (PBKDF2-HMAC-SHA256, AES-256-CBC) with 600,000
 /// rounds and an HMAC-SHA256 MAC; legacy files use PKCS#12 3DES and an
 /// HMAC-SHA1 MAC with 2048 rounds, for software that reads nothing newer.
@@ -438,8 +546,15 @@ pub(crate) fn write_pfx_with(
             pbe::encrypt_pbes2(password, plain, rounds)
         }
     };
+    // localKeyId tells other software the key and the leaf belong together,
+    // so it is only written when they do.
+    let paired = match (key, certs.first()) {
+        (Some(key), Some(leaf)) => key.spki().is_some_and(|spki| spki.der == leaf.spki.der),
+        _ => false,
+    };
     let local_key_id = certs
         .first()
+        .filter(|_| paired)
         .map(|leaf| sha1::Sha1::digest(&leaf.der).to_vec());
     let attributes = bag_attributes(name, local_key_id.as_deref());
 
@@ -548,6 +663,7 @@ fn bag_attributes(name: &str, local_key_id: Option<&[u8]>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alg::AlgorithmId;
     use crate::der_util::DerReader;
     use crate::der_write;
     use crate::test_util::{fixture, indefinite_pfx, raw_fixture};
@@ -823,6 +939,108 @@ mod tests {
             matches!(&c, Ok(c) if c.certs.is_empty() && c.notices.len() == 2),
             "{c:?}"
         );
+    }
+
+    /// PBES2 parameters (PBKDF2-HMAC-SHA256, then `cipher`) that are never
+    /// used to encrypt anything.
+    fn pbes2(iterations: u64, cipher: &str) -> AlgorithmId {
+        let kdf = der_write::seq(&[
+            &o("1.2.840.113549.1.5.12"),
+            &der_write::seq(&[
+                &der_write::octet_string(&[1; 8]),
+                &der_write::uint_u64(iterations),
+                &der_write::seq(&[&o("1.2.840.113549.2.9"), &der_write::null()]),
+            ]),
+        ]);
+        let cipher = der_write::seq(&[&o(cipher), &der_write::octet_string(&[0; 16])]);
+        AlgorithmId {
+            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.13"),
+            params: Some(der_write::seq(&[&kdf, &cipher])),
+        }
+    }
+
+    /// A PFX without a MAC made of `count` encryptedData parts.
+    fn encrypted_parts(count: usize, algorithm: &AlgorithmId) -> Vec<u8> {
+        let part = der_write::seq(&[
+            &der_write::oid(&ENCRYPTED_DATA),
+            &der_write::context(
+                0,
+                true,
+                &der_write::seq(&[
+                    &der_write::uint_u64(0),
+                    &der_write::seq(&[
+                        &der_write::oid(&crate::oids::PKCS7_DATA),
+                        &algorithm.to_der(),
+                        &der_write::context(0, false, &[0; 16]),
+                    ]),
+                ]),
+            ),
+        ]);
+        let parts = vec![part.as_slice(); count];
+        let auth_safe = der_write::seq(&parts);
+        der_write::seq(&[
+            &der_write::uint_u64(3),
+            &der_write::seq(&[
+                &der_write::oid(&crate::oids::PKCS7_DATA),
+                &der_write::context(0, true, &der_write::octet_string(&auth_safe)),
+            ]),
+        ])
+    }
+
+    const AES_256_CBC: &str = "2.16.840.1.101.3.4.1.42";
+    const RC5_CBC: &str = "1.2.840.113549.3.9";
+
+    #[test]
+    fn total_derivation_work_is_capped_before_any_derivation() {
+        // Four parts, each under the 10,000,000-round cap, 36,000,000 in all.
+        let pfx = encrypted_parts(4, &pbes2(9_000_000, AES_256_CBC));
+        let started = Instant::now();
+        assert_eq!(
+            read_pfx(&pfx, PW).unwrap_err(),
+            KeyError::Unsupported(
+                "This PKCS#12 file asks for more than 30000000 key-derivation rounds in all; Rusty ASN.1 stops there."
+                    .into()
+            )
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // A part within the budget is decrypted (its noise fails).
+        let pfx = encrypted_parts(1, &pbes2(1, AES_256_CBC));
+        assert_eq!(read_pfx(&pfx, PW).unwrap_err(), KeyError::WrongPassword);
+    }
+
+    #[test]
+    fn encrypted_items_are_capped() {
+        let too_many = KeyError::Unsupported(
+            "This PKCS#12 file holds more than 1024 encrypted parts and keys; Rusty ASN.1 stops there."
+                .into(),
+        );
+        let pfx = encrypted_parts(1025, &pbes2(1, AES_256_CBC));
+        assert_eq!(read_pfx(&pfx, PW).unwrap_err(), too_many);
+        // Encrypted keys count too, even ones whose cipher can't be read.
+        let shrouded = bag(
+            "1.2.840.113549.1.12.10.1.2",
+            &der_write::seq(&[
+                &pbes2(1, RC5_CBC).to_der(),
+                &der_write::octet_string(&[0; 16]),
+            ]),
+        );
+        let c = read_pfx(&unprotected(&[shrouded.as_slice(); 3]), PW).unwrap();
+        assert_eq!(c.notices.len(), 4, "{:?}", c.notices);
+        let bags = vec![shrouded.as_slice(); 1025];
+        assert_eq!(read_pfx(&unprotected(&bags), PW).unwrap_err(), too_many);
+    }
+
+    #[test]
+    fn local_key_id_only_pairs_a_matching_key() {
+        let key = int_key();
+        let local_key_id = der_write::oid(&LOCAL_KEY_ID);
+        let has_id = |certs: &[Arc<Certificate>]| {
+            let der = write_pfx_with(Some(&key), certs, "k", "pw", false, 1).unwrap();
+            // The key's bag is stored unencrypted; the certificates' aren't.
+            der.windows(local_key_id.len()).any(|w| w == local_key_id)
+        };
+        assert!(has_id(&[cert("int.pem"), cert("root.pem")]));
+        assert!(!has_id(&[cert("root.pem"), cert("int.pem")]));
     }
 
     #[test]

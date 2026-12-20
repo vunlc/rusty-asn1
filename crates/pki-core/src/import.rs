@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use asn1_core::input::{MAX_INPUT_BYTES, decode_input};
+use zeroize::Zeroizing;
 
 use crate::ber;
 use crate::cert::Certificate;
@@ -44,8 +45,10 @@ const NOTHING: &str = "Nothing Rusty ASN.1 can import was found in this file.";
 
 /// Reads everything in a file. An encrypted key or a PKCS#12 file without
 /// `password` gives `NeedsPassword`; one password opens everything in the
-/// file. Problems with single items become notices; a file with nothing to
-/// import is refused.
+/// file, and a wrong one refuses the whole file. Problems with single items
+/// (a damaged certificate, a key in a format Rusty ASN.1 can't read) become
+/// notices. A file with nothing to import is refused with those problems,
+/// or with a general sentence when there are none.
 pub fn import_bytes(raw: &[u8], password: Option<&str>) -> Result<ImportOutcome, KeyError> {
     let classified = classify(raw)?;
     let mut out = Imported::default();
@@ -58,10 +61,13 @@ pub fn import_bytes(raw: &[u8], password: Option<&str>) -> Result<ImportOutcome,
                         what: "encrypted key",
                     });
                 };
-                out.keys.push((
-                    PrivateKey::from_pem_block_with_password(&block, password)?,
-                    None,
-                ));
+                // Like a key inside a PKCS#12 file: only a wrong password
+                // stops the import.
+                match PrivateKey::from_pem_block_with_password(&block, password) {
+                    Ok(key) => out.keys.push((key, None)),
+                    Err(KeyError::WrongPassword) => return Err(KeyError::WrongPassword),
+                    Err(e) => out.notices.push(e.to_string()),
+                }
             }
             Found::Object(PkiObject::Certificate(c)) => out.certs.push((c, None)),
             Found::Object(PkiObject::Csr(c)) => out.csrs.push(c),
@@ -82,7 +88,13 @@ pub fn import_bytes(raw: &[u8], password: Option<&str>) -> Result<ImportOutcome,
     }
     out.notices.extend(classified.problems);
     if out.keys.is_empty() && out.certs.is_empty() && out.csrs.is_empty() && out.crls.is_empty() {
-        return Err(KeyError::Unsupported(NOTHING.into()));
+        // Something was found but couldn't be read: say what.
+        let why = if out.notices.is_empty() {
+            NOTHING.to_string()
+        } else {
+            out.notices.join(" ")
+        };
+        return Err(KeyError::Unsupported(why));
     }
     Ok(ImportOutcome::Done(out))
 }
@@ -103,8 +115,9 @@ pub(crate) enum Found {
     },
     /// A certificate, CSR or CRL, including those of a PKCS#7 bundle.
     Object(PkiObject),
-    /// A PKCS#12 file as DER, for `pkcs12::read_pfx` with a password.
-    Pfx(Vec<u8>),
+    /// A PKCS#12 file as DER, for `pkcs12::read_pfx` with a password. It
+    /// may hold unencrypted keys, so the buffer is wiped when dropped.
+    Pfx(Zeroizing<Vec<u8>>),
 }
 
 /// What one file holds, in file order: an item's index within the file is
@@ -144,10 +157,11 @@ pub(crate) fn classify(raw: &[u8]) -> Result<Classified, KeyError> {
         }
         return Ok(out);
     }
+    // The file may be a key, so its decoded bytes are wiped when dropped.
     let bytes = match decode_input(raw) {
-        Ok(decoded) => decoded.bytes,
+        Ok(decoded) => Zeroizing::new(decoded.bytes),
         // BER that the DER sniffing in `decode_input` doesn't accept.
-        Err(_) => match ber::to_der(raw) {
+        Err(_) => match ber::to_der_zeroizing(raw) {
             Ok(der) => der,
             Err(_) => return Ok(out),
         },
@@ -181,14 +195,14 @@ fn classify_der(bytes: &[u8], out: &mut Classified) {
     let normalised = if ber::is_der(bytes) {
         None
     } else {
-        ber::to_der(bytes).ok()
+        ber::to_der_zeroizing(bytes).ok()
     };
-    let der = normalised.as_deref().unwrap_or(bytes);
+    let der: &[u8] = normalised.as_ref().map_or(bytes, |d| d.as_slice());
     if let Ok(tlv) = DerReader::new(der).read()
         && tlv.tag == 0x30
         && source::is_pfx(&tlv)
     {
-        out.items.push(Found::Pfx(der.to_vec()));
+        out.items.push(Found::Pfx(Zeroizing::new(der.to_vec())));
         return;
     }
     let key_error = match PrivateKey::from_der(der) {
@@ -347,6 +361,50 @@ mod tests {
         );
         let i = done(&text, None);
         assert_eq!(i.notices, c.problems);
+    }
+
+    #[test]
+    fn nothing_imported_says_why() {
+        let refused = |raw: &[u8]| match import_bytes(raw, None) {
+            Err(KeyError::Unsupported(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        // A damaged key on its own.
+        let key = b"-----BEGIN RSA PRIVATE KEY-----\nAQID\n-----END RSA PRIVATE KEY-----\n";
+        let why = refused(key);
+        assert!(why.starts_with("This key can't be read: "), "{why}");
+        // A certificate whose signature can't be read.
+        let mut cert = crate::test_util::fixture("leaf.pem");
+        let sig = {
+            let outer = DerReader::new(&cert).read_tag(0x30).unwrap();
+            let mut o = DerReader::sub(&outer);
+            o.read().unwrap();
+            o.read().unwrap();
+            let sig = o.read().unwrap();
+            sig.offset + sig.header_len
+        };
+        cert[sig] = 8;
+        assert_eq!(
+            refused(&cert),
+            "This certificate can't be read: a BIT STRING has an invalid unused-bits count. (at offset 0)"
+        );
+        // A PEM block that isn't Base64.
+        let why = refused(b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n");
+        assert!(why.starts_with("This PEM block can't be read: "), "{why}");
+        // An encrypted key in a cipher Rusty ASN.1 can't read, once unlocked.
+        let mut dek = String::from_utf8(raw_fixture("m3/rsa2048-dekinfo.key")).unwrap();
+        dek = dek.replace("AES-256-CBC", "DES-CBC");
+        assert_eq!(
+            import_bytes(dek.as_bytes(), Some(PW)).unwrap_err(),
+            KeyError::Unsupported(
+                "This key is encrypted with DES-CBC, which Rusty ASN.1 can't read.".into()
+            )
+        );
+        // Next to a readable item, the problem is a notice.
+        let mut both = dek.into_bytes();
+        both.extend(raw_fixture("root.pem"));
+        let i = done(&both, Some(PW));
+        assert_eq!((i.certs.len(), i.notices.len()), (1, 1));
     }
 
     #[test]

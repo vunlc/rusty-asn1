@@ -1,13 +1,13 @@
 //! BER to DER, for files other tools write with indefinite lengths or
 //! constructed strings (PKCS#12 from Java and Windows, PKCS#7 from many).
 
-use std::borrow::Cow;
+use std::ops::Deref;
 
 use crate::ParseError;
 use crate::der_util::DerReader;
-use crate::der_write;
 use asn1_core::encode::encode_length;
 use asn1_core::input::MAX_INPUT_BYTES;
+use zeroize::Zeroizing;
 
 /// The deepest nesting read; the outermost element is level 0.
 const MAX_DEPTH: usize = 64;
@@ -34,6 +34,14 @@ fn cut_off() -> ParseError {
 /// padding and are dropped. Nesting is limited to 64 levels and the input to
 /// 16 MiB.
 pub fn to_der(bytes: &[u8]) -> Result<Vec<u8>, ParseError> {
+    // The buffer is moved out, so nothing is left behind to wipe.
+    to_der_zeroizing(bytes).map(|mut der| std::mem::take(&mut *der))
+}
+
+/// `to_der` for data that may hold key material: every buffer it builds,
+/// the result included, is sized exactly up front (so no reallocation leaves
+/// a copy behind) and wiped when dropped.
+pub(crate) fn to_der_zeroizing(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, ParseError> {
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(err("it is larger than 16 MiB"));
     }
@@ -46,7 +54,9 @@ pub fn to_der(bytes: &[u8]) -> Result<Vec<u8>, ParseError> {
     if bytes[r.pos..].iter().any(|&b| b != 0) {
         return Err(err("it has data after its end"));
     }
-    Ok(der_write::tlv(tag, &content))
+    let mut out = Zeroizing::new(Vec::with_capacity(tlv_len(content.len())));
+    push_tlv(&mut out, tag, &content);
+    Ok(out)
 }
 
 /// `bytes` is one element that `to_der` would return unchanged, checked
@@ -78,8 +88,42 @@ pub(crate) fn is_der(bytes: &[u8]) -> bool {
         && walk(bytes, 0)
 }
 
+/// An element's DER content: the input's own bytes when they need no
+/// rewriting, else a buffer that is wiped when dropped.
+enum Content<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Zeroizing<Vec<u8>>),
+}
+
+impl Deref for Content<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Content::Borrowed(b) => b,
+            Content::Owned(v) => v,
+        }
+    }
+}
+
 /// An element's DER tag and content.
-type Element<'a> = (u8, Cow<'a, [u8]>);
+type Element<'a> = (u8, Content<'a>);
+
+/// The size of a TLV with `len` content bytes.
+fn tlv_len(len: usize) -> usize {
+    1 + encode_length(len).len() + len
+}
+
+fn push_tlv(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&encode_length(content.len()));
+    out.extend_from_slice(content);
+}
+
+/// An empty buffer that holds `len` bytes without reallocating.
+fn buffer(len: usize) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(Vec::with_capacity(len))
+}
 
 enum Length {
     Definite(usize),
@@ -162,20 +206,21 @@ impl<'a> Reader<'a> {
             let Length::Definite(len) = length else {
                 unreachable!("refused by header()")
             };
-            return Ok((tag, Cow::Borrowed(self.take(len)?)));
+            return Ok((tag, Content::Borrowed(self.take(len)?)));
         }
         let children = self.children(length, depth)?;
-        match tag & !CONSTRUCTED {
-            OCTET_STRING => octet_chunks(children).map(|c| (OCTET_STRING, Cow::Owned(c))),
-            BIT_STRING => bit_chunks(children).map(|c| (BIT_STRING, Cow::Owned(c))),
+        let content = match tag & !CONSTRUCTED {
+            OCTET_STRING => return octet_chunks(&children).map(|c| (OCTET_STRING, c)),
+            BIT_STRING => return bit_chunks(&children).map(|c| (BIT_STRING, c)),
             _ => {
-                let mut content = Vec::new();
-                for (t, c) in children {
-                    content.extend(der_write::tlv(t, &c));
+                let mut content = buffer(children.iter().map(|(_, c)| tlv_len(c.len())).sum());
+                for (t, c) in &children {
+                    push_tlv(&mut content, *t, c);
                 }
-                Ok((tag, Cow::Owned(content)))
+                content
             }
-        }
+        };
+        Ok((tag, Content::Owned(content)))
     }
 
     /// The elements inside a constructed element, through its end.
@@ -203,34 +248,39 @@ impl<'a> Reader<'a> {
 }
 
 /// The contents of a constructed OCTET STRING's chunks, concatenated.
-fn octet_chunks(chunks: Vec<Element>) -> Result<Vec<u8>, ParseError> {
-    let mut out = Vec::new();
-    for (tag, content) in chunks {
-        if tag != OCTET_STRING {
-            return Err(err(
-                "a constructed OCTET STRING holds something other than OCTET STRINGs",
-            ));
-        }
-        out.extend_from_slice(&content);
+fn octet_chunks<'a>(chunks: &[Element]) -> Result<Content<'a>, ParseError> {
+    if chunks.iter().any(|(tag, _)| *tag != OCTET_STRING) {
+        return Err(err(
+            "a constructed OCTET STRING holds something other than OCTET STRINGs",
+        ));
     }
-    Ok(out)
+    let mut out = buffer(chunks.iter().map(|(_, c)| c.len()).sum());
+    for (_, content) in chunks {
+        out.extend_from_slice(content);
+    }
+    Ok(Content::Owned(out))
 }
 
 /// A constructed BIT STRING's chunks as one: only the last chunk may have
 /// unused bits.
-fn bit_chunks(chunks: Vec<Element>) -> Result<Vec<u8>, ParseError> {
+fn bit_chunks<'a>(chunks: &[Element]) -> Result<Content<'a>, ParseError> {
     let bad = || err("a constructed BIT STRING is malformed");
-    let mut out = vec![0u8];
     let last = chunks.len().saturating_sub(1);
-    for (i, (tag, content)) in chunks.into_iter().enumerate() {
+    let mut unused_bits = 0;
+    for (i, (tag, content)) in chunks.iter().enumerate() {
         let (&unused, bits) = content.split_first().ok_or_else(bad)?;
-        if tag != BIT_STRING || unused > 7 || (unused != 0 && (i != last || bits.is_empty())) {
+        if *tag != BIT_STRING || unused > 7 || (unused != 0 && (i != last || bits.is_empty())) {
             return Err(bad());
         }
-        out[0] = unused;
-        out.extend_from_slice(bits);
+        unused_bits = unused;
     }
-    Ok(out)
+    // Each chunk is at least its unused-bits byte, checked above.
+    let mut out = buffer(1 + chunks.iter().map(|(_, c)| c.len() - 1).sum::<usize>());
+    out.push(unused_bits);
+    for (_, content) in chunks {
+        out.extend_from_slice(&content[1..]);
+    }
+    Ok(Content::Owned(out))
 }
 
 #[cfg(test)]

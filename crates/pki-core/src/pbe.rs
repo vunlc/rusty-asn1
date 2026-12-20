@@ -229,8 +229,9 @@ fn check_pbes2_cipher(cipher: &AlgorithmId) -> Result<(), KeyError> {
     Ok(())
 }
 
-/// Refuses PBKDF2 and scrypt parameters above the work limits.
-fn check_pbes2_work(kdf: &AlgorithmId) -> Result<(), KeyError> {
+/// Refuses PBKDF2 and scrypt parameters above the work limits, and gives
+/// the work they ask for: PBKDF2 rounds, or N·r·p for scrypt.
+fn check_pbes2_work(kdf: &AlgorithmId) -> Result<u128, KeyError> {
     let mut r = DerReader::new(kdf.params.as_deref().ok_or_else(damaged)?);
     let seq = r.read_tag(0x30).map_err(|_| damaged())?;
     let mut s = DerReader::sub(&seq);
@@ -249,6 +250,7 @@ fn check_pbes2_work(kdf: &AlgorithmId) -> Result<(), KeyError> {
             if n == 0 {
                 return Err(damaged());
             }
+            Ok(n)
         }
         pbes2::SCRYPT_OID => {
             let (n, r, p) = (next()?, next()?, next()?);
@@ -260,10 +262,30 @@ fn check_pbes2_work(kdf: &AlgorithmId) -> Result<(), KeyError> {
             if n < 2 || !n.is_power_of_two() || r == 0 || p == 0 {
                 return Err(damaged());
             }
+            Ok(n * r * p)
         }
-        other => return Err(cant_read(&other)),
+        other => Err(cant_read(&other)),
     }
-    Ok(())
+}
+
+/// The key-derivation work decrypting with `alg` takes, checked against
+/// the per-derivation limits first (the errors are those `decrypt` gives):
+/// PBKDF2 rounds, N·r·p for scrypt, and the rounds of the key and the IV
+/// for PKCS#12 PBE. Other schemes, which `decrypt` refuses, take none.
+pub(crate) fn derivation_work(alg: &AlgorithmId) -> Result<u128, KeyError> {
+    match alg.oid {
+        PBES2 => {
+            let (kdf, cipher) = pbes2_parts(alg.params.as_deref())?;
+            let work = check_pbes2_work(&kdf)?;
+            check_pbes2_cipher(&cipher)?;
+            Ok(work)
+        }
+        PBE_SHA1_3DES | PBE_SHA1_2DES | PBE_SHA1_RC2_128 | PBE_SHA1_RC2_40 => {
+            let (_, iterations) = pkcs12_params(alg.params.as_deref())?;
+            Ok(2 * u128::from(iterations.max(1)))
+        }
+        _ => Ok(0),
+    }
 }
 
 fn decrypt_pbes2(
