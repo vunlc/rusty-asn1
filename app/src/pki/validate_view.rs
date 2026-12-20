@@ -20,7 +20,7 @@ use pki_core::validate::{
     CertBadge, CertReport, CheckKind, LinkStatus, PolicyInput, Purpose, RevocationMode, Status,
     ValidationInput, ValidationResult, Verdict, validate,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -147,23 +147,55 @@ pub fn set_fetched(st: &mut ValidateState, fetched: Fetched) {
 
 /// The first certificate that issued none of the others, preferring one that is not a CA; 0 when there is none.
 pub fn choose_leaf(certs: &[Arc<Certificate>]) -> usize {
-    let leaves: Vec<usize> = (0..certs.len())
-        .filter(|&i| {
-            !(0..certs.len()).any(|j| j != i && certs[j].issuer.matches(&certs[i].subject))
-        })
-        .collect();
+    choose_leaf_counted(certs, &mut 0)
+}
+
+/// `choose_leaf`, also counting every name comparison in `work`.
+///
+/// Linear apart from hashing: the certificates are indexed by issuer name once, as `hierarchy`
+/// indexes subjects, so finding whether a certificate issued another looks only at the few that
+/// name it as issuer (at most `MAX_ISSUER_PROBES` of them).
+fn choose_leaf_counted(certs: &[Arc<Certificate>], work: &mut usize) -> usize {
+    let mut by_issuer: HashMap<String, Vec<usize>> = HashMap::new();
+    for (j, cert) in certs.iter().enumerate() {
+        by_issuer
+            .entry(cert_list::name_bucket(&cert.issuer))
+            .or_default()
+            .push(j);
+    }
+    let issued_another = |i: usize, work: &mut usize| {
+        let subject = &certs[i].subject;
+        by_issuer
+            .get(&cert_list::name_bucket(subject))
+            .is_some_and(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|&j| j != i)
+                    .take(cert_list::MAX_ISSUER_PROBES)
+                    .any(|j| {
+                        *work += 1;
+                        certs[j].issuer.matches(subject)
+                    })
+            })
+    };
     let is_ca = |i: usize| {
         matches!(
             certs[i].role(),
             pki_core::cert::CertRole::RootCa | pki_core::cert::CertRole::IntermediateCa
         )
     };
-    leaves
-        .iter()
-        .copied()
-        .find(|&i| !is_ca(i))
-        .or_else(|| leaves.first().copied())
-        .unwrap_or(0)
+    let mut first_leaf = None;
+    for i in 0..certs.len() {
+        if issued_another(i, work) {
+            continue;
+        }
+        if !is_ca(i) {
+            return i;
+        }
+        first_leaf.get_or_insert(i);
+    }
+    first_leaf.unwrap_or(0)
 }
 
 const AT_ERROR: &str = "Enter a date as YYYY-MM-DD, optionally followed by HH:MM (UTC).";
@@ -1287,6 +1319,37 @@ mod tests {
         // The file order is root, leaf, intermediate, leaf again.
         assert_eq!(choose_leaf(&bundle), 1);
         assert_eq!(choose_leaf(&bundle[..1]), 0);
+    }
+
+    #[test]
+    fn choosing_a_leaf_in_a_big_bundle_is_linear_work() {
+        // 4,000 copies of the intermediate, then 4,000 copies of the leaf it issued.
+        let n = 4_000;
+        let (int, leaf) = (certs("int.pem")[0].clone(), certs("leaf.pem")[0].clone());
+        let mut bundle = vec![int; n];
+        bundle.extend(vec![leaf; n]);
+        let mut work = 0;
+        assert_eq!(choose_leaf_counted(&bundle, &mut work), n);
+        assert!(
+            work <= 4 * bundle.len(),
+            "{work} comparisons for {} certificates",
+            bundle.len()
+        );
+    }
+
+    #[test]
+    fn choose_leaf_skips_issuers_and_prefers_a_non_ca() {
+        let (root, int, leaf) = (
+            certs("root.pem")[0].clone(),
+            certs("int.pem")[0].clone(),
+            certs("leaf.pem")[0].clone(),
+        );
+        assert_eq!(choose_leaf(&[root.clone(), int.clone(), leaf]), 2);
+        // Without a leaf, the intermediate (it issued nothing here) is chosen over the root.
+        assert_eq!(choose_leaf(&[root.clone(), int]), 1);
+        // A self-signed root alone, or twice, is its own leaf.
+        assert_eq!(choose_leaf(&[root.clone(), root]), 0);
+        assert_eq!(choose_leaf(&[]), 0);
     }
 
     fn fixture_bytes(file: &str) -> Vec<u8> {

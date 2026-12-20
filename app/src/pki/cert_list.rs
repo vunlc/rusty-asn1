@@ -100,11 +100,11 @@ pub fn hierarchy(certs: &[ListedCert], sort: CertSort) -> Vec<CertNode> {
 }
 
 /// How many certificates sharing a name bucket are looked at, at most, to find one certificate's issuer.
-const MAX_ISSUER_PROBES: usize = 16;
+pub(crate) const MAX_ISSUER_PROBES: usize = 16;
 
 /// A coarse, case- and spacing-insensitive form of a name. Names that `matches` always get the same key;
 /// names that share one are then compared with `matches`.
-fn name_bucket(name: &pki_core::name::Name) -> String {
+pub(crate) fn name_bucket(name: &pki_core::name::Name) -> String {
     let mut out = format!("{}:", name.rdns.len());
     for rdn in &name.rdns {
         let mut parts: Vec<String> = rdn
