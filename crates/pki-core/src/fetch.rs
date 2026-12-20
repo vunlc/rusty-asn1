@@ -10,7 +10,7 @@
 //! verify.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -175,7 +175,7 @@ fn is_local_host(host: &str) -> bool {
 
 /// `Ok` only for `http://` URLs (any case) whose host isn't this computer
 /// or link-local. `https://` is refused, not tried. Host names are checked
-/// as written; they aren't resolved here.
+/// as written here; [`HttpFetcher`] also drops local addresses they resolve to.
 pub fn check_url(url: &str) -> Result<(), FetchError> {
     if has_scheme(url, "https://") {
         Err(FetchError::HttpsUnsupported(url.to_string()))
@@ -185,6 +185,69 @@ pub fn check_url(url: &str) -> Result<(), FetchError> {
         Err(FetchError::LocalAddress(url.to_string()))
     } else {
         Ok(())
+    }
+}
+
+/// The addresses in `addrs` that aren't this computer (loopback,
+/// unspecified) or link-local, IPv4-mapped IPv6 included. Private LAN
+/// addresses stay.
+pub(crate) fn remote_addresses(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    addrs
+        .into_iter()
+        .filter(|a| match a.ip() {
+            IpAddr::V4(v4) => !is_local_ipv4(v4),
+            IpAddr::V6(v6) => !is_local_ipv6(v6),
+        })
+        .collect()
+}
+
+/// Every address a host name resolved to was local.
+#[derive(Debug)]
+struct OnlyLocalAddresses;
+
+impl std::fmt::Display for OnlyLocalAddresses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the host resolves only to local addresses")
+    }
+}
+
+impl std::error::Error for OnlyLocalAddresses {}
+
+/// ureq's resolver with local addresses dropped (see [`remote_addresses`]).
+/// ureq connects only to what this returns, so a name that resolves to a
+/// local address, or is rebound to one, is never connected to; that holds
+/// for every redirect hop.
+#[derive(Debug)]
+struct RemoteOnlyResolver;
+
+impl ureq::unversioned::resolver::Resolver for RemoteOnlyResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let all = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        let kept = remote_addresses(all.iter().copied());
+        // Tests talk to listeners on 127.0.0.1 only.
+        #[cfg(test)]
+        let kept = if kept.is_empty() {
+            all.iter()
+                .copied()
+                .filter(|a| a.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .collect()
+        } else {
+            kept
+        };
+        if kept.is_empty() {
+            return Err(ureq::Error::Other(Box::new(OnlyLocalAddresses)));
+        }
+        let mut out = self.empty();
+        for addr in kept {
+            out.push(addr);
+        }
+        Ok(out)
     }
 }
 
@@ -245,13 +308,20 @@ fn check_hop(url: &str) -> Result<(), FetchError> {
 }
 
 impl HttpFetcher {
+    /// Connects directly (no proxy), so the addresses checked by
+    /// [`RemoteOnlyResolver`] are the ones connected to.
     fn agent(&self) -> ureq::Agent {
-        ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .timeout_global(Some(self.timeout))
             .max_redirects(0)
             .http_status_as_error(false)
-            .build()
-            .into()
+            .proxy(None)
+            .build();
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::new(),
+            RemoteOnlyResolver,
+        )
     }
 
     fn timed_out(&self) -> FetchError {
@@ -283,6 +353,9 @@ impl HttpFetcher {
             ureq::Error::BodyExceedsLimit(_) => return FetchError::TooLarge,
             ureq::Error::StatusCode(code) => return FetchError::Http(code),
             ureq::Error::TlsRequired => return FetchError::HttpsUnsupported(url.to_string()),
+            ureq::Error::Other(e) if e.is::<OnlyLocalAddresses>() => {
+                return FetchError::LocalAddress(url.to_string());
+            }
             ureq::Error::Timeout(_) => return self.timed_out(),
             ureq::Error::HostNotFound => "the server's name wasn't found".to_string(),
             ureq::Error::ConnectionFailed => "the connection failed".to_string(),
@@ -1329,5 +1402,77 @@ mod tests {
         session.fetch_ca_issuers(CA_URL);
         session.fetch_ca_issuers(CA_URL);
         assert_eq!(f.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolved_local_addresses_are_dropped() {
+        let addrs: Vec<SocketAddr> = [
+            "127.0.0.1:80",
+            "127.53.0.1:80",
+            "0.0.0.0:80",
+            "169.254.169.254:80",
+            "[::1]:80",
+            "[::]:80",
+            "[fe80::1]:80",
+            "[::ffff:127.0.0.1]:80",
+            "[::ffff:169.254.0.1]:80",
+            "192.168.1.10:80",
+            "10.0.0.1:8080",
+            "172.16.0.1:80",
+            "93.184.216.34:80",
+            "[2001:db8::1]:80",
+            "[::ffff:192.0.2.1]:80",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        let kept: Vec<String> = remote_addresses(addrs)
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "192.168.1.10:80",
+                "10.0.0.1:8080",
+                "172.16.0.1:80",
+                "93.184.216.34:80",
+                "[2001:db8::1]:80",
+                "[::ffff:192.0.2.1]:80",
+            ]
+        );
+        assert!(remote_addresses(["127.0.0.1:80".parse().unwrap()]).is_empty());
+    }
+
+    #[test]
+    fn the_resolver_refuses_local_only_hosts() {
+        use ureq::unversioned::resolver::Resolver;
+        let resolve = |url: &str| {
+            RemoteOnlyResolver.resolve(
+                &url.parse().unwrap(),
+                &ureq::config::Config::default(),
+                Default::default(),
+            )
+        };
+        for url in [
+            "http://[::1]:1/",
+            "http://0.0.0.0:1/",
+            "http://169.254.1.1:1/",
+        ] {
+            let e = resolve(url).unwrap_err();
+            assert_eq!(
+                HttpFetcher::default().error(e, url),
+                FetchError::LocalAddress(url.to_string()),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            resolve("http://192.168.1.10:1/")
+                .unwrap()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            ["192.168.1.10:1".parse::<SocketAddr>().unwrap()]
+        );
     }
 }
