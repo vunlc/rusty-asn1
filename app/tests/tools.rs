@@ -238,6 +238,33 @@ fn modules_apply_success_replaces_labels() {
     );
 }
 
+#[test]
+fn modules_columns_are_clickable() {
+    // The three columns stack their entries top to bottom. Laid out left to right, the module list ran
+    // off the window, hiding the later modules and the Types and Fields columns.
+    let mut h = harness();
+    tool(&mut h, ToolKind::Modules);
+    h.get_by_label("PKIX1Explicit88").click();
+    h.run();
+    let app = h.state();
+    let module = app
+        .tools
+        .modules
+        .module
+        .expect("clicking a module selects it");
+    assert_eq!(app.schemas.modules[module].name, "PKIX1Explicit88");
+    h.get_by_label("PKCS-10").click();
+    h.run();
+    h.get_by_label("CertificationRequest").click();
+    h.run();
+    assert!(
+        h.state().tools.modules.ty.is_some(),
+        "clicking a type selects it"
+    );
+    h.get_by_label("certificationRequestInfo");
+    h.snapshot("schema_modules");
+}
+
 fn select_type(h: &mut Harness, name: &str) {
     h.run();
     let app = h.state_mut();

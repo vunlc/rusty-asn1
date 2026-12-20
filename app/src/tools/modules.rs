@@ -95,8 +95,10 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut ModulesState) {
         return;
     }
     let height = ui.available_height();
+    let column = egui::Layout::top_down(egui::Align::Min);
     ui.horizontal_top(|ui| {
-        ui.allocate_ui(egui::vec2(220.0, height), |ui| {
+        // A child of horizontal_top would inherit its left-to-right layout, so each column says top-down.
+        ui.allocate_ui_with_layout(egui::vec2(220.0, height), column, |ui| {
             ui.label(RichText::new("Modules").weak());
             egui::ScrollArea::vertical()
                 .id_salt("modules_list")
@@ -115,7 +117,7 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut ModulesState) {
                 });
         });
         ui.separator();
-        ui.allocate_ui(egui::vec2(260.0, height), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(260.0, height), column, |ui| {
             ui.label(RichText::new("Types").weak());
             egui::ScrollArea::vertical()
                 .id_salt("types_list")
