@@ -14,7 +14,7 @@ use const_oid::ObjectIdentifier;
 
 use crate::build::{
     BuildLimit, BuildOptions, DEFAULT_MAX_DEPTH, DEFAULT_MAX_PATHS, DEFAULT_MAX_STEPS,
-    DEFAULT_MAX_VERIFICATIONS, build_paths,
+    DEFAULT_MAX_VERIFICATIONS, build_paths_with,
 };
 use crate::cert::Certificate;
 use crate::crl::{Crl, RevocationReason};
@@ -23,7 +23,7 @@ use crate::key::{DsaParams, Spki};
 use crate::name::{NameKey, sanitize_controls, sanitize_text};
 use crate::ocsp::OcspStatus;
 use crate::oids;
-use crate::sig::{self, SigOutcome};
+use crate::sig::{self, SigOutcome, SignatureCache};
 use crate::store::TrustAnchors;
 use crate::time;
 
@@ -220,7 +220,7 @@ pub(crate) fn check(
     input: &ValidationInput,
     anchor: Option<&Arc<Certificate>>,
     depth: u8,
-    cache: &RevocationCache,
+    cache: &ValidationCache,
 ) -> Check {
     let result = |status, text: String| Check::new(CheckKind::Revocation, status, text);
     if input.revocation == RevocationMode::Off {
@@ -520,7 +520,7 @@ fn verified_revocation(
     issuer_key: &Spki,
     issuer_dsa: Option<&DsaParams>,
     input: &ValidationInput,
-    cache: &RevocationCache,
+    cache: &ValidationCache,
 ) -> Overrule {
     let mut earliest: Option<&crate::crl::CrlEntry> = None;
     let mut cut_short = None;
@@ -675,11 +675,14 @@ enum Problem {
     Capped(Limit),
 }
 
-/// Work shared by every revocation check of one validation: across its
-/// candidate paths and the validation of separate CRL signers. CRLs are
-/// keyed by fingerprint, so a CRL offered twice is checked once.
+/// Work shared by one validation: across path building, its candidate paths
+/// and the validation of separate CRL signers. CRLs are keyed by
+/// fingerprint, so a CRL offered twice is checked once; certificate
+/// signatures by (certificate, issuer key, DSA parameters).
 #[derive(Default)]
-pub(crate) struct RevocationCache {
+pub(crate) struct ValidationCache {
+    /// Certificate signature verifications, and their budget (ruling F-h).
+    pub(crate) signatures: SignatureCache,
     /// Rule (a): whether the issuer's key verifies the CRL, per (CRL,
     /// issuer certificate) fingerprints.
     issuer_signed: RefCell<HashMap<IssuerSignedKey, bool>>,
@@ -694,7 +697,16 @@ pub(crate) struct RevocationCache {
     depth_drops: Cell<usize>,
 }
 
-impl RevocationCache {
+impl ValidationCache {
+    /// A cache whose certificate signature budget is `budget`.
+    #[cfg(test)]
+    pub(crate) fn with_signature_budget(budget: usize) -> Self {
+        ValidationCache {
+            signatures: SignatureCache::with_budget(budget),
+            ..Default::default()
+        }
+    }
+
     /// CRL signature verifications performed so far.
     #[cfg(test)]
     pub(crate) fn signature_checks(&self) -> usize {
@@ -733,7 +745,7 @@ struct SigningContext<'a> {
     input: &'a ValidationInput<'a>,
     anchor: Option<&'a Arc<Certificate>>,
     depth: u8,
-    cache: &'a RevocationCache,
+    cache: &'a ValidationCache,
 }
 
 /// Whether a CRL that covers the certificate can be used, and if not, why.
@@ -965,12 +977,13 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
             revocation: input.revocation,
             policy: PolicyInput::default(),
         };
-        let built = build_paths(
+        let built = build_paths_with(
             &candidate,
             &anchors,
             &input.sources,
             input.time,
             &BuildOptions::default(),
+            &s.cache.signatures,
         );
         for path in built.paths.iter().filter(|p| p.anchor.is_some()) {
             let drops = s.cache.depth_drops.get();
@@ -1871,7 +1884,7 @@ mod tests {
             &input,
             Some(&cert("root.pem")),
             0,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         assert_eq!(c.status, Status::Unsupported);
         assert_eq!(
@@ -2334,7 +2347,7 @@ mod tests {
                 &input,
                 Some(&root),
                 0,
-                &RevocationCache::default(),
+                &ValidationCache::default(),
             )
             .explanation
         };
@@ -2589,12 +2602,12 @@ mod tests {
         target: &str,
         pool: Vec<Arc<Certificate>>,
         crls: Vec<Crl>,
-    ) -> (ValidationResult, RevocationCache) {
+    ) -> (ValidationResult, ValidationCache) {
         let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
         let pool = CertPool::new("bundle.pem", pool);
         let mut input = input_for(&anchors, &pool, crls, RevocationMode::Require);
         input.target = cert(target);
-        let cache = RevocationCache::default();
+        let cache = ValidationCache::default();
         let r = crate::validate::validate_with(&input, &cache);
         (r, cache)
     }
@@ -2721,7 +2734,7 @@ mod tests {
             &input,
             Some(&root),
             0,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         assert_eq!(at0.status, Status::Fail);
         assert_eq!(
@@ -2738,7 +2751,7 @@ mod tests {
             &input,
             Some(&root),
             1,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         assert_eq!(at1.explanation, at0.explanation);
         let at_cap = check(
@@ -2749,7 +2762,7 @@ mod tests {
             &input,
             Some(&root),
             MAX_SIGNER_DEPTH,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         // A signer is on offer but can't be followed: a limit, never a pass.
         assert_eq!(at_cap.status, Status::Unsupported);
@@ -2766,7 +2779,7 @@ mod tests {
             &input,
             None,
             0,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         assert_eq!(none.explanation, UNUSABLE_SIG);
         // Without the issuer's certificate, its key alone is never enough.
@@ -2785,7 +2798,7 @@ mod tests {
             ),
             Some(&root),
             MAX_SIGNER_DEPTH,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         assert_eq!(missing.status, Status::Fail);
         assert_eq!(
@@ -2883,7 +2896,7 @@ mod tests {
             RevocationMode::Require,
         );
         input.time = t("2025-07-01");
-        let cache = RevocationCache::default();
+        let cache = ValidationCache::default();
         cache.signature_checks.set(MAX_CRL_SIGNATURE_CHECKS - 1);
         let c = check(
             &leaf,
@@ -2960,7 +2973,7 @@ mod tests {
             "http://ocsp.example.test",
             Ok(OcspStatus::Good),
         )];
-        let cache = RevocationCache::default();
+        let cache = ValidationCache::default();
         cache.signature_checks.set(MAX_CRL_SIGNATURE_CHECKS);
         let c = check(
             &leaf,

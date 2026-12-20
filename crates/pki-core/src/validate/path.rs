@@ -15,12 +15,12 @@ use crate::ext::{self, eku_text, ext_name};
 use crate::key::{DsaParams, KeyKind, Spki, dsa_params};
 use crate::name::{Name, sanitize_text};
 use crate::oids;
-use crate::sig::{self, SigOutcome};
+use crate::sig::{MAX_CERT_SIGNATURE_CHECKS, SigOutcome, SignatureCache};
 use crate::time;
 
 use super::names::{self, NameConstraintState};
 use super::policy::PolicyState;
-use super::revocation::RevocationCache;
+use super::revocation::ValidationCache;
 use super::{
     CertReport, Check, CheckKind, LinkStatus, Purpose, RevocationMode, Status, ValidationInput,
     ValidationResult, ValidityState, Verdict, revocation,
@@ -96,7 +96,7 @@ pub(crate) fn validate_path_at(
     path: &CandidatePath,
     input: &ValidationInput,
     depth: u8,
-    cache: &RevocationCache,
+    cache: &ValidationCache,
 ) -> ValidationResult {
     let anchors_label = input.anchors.label().to_string();
     // P[1..n]: from the certificate below the anchor down to the target.
@@ -148,7 +148,7 @@ pub(crate) fn validate_path_at(
         let c: &Certificate = cert;
         let mut checks = Vec::new();
         let link = if i == 0 && anchor.is_none() {
-            topmost_without_anchor(c, input, &mut checks)
+            topmost_without_anchor(c, input, &cache.signatures, &mut checks)
         } else {
             linked_to_issuer(c, &state, input, anchor, depth, cache, &mut checks)
         };
@@ -285,7 +285,7 @@ fn linked_to_issuer(
     input: &ValidationInput,
     anchor: Option<&Arc<Certificate>>,
     depth: u8,
-    cache: &RevocationCache,
+    cache: &ValidationCache,
     checks: &mut Vec<Check>,
 ) -> Option<LinkStatus> {
     let (check, link) = signature_check(
@@ -293,6 +293,7 @@ fn linked_to_issuer(
         state.working_key(),
         state.working_dsa.as_ref(),
         &state.issuer.display_name(),
+        &cache.signatures,
     );
     checks.push(check);
     if !c.issuer.matches(state.working_issuer()) {
@@ -323,10 +324,11 @@ fn linked_to_issuer(
 fn topmost_without_anchor(
     c: &Certificate,
     input: &ValidationInput,
+    sigs: &SignatureCache,
     checks: &mut Vec<Check>,
 ) -> Option<LinkStatus> {
     let link = if c.is_self_issued() {
-        let (check, _) = signature_check(c, &c.spki, None, &c.display_name());
+        let (check, _) = signature_check(c, &c.spki, None, &c.display_name(), sigs);
         checks.push(check);
         checks.push(Check::new(
             CheckKind::TrustAnchor,
@@ -361,12 +363,15 @@ fn topmost_without_anchor(
     link
 }
 
-/// Step 1: the signature on `c`, checked with its issuer's key.
+/// Step 1: the signature on `c`, checked with its issuer's key, through the
+/// validation's signature cache. A spent verification budget is a limit,
+/// never a pass.
 fn signature_check(
     c: &Certificate,
     key: &Spki,
     dsa: Option<&DsaParams>,
     issuer_name: &str,
+    sigs: &SignatureCache,
 ) -> (Check, LinkStatus) {
     let check = |status, text: String| Check::new(CheckKind::Signature, status, text);
     if c.tbs_signature_alg != c.signature_alg {
@@ -400,7 +405,18 @@ fn signature_check(
             LinkStatus::SignatureUnsupported,
         );
     }
-    match sig::verify(&c.signature_alg, c.tbs(), &c.signature, key, dsa) {
+    let Some(outcome) = sigs.verify_cert(c, key, dsa) else {
+        return (
+            check(
+                Status::Unsupported,
+                format!(
+                    "Rusty ASN.1 reached a limit before it could check this signature: it checks at most {MAX_CERT_SIGNATURE_CHECKS} certificate signatures in one validation."
+                ),
+            ),
+            LinkStatus::SignatureUnsupported,
+        );
+    };
+    match outcome {
         SigOutcome::Valid => (
             check(
                 Status::Pass,

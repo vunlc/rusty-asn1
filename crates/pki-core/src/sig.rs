@@ -142,6 +142,102 @@ fn bit_len(be: &[u8]) -> usize {
     }
 }
 
+/// The most certificate signatures one validation verifies: path building's
+/// ranking, every candidate path and the paths of separate CRL signers
+/// together (ruling F-h). RSA-16384 with the largest accepted exponent costs
+/// about 3 ms per verification in a release build, so this keeps the worst
+/// case near 3 seconds. Results are cached, so a validation needs one per
+/// distinct (certificate, issuer key) and real chains stay far below it.
+pub const MAX_CERT_SIGNATURE_CHECKS: usize = 1024;
+
+/// (certificate fingerprint, issuer SubjectPublicKeyInfo DER, inherited DSA
+/// parameters).
+type SignatureKey = ([u8; 32], Vec<u8>, Option<DsaParams>);
+
+/// Certificate signature verifications shared by one validation. Each
+/// (certificate, issuer key, DSA parameters) is verified at most once, and
+/// every real verification counts against a budget; once it is spent,
+/// [`SignatureCache::verify_cert`] answers `None`, which callers treat as a
+/// limit, never a pass.
+pub(crate) struct SignatureCache {
+    outcomes: std::cell::RefCell<std::collections::HashMap<SignatureKey, SigOutcome>>,
+    spent: std::cell::Cell<usize>,
+    budget: usize,
+}
+
+impl Default for SignatureCache {
+    fn default() -> Self {
+        SignatureCache::with_budget(MAX_CERT_SIGNATURE_CHECKS)
+    }
+}
+
+impl SignatureCache {
+    pub(crate) fn with_budget(budget: usize) -> Self {
+        SignatureCache {
+            outcomes: Default::default(),
+            spent: Default::default(),
+            budget,
+        }
+    }
+
+    /// Real verifications made so far.
+    #[cfg(test)]
+    pub(crate) fn spent(&self) -> usize {
+        self.spent.get()
+    }
+
+    fn key(cert: &Certificate, key: &Spki, dsa: Option<&DsaParams>) -> SignatureKey {
+        (cert.fingerprint_sha256(), key.der.clone(), dsa.cloned())
+    }
+
+    /// The outcome already known for `cert` under `key`, without verifying.
+    pub(crate) fn known(
+        &self,
+        cert: &Certificate,
+        key: &Spki,
+        dsa: Option<&DsaParams>,
+    ) -> Option<SigOutcome> {
+        self.outcomes
+            .borrow()
+            .get(&Self::key(cert, key, dsa))
+            .cloned()
+    }
+
+    /// Whether `key` (with `dsa`) verifies `cert`'s signature over its
+    /// original TBS bytes, or `None` once the budget is spent.
+    pub(crate) fn verify_cert(
+        &self,
+        cert: &Certificate,
+        key: &Spki,
+        dsa: Option<&DsaParams>,
+    ) -> Option<SigOutcome> {
+        let k = Self::key(cert, key, dsa);
+        if let Some(known) = self.outcomes.borrow().get(&k) {
+            return Some(known.clone());
+        }
+        if self.spent.get() >= self.budget {
+            return None;
+        }
+        self.spent.set(self.spent.get() + 1);
+        let outcome = verify(&cert.signature_alg, cert.tbs(), &cert.signature, key, dsa);
+        self.outcomes.borrow_mut().insert(k, outcome.clone());
+        Some(outcome)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls to [`verify`] on this thread, for tests that count real
+    /// verifications.
+    static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls to [`verify`] so far on this thread.
+#[cfg(test)]
+pub(crate) fn verify_calls() -> usize {
+    VERIFY_CALLS.with(std::cell::Cell::get)
+}
+
 /// Verifies `signature` over `message` (the original signed bytes) with `key`.
 /// `inherited` supplies DSA domain parameters when the key has none.
 pub fn verify(
@@ -151,6 +247,8 @@ pub fn verify(
     key: &Spki,
     inherited: Option<&DsaParams>,
 ) -> SigOutcome {
+    #[cfg(test)]
+    VERIFY_CALLS.with(|n| n.set(n.get() + 1));
     let oid = &alg.oid;
     let rsa = [
         (oids::SHA1_WITH_RSA, Hash::Sha1),

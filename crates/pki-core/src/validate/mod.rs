@@ -14,7 +14,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use const_oid::ObjectIdentifier;
 
-use crate::build::{BuildOptions, CandidatePath, build_paths};
+use crate::build::{BuildOptions, CandidatePath, build_paths_with};
 use crate::cert::Certificate;
 use crate::crl::Crl;
 use crate::oids;
@@ -467,28 +467,22 @@ impl ValidationResult {
 /// path that was built can be Valid, so a missing path can only leave the
 /// result non-Valid.
 pub fn validate(input: &ValidationInput) -> ValidationResult {
-    let built = build_paths(
-        &input.target,
-        input.anchors,
-        &input.sources,
-        input.time,
-        &BuildOptions::default(),
-    );
-    validate_paths(built.paths, input, &revocation::RevocationCache::default())
+    validate_with(input, &revocation::ValidationCache::default())
 }
 
-/// [`validate`] with a revocation cache the caller can inspect.
-#[cfg(test)]
+/// [`validate`] with a cache the caller can inspect. Building ranks
+/// candidates with the cache's signature verifications, so paths reuse them.
 pub(crate) fn validate_with(
     input: &ValidationInput,
-    cache: &revocation::RevocationCache,
+    cache: &revocation::ValidationCache,
 ) -> ValidationResult {
-    let paths = build_paths(
+    let paths = build_paths_with(
         &input.target,
         input.anchors,
         &input.sources,
         input.time,
         &BuildOptions::default(),
+        &cache.signatures,
     )
     .paths;
     validate_paths(paths, input, cache)
@@ -499,7 +493,7 @@ pub(crate) fn validate_with(
 fn validate_paths(
     paths: Vec<CandidatePath>,
     input: &ValidationInput,
-    cache: &revocation::RevocationCache,
+    cache: &revocation::ValidationCache,
 ) -> ValidationResult {
     let mut results: Vec<ValidationResult> = paths
         .iter()
@@ -533,7 +527,7 @@ fn validate_paths(
 
 /// Validates one candidate path (RFC 5280 §6.1).
 pub fn validate_path(path: &CandidatePath, input: &ValidationInput) -> ValidationResult {
-    path::validate_path_at(path, input, 0, &revocation::RevocationCache::default())
+    path::validate_path_at(path, input, 0, &revocation::ValidationCache::default())
 }
 
 #[cfg(test)]
@@ -633,6 +627,84 @@ mod tests {
 
     fn status(r: &ValidationResult, i: usize, kind: CheckKind) -> Status {
         find(r, i, kind).status
+    }
+
+    /// Copies of int.pem: the same key, distinct fingerprints.
+    fn int_copies(n: u8) -> Vec<Arc<Certificate>> {
+        let int = cert("int.pem");
+        (0..n)
+            .map(|i| {
+                let mut c = (*int).clone();
+                c.der.push(i);
+                Arc::new(c)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_certificate_signature_is_verified_once_per_validation() {
+        // Final review I2: eight copies of int give eight paths for the
+        // leaf. Ranking and every path share one verification per
+        // (certificate, issuer key).
+        let s = Setup {
+            anchors: TrustAnchors::new("Test anchors", vec![cert("root.pem")]),
+            pool: CertPool::new("bundle.pem", int_copies(8)),
+        };
+        let before = crate::sig::verify_calls();
+        let r = validate(&s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01")));
+        let calls = crate::sig::verify_calls() - before;
+        assert_eq!(r.verdict, Verdict::Valid);
+        // The leaf under int's key once, and each copy under the root's.
+        assert_eq!(calls, 1 + 8);
+    }
+
+    #[test]
+    fn a_spent_signature_budget_is_a_limit_never_a_pass() {
+        let s = Setup::new(&["root.pem"], &["int.pem"]);
+        let input = s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01"));
+        let cache = revocation::ValidationCache::default();
+        assert_eq!(validate_with(&input, &cache).verdict, Verdict::Valid);
+        assert_eq!(cache.signatures.spent(), 2);
+        // Ranking spends the only verification on the leaf; the Issuing
+        // CA's own signature is then over budget.
+        let cache = revocation::ValidationCache::with_signature_budget(1);
+        let r = validate_with(&input, &cache);
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(status(&r, 0, CheckKind::Signature), Status::Pass);
+        assert_eq!(status(&r, 1, CheckKind::Signature), Status::Unsupported);
+        assert_eq!(
+            expl(&r, 1, CheckKind::Signature),
+            "Rusty ASN.1 reached a limit before it could check this signature: it checks at most 1024 certificate signatures in one validation."
+        );
+        assert_eq!(r.certs[1].link, Some(LinkStatus::SignatureUnsupported));
+    }
+
+    #[test]
+    fn look_alike_lattices_cost_one_verification_per_pair() {
+        // Final review I2: two certificates per level that share each
+        // level's key. Every path is validated, yet each (certificate,
+        // issuer key) is verified once.
+        let int2 = cert("int2.pem");
+        let mut pool = int_copies(2);
+        pool.extend((0..2u8).map(|i| {
+            let mut c = (*int2).clone();
+            c.der.push(i);
+            Arc::new(c)
+        }));
+        let s = Setup {
+            anchors: TrustAnchors::new("Test anchors", vec![cert("root.pem")]),
+            pool: CertPool::new("bundle.pem", pool),
+        };
+        let input = s.input(cert("leaf2.pem"), Purpose::Any, t("2026-06-01"));
+        let cache = revocation::ValidationCache::default();
+        let r = validate_with(&input, &cache);
+        // (int's pathLenConstraint 0 fails the path; every signature is
+        // still checked.)
+        assert!(r.anchored);
+        assert_eq!(r.certs.len(), 4);
+        // leaf2 under int2's key (1), each int2 copy under int's key (2),
+        // each int copy under the root's key (2), over four paths.
+        assert_eq!(cache.signatures.spent(), 5);
     }
 
     #[test]
@@ -1093,7 +1165,7 @@ mod tests {
         ] {
             let anchors = TrustAnchors::new("Test anchors", anchors);
             let input = input_with(cert("leaf.pem"), &anchors, &pool, Purpose::Any);
-            let paths = build_paths(
+            let paths = crate::build::build_paths(
                 &input.target,
                 &anchors,
                 &input.sources,
@@ -1701,7 +1773,7 @@ mod tests {
     fn no_candidate_path_is_an_explained_failure() {
         let s = Setup::new(&["root.pem"], &[]);
         let input = s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01"));
-        let r = validate_paths(Vec::new(), &input, &revocation::RevocationCache::default());
+        let r = validate_paths(Vec::new(), &input, &revocation::ValidationCache::default());
         assert_eq!(r.verdict, Verdict::Invalid);
         assert_eq!(r.certs.len(), 1);
         assert_eq!(r.certs[0].link, Some(LinkStatus::IssuerNotFound));

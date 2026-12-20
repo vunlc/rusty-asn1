@@ -21,7 +21,7 @@ use chrono::{DateTime, Utc};
 
 use crate::cert::Certificate;
 use crate::name::{Name, NameKey};
-use crate::sig::{self, SigOutcome};
+use crate::sig::{SigOutcome, SignatureCache};
 use crate::store::{CertSource, TrustAnchors};
 
 /// The longest path built, counted in certificates below the anchor.
@@ -120,16 +120,56 @@ pub fn build_paths(
     time: DateTime<Utc>,
     opts: &BuildOptions,
 ) -> BuiltPaths {
-    build(target, anchors, sources, time, opts).0
+    build_shared(
+        target,
+        anchors,
+        sources,
+        time,
+        opts,
+        &SignatureCache::default(),
+    )
+    .0
+}
+
+/// [`build_paths`] with the validation's signature cache: ranking shares
+/// its verifications, and its budget, with path validation.
+pub(crate) fn build_paths_with(
+    target: &Arc<Certificate>,
+    anchors: &TrustAnchors,
+    sources: &[&dyn CertSource],
+    time: DateTime<Utc>,
+    opts: &BuildOptions,
+    sigs: &SignatureCache,
+) -> BuiltPaths {
+    build_shared(target, anchors, sources, time, opts, sigs).0
 }
 
 /// `build_paths`, plus how much work the builder did, for tests.
+#[cfg(test)]
 fn build(
     target: &Arc<Certificate>,
     anchors: &TrustAnchors,
     sources: &[&dyn CertSource],
     time: DateTime<Utc>,
     opts: &BuildOptions,
+) -> (BuiltPaths, usize) {
+    build_shared(
+        target,
+        anchors,
+        sources,
+        time,
+        opts,
+        &SignatureCache::default(),
+    )
+}
+
+fn build_shared(
+    target: &Arc<Certificate>,
+    anchors: &TrustAnchors,
+    sources: &[&dyn CertSource],
+    time: DateTime<Utc>,
+    opts: &BuildOptions,
+    sigs: &SignatureCache,
 ) -> (BuiltPaths, usize) {
     let target_fp = target.fingerprint_sha256();
     if let Some(anchor) = anchors.get(&target_fp) {
@@ -163,7 +203,7 @@ fn build(
         found: Vec::new(),
         longest: vec![start],
         truncated: None,
-        ranks: HashMap::new(),
+        sigs,
         verifications: 0,
     };
     b.search();
@@ -323,10 +363,10 @@ struct Builder<'a> {
     longest: Vec<Link>,
     /// The first limit that cut the search short.
     truncated: Option<BuildLimit>,
-    /// Key ranks, by the certificate's fingerprint, then the candidate
-    /// issuer's SubjectPublicKeyInfo.
-    ranks: HashMap<[u8; 32], HashMap<Vec<u8>, KeyRank>>,
-    /// Verifications made so far, against `max_verifications`.
+    /// The validation's signature cache: key ranks are its outcomes, keyed
+    /// by the certificate's fingerprint and the candidate issuer's key.
+    sigs: &'a SignatureCache,
+    /// Verifications this build made so far, against `max_verifications`.
     verifications: usize,
 }
 
@@ -355,7 +395,7 @@ impl Builder<'_> {
         }
         self.work.set(self.work.get() + 1);
         let last = self.path.last().expect("the path starts with the target");
-        let (cert, fingerprint) = (last.cert.clone(), last.fingerprint);
+        let cert = last.cert.clone();
         let aki = cert.authority_key_id();
         // The certificate being expanded is never an anchor (the target is
         // checked up front, intermediates exclude anchors), so no anchor
@@ -402,7 +442,7 @@ impl Builder<'_> {
             if self.in_path.contains(&link.fingerprint) {
                 continue;
             }
-            match self.rank(&cert, fingerprint, &link.cert) {
+            match self.rank(&cert, &link.cert) {
                 KeyRank::Verifies => self.descend(link),
                 KeyRank::Unknown => unknown.push(link.clone()),
                 KeyRank::Fails => fails.push(link.clone()),
@@ -430,35 +470,26 @@ impl Builder<'_> {
 
     /// Whether `issuer`'s key verifies `cert`'s signature. DSA parameters
     /// aren't inherited here, so a key without them ranks as unknown.
-    fn rank(&mut self, cert: &Certificate, fingerprint: [u8; 32], issuer: &Certificate) -> KeyRank {
-        if let Some(&rank) = self
-            .ranks
-            .get(&fingerprint)
-            .and_then(|m| m.get(issuer.spki.der.as_slice()))
-        {
-            return rank;
-        }
-        if self.verifications >= self.opts.max_verifications {
-            self.cut(BuildLimit::Verifications);
-            return KeyRank::Unknown;
-        }
-        self.verifications += 1;
-        let rank = match sig::verify(
-            &cert.signature_alg,
-            cert.tbs(),
-            &cert.signature,
-            &issuer.spki,
-            None,
-        ) {
-            SigOutcome::Valid => KeyRank::Verifies,
-            SigOutcome::Invalid => KeyRank::Fails,
-            SigOutcome::Unsupported(_) => KeyRank::Unknown,
+    /// A verification already made in this validation is free; a new one
+    /// counts against `max_verifications` and the validation's budget.
+    fn rank(&mut self, cert: &Certificate, issuer: &Certificate) -> KeyRank {
+        let outcome = match self.sigs.known(cert, &issuer.spki, None) {
+            Some(known) => Some(known),
+            None if self.verifications >= self.opts.max_verifications => None,
+            None => {
+                self.verifications += 1;
+                self.sigs.verify_cert(cert, &issuer.spki, None)
+            }
         };
-        self.ranks
-            .entry(fingerprint)
-            .or_default()
-            .insert(issuer.spki.der.clone(), rank);
-        rank
+        match outcome {
+            Some(SigOutcome::Valid) => KeyRank::Verifies,
+            Some(SigOutcome::Invalid) => KeyRank::Fails,
+            Some(SigOutcome::Unsupported(_)) => KeyRank::Unknown,
+            None => {
+                self.cut(BuildLimit::Verifications);
+                KeyRank::Unknown
+            }
+        }
     }
 
     /// The anchors, or the intermediates from the sources, whose subject
