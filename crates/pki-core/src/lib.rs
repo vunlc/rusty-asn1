@@ -20,6 +20,8 @@ pub mod time;
 pub mod trust;
 pub mod validate;
 
+pub use name::sanitize_text as escape_text;
+
 /// A structure that could not be read, in words a user can act on.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("This {what} can't be read: {detail}.")]

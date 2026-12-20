@@ -137,7 +137,7 @@ pub(crate) fn escape_value(s: &str) -> String {
 /// invisible characters never reach the screen, but it leaves list separators
 /// such as commas alone. Backslashes are doubled so that text can't imitate an
 /// escape sequence.
-pub(crate) fn sanitize_text(s: &str) -> String {
+pub fn sanitize_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

@@ -106,16 +106,23 @@ pub fn icon_button<'a>(ui: &Ui, icon_name: &str, label: &'a str) -> Button<'a> {
     Button::new((icon(icons::ui(ui.ctx(), icon_name), 16.0), label))
 }
 
-fn header(ui: &mut Ui, entity: &str, title: &str, status: (&str, String), extra: Option<String>) {
+fn header(
+    ui: &mut Ui,
+    entity: &str,
+    title: &str,
+    status: Option<(&str, String)>,
+    extra: Option<String>,
+) {
     ui.horizontal(|ui| {
         ui.add(icon(icons::entity(ui.ctx(), entity), 48.0));
         ui.vertical(|ui| {
             let color = ui.visuals().strong_text_color();
             ui.add(Label::new(semibold(title, 22.0).color(color)).truncate());
             ui.horizontal(|ui| {
-                let (name, text) = status;
-                ui.add(icon(icons::status(name), 16.0));
-                ui.label(RichText::new(text).color(status_color(name)));
+                if let Some((name, text)) = status {
+                    ui.add(icon(icons::status(name), 16.0));
+                    ui.label(RichText::new(text).color(status_color(name)));
+                }
                 if let Some(extra) = extra {
                     ui.add_space(12.0);
                     ui.label(weak(ui, &extra));
@@ -365,6 +372,8 @@ pub fn show_item(
     oids: &OidRegistry,
 ) -> Vec<DetailAction> {
     let mut actions = Vec::new();
+    // Computed once per frame; a CRL or request is not copied to get its name.
+    let name = item.object.display_name();
     egui::ScrollArea::vertical()
         .id_salt(("pki-detail", index))
         .auto_shrink([false, false])
@@ -372,8 +381,10 @@ pub fn show_item(
             PkiObject::Certificate(cert) => {
                 actions = show_certificate(ui, cert, item.offset, index, now, oids);
             }
-            PkiObject::Csr(csr) => actions = show_csr(ui, csr, item.offset, index, oids),
-            PkiObject::Crl(crl) => actions = show_crl(ui, crl, item.offset, index, now, oids),
+            PkiObject::Csr(csr) => actions = show_csr(ui, csr, &name, item.offset, index, oids),
+            PkiObject::Crl(crl) => {
+                actions = show_crl(ui, crl, &name, item.offset, index, now, oids)
+            }
         });
     actions
 }
@@ -390,7 +401,7 @@ fn show_certificate(
         ui,
         cert.role().icon(),
         &cert.display_name(),
-        status_line(cert, now),
+        Some(status_line(cert, now)),
         Some(format!("Issued by {}", cert.issuer.display())),
     );
     ui.add_space(8.0);
@@ -427,6 +438,7 @@ fn show_certificate(
 fn show_csr(
     ui: &mut Ui,
     csr: &Csr,
+    title: &str,
     offset: usize,
     index: usize,
     oids: &OidRegistry,
@@ -436,13 +448,7 @@ fn show_csr(
         SigOutcome::Invalid => ("invalid", "Signature doesn't verify".to_string()),
         SigOutcome::Unsupported(why) => ("unsupported", why),
     };
-    header(
-        ui,
-        "csr",
-        &PkiObject::Csr(std::sync::Arc::new(csr.clone())).display_name(),
-        status,
-        None,
-    );
+    header(ui, "csr", title, Some(status), None);
     ui.add_space(8.0);
     let actions = action_buttons(ui, offset, None);
     ui.add_space(8.0);
@@ -518,16 +524,8 @@ fn attribute_text(tlv: &[u8]) -> String {
         _ => None,
     };
     match text {
-        Some(text) => text
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == ' ' || c.is_ascii_punctuation() {
-                    c.to_string()
-                } else {
-                    format!("\\u{{{:04X}}}", u32::from(c))
-                }
-            })
-            .collect(),
+        // pki-core's escaper: controls, bidi and invisible characters and backslashes never show as they are.
+        Some(text) => pki_core::escape_text(&text),
         None => format!("({} bytes)", value.value.len()),
     }
 }
@@ -535,6 +533,7 @@ fn attribute_text(tlv: &[u8]) -> String {
 fn show_crl(
     ui: &mut Ui,
     crl: &Crl,
+    issuer: &str,
     offset: usize,
     index: usize,
     now: DateTime<Utc>,
@@ -554,8 +553,7 @@ fn show_crl(
         ),
         None => ("info", "No next update".to_string()),
     };
-    let issuer = PkiObject::Crl(std::sync::Arc::new(crl.clone())).display_name();
-    header(ui, "crl", &format!("CRL from {issuer}"), status, None);
+    header(ui, "crl", &format!("CRL from {issuer}"), Some(status), None);
     ui.add_space(8.0);
     let actions = action_buttons(ui, offset, None);
     ui.add_space(8.0);
@@ -629,13 +627,7 @@ fn show_crl(
 /// The body for a PKCS#12 file, which can't be read here.
 pub fn show_pkcs12(ui: &mut Ui) {
     ui.add_space(8.0);
-    header(
-        ui,
-        "pkcs12-bundle",
-        "PKCS#12 file",
-        ("info", String::new()),
-        None,
-    );
+    header(ui, "pkcs12-bundle", "PKCS#12 file", None, None);
     ui.add_space(8.0);
     ui.label(
         "This file is password-protected. Its structure is shown in the workbench; its certificates can't be listed here.",
@@ -707,5 +699,20 @@ mod tests {
         );
         let mid = validity_fraction(&c, c.not_before + (c.not_after - c.not_before) / 2);
         assert!((mid - 0.5).abs() < 0.01);
+    }
+
+    fn utf8_string(text: &str) -> Vec<u8> {
+        let mut tlv = vec![0x0c, text.len() as u8];
+        tlv.extend(text.as_bytes());
+        tlv
+    }
+
+    #[test]
+    fn attribute_text_escapes_hostile_characters() {
+        assert_eq!(attribute_text(&utf8_string("a\u{202E}b")), r"a\E2\80\AEb");
+        assert_eq!(attribute_text(&utf8_string("a\u{3164}b")), r"a\E3\85\A4b");
+        assert_eq!(attribute_text(&utf8_string("a\u{0007}b")), r"a\07b");
+        assert_eq!(attribute_text(&utf8_string(r"a\u{202E}b")), r"a\\u{202E}b");
+        assert_eq!(attribute_text(&utf8_string("plain text")), "plain text");
     }
 }
