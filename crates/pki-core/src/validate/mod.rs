@@ -643,6 +643,7 @@ mod tests {
             .map(|i| {
                 let mut c = (*int).clone();
                 c.der.push(i);
+                c.rehash();
                 Arc::new(c)
             })
             .collect()
@@ -696,6 +697,7 @@ mod tests {
         pool.extend((0..2u8).map(|i| {
             let mut c = (*int2).clone();
             c.der.push(i);
+            c.rehash();
             Arc::new(c)
         }));
         let s = Setup {
@@ -1209,6 +1211,7 @@ mod tests {
         let mut impostor = Certificate::from_der(&fixture("root.pem")).unwrap();
         impostor.spki = cert("int.pem").spki.clone();
         impostor.der.push(0);
+        impostor.rehash();
         let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
         for anchors in [
             vec![Arc::new(impostor.clone()), cert("root.pem")],
@@ -1245,8 +1248,10 @@ mod tests {
         let mut ca = (*anchor).clone();
         ca.spki.algorithm.params = None;
         ca.der.push(1);
+        ca.rehash();
         let mut target = (*anchor).clone();
         target.der.push(2);
+        target.rehash();
         let anchors = TrustAnchors::new("Test anchors", vec![anchor.clone()]);
         let pool = CertPool::new("bundle.pem", Vec::new());
         let input = input_with(Arc::new(target), &anchors, &pool, Purpose::Any);
@@ -1407,6 +1412,7 @@ mod tests {
                 ca.subject = int().subject;
             }
             ca.der.push(9);
+            ca.rehash();
             let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
             let pool = CertPool::new("bundle.pem", Vec::new());
             let mut target = leaf();
@@ -1588,6 +1594,7 @@ mod tests {
         ca.spki = int().spki;
         ca.subject = int_name.clone();
         ca.der.push(9);
+        ca.rehash();
         let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
         let pool = CertPool::new("bundle.pem", Vec::new());
         let mut target = leaf();

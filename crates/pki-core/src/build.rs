@@ -589,6 +589,7 @@ mod tests {
         let mut cert = base.clone();
         cert.der.extend([0x04, 0x02]);
         cert.der.extend(n.to_be_bytes());
+        cert.rehash();
         edit(&mut cert);
         Arc::new(cert)
     }

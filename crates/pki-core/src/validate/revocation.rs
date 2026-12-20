@@ -2325,6 +2325,7 @@ mod tests {
                 let mut c = (*cert("int2.pem")).clone();
                 c.subject = int.subject.clone();
                 c.der.push(i); // a distinct fingerprint
+                c.rehash();
                 Arc::new(c)
             })
             .collect()
@@ -3048,6 +3049,7 @@ mod tests {
                     .retain(|e| e.oid != oids::SUBJECT_KEY_IDENTIFIER);
                 c.extensions.push(ski.clone());
                 c.der.extend(i.to_be_bytes());
+                c.rehash();
                 Arc::new(c)
             })
             .collect()
@@ -3095,6 +3097,7 @@ mod tests {
                         (*with_cert_ext(&sub, oids::KEY_USAGE, true, &[0x03, 0x02, 0x01, 0x02]))
                             .clone();
                     c.der.extend(i.to_be_bytes());
+                    c.rehash();
                     Arc::new(c)
                 })
                 .collect()

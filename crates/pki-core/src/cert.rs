@@ -161,6 +161,8 @@ pub struct Certificate {
     /// The signature BIT STRING's unused-bits count. Anything but 0 is a
     /// malformed signature that never verifies.
     pub signature_unused_bits: u8,
+    /// The SHA-256 of `der` as parsed.
+    sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +243,7 @@ fn parse_certificate(der: &[u8]) -> Result<Certificate, ParseError> {
     t.expect_end()?;
 
     Ok(Certificate {
+        sha256: Sha256::digest(der).into(),
         der: der.to_vec(),
         tbs_range: tbs.offset..tbs.end(),
         version,
@@ -276,8 +279,18 @@ impl Certificate {
         self.subject.matches(&self.issuer)
     }
 
+    /// The SHA-256 of the certificate as parsed. Like a CRL's, it is
+    /// computed at parse time: a parsed certificate is treated as immutable
+    /// (lookups, caches and deduplication all key on it).
     pub fn fingerprint_sha256(&self) -> [u8; 32] {
-        Sha256::digest(&self.der).into()
+        self.sha256
+    }
+
+    /// Tests that alter `der` to make a distinct certificate call this to
+    /// give it a fingerprint of its own.
+    #[cfg(test)]
+    pub(crate) fn rehash(&mut self) {
+        self.sha256 = Sha256::digest(&self.der).into();
     }
 
     pub fn fingerprint_sha1(&self) -> [u8; 20] {
@@ -539,6 +552,17 @@ mod tests {
         assert_eq!(e.what, "certificate");
         assert!(Certificate::from_der(&[0x30, 0x80, 0, 0]).is_err());
         assert!(Certificate::from_der(&[]).is_err());
+    }
+
+    #[test]
+    fn the_fingerprint_is_computed_once_at_parse_time() {
+        // Final review M10: like a CRL's, it isn't re-hashed on every call,
+        // so a parsed certificate is treated as immutable.
+        let mut c = Certificate::from_der(&fixture("leaf.pem")).unwrap();
+        let fp = c.fingerprint_sha256();
+        assert_eq!(fp, <[u8; 32]>::from(Sha256::digest(&c.der)));
+        c.der.push(0);
+        assert_eq!(c.fingerprint_sha256(), fp);
     }
 
     #[test]
