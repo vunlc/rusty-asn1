@@ -496,3 +496,18 @@ fn switching_templates_asks_about_unsaved_changes() {
         Some(TemplateRef::BuiltIn("TLS client".into()))
     );
 }
+
+#[test]
+fn unsaved_prompt_escapes_the_template_name() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    h.state_mut().screen = Screen::Templates;
+    h.run();
+    click_last(&mut h, "New template");
+    h.state_mut().ws.templates.editing.as_mut().unwrap().0.name = "evil\u{202e}name".into();
+    h.run();
+    click_header(&mut h, "TLS client");
+    let escaped = pki_core::escape_text("evil\u{202e}name");
+    assert!(!escaped.contains('\u{202e}'));
+    assert!(has(&h, &format!("Save changes to \"{escaped}\"?")));
+}

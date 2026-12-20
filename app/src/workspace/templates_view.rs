@@ -530,7 +530,7 @@ fn pending_modal(ctx: &egui::Context, app: &mut RustyApp) {
         .templates
         .editing
         .as_ref()
-        .map(|e| e.0.name.trim().to_owned())
+        .map(|e| escape_text(e.0.name.trim()))
         .filter(|n| !n.is_empty())
         .map_or_else(|| "this template".to_owned(), |n| format!("\"{n}\""));
     let (mut save, mut discard, mut cancel) = (false, false, false);
