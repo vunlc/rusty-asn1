@@ -99,6 +99,8 @@ pub struct OcspEvidence {
     pub url: String,
     pub cert_sha256: [u8; 32],
     pub issuer_spki_sha256: [u8; 32],
+    /// An `Err` text is shown as it is (control characters aside), so any
+    /// URL or name in it must already be escaped, as `FetchError` does.
     pub outcome: Result<crate::ocsp::OcspStatus, String>,
 }
 
@@ -1784,6 +1786,18 @@ mod tests {
         assert!(
             txt.contains("    Source: http://evil.test/\\0APASS\n"),
             "{txt}"
+        );
+    }
+
+    #[test]
+    fn trust_anchor_text_escapes_the_label() {
+        let anchors = TrustAnchors::new("evil\nanchors", vec![cert("root.pem")]);
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        let s = Setup { anchors, pool };
+        let r = validate(&s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01")));
+        assert_eq!(
+            expl(&r, 2, CheckKind::TrustAnchor),
+            "Rusty Test Root CA is one of your trust anchors (evil\\0Aanchors)."
         );
     }
 }

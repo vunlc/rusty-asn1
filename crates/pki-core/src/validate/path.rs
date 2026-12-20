@@ -13,7 +13,7 @@ use crate::build::CandidatePath;
 use crate::cert::Certificate;
 use crate::ext::{self, eku_text, ext_name};
 use crate::key::{DsaParams, KeyKind, Spki, dsa_params};
-use crate::name::Name;
+use crate::name::{Name, sanitize_text};
 use crate::oids;
 use crate::sig::{self, SigOutcome};
 use crate::time;
@@ -214,8 +214,9 @@ pub(crate) fn validate_path_at(
                 CheckKind::TrustAnchor,
                 Status::Pass,
                 format!(
-                    "{} is one of your trust anchors ({anchors_label}).",
-                    a.display_name()
+                    "{} is one of your trust anchors ({}).",
+                    a.display_name(),
+                    sanitize_text(&anchors_label)
                 ),
             ),
         ];

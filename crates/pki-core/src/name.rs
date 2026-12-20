@@ -157,6 +157,21 @@ pub(crate) fn sanitize_text(s: &str) -> String {
     out
 }
 
+/// Escapes what [`sanitize_text`] escapes except backslashes, for text that
+/// was already escaped once (so it isn't escaped twice) but must still never
+/// show a control character.
+pub(crate) fn sanitize_controls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '\\' || shown_as_is(c) {
+            out.push(c);
+        } else {
+            push_hex_escaped(&mut out, c);
+        }
+    }
+    out
+}
+
 /// An attribute value whose string type is unknown or whose bytes don't decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndecodableValue {

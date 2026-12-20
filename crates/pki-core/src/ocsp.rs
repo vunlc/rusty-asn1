@@ -404,8 +404,12 @@ mod tests {
             check(b"<html>nope</html>", t("2040-01-01")).unwrap_err(),
             "The OCSP response can't be read."
         );
-        for i in 0..raw("ocsp-delegated.der").len() {
-            let _ = check(&raw("ocsp-delegated.der")[..i], t("2040-01-01"));
+        let delegated = raw("ocsp-delegated.der");
+        for i in 0..delegated.len() {
+            assert!(
+                check(&delegated[..i], t("2040-01-01")).is_err(),
+                "prefix {i}"
+            );
         }
     }
 
@@ -422,5 +426,30 @@ mod tests {
         };
         assert_eq!(time, t("2025-06-01"));
         assert_eq!(reason, Some(RevocationReason::KeyCompromise));
+    }
+
+    #[test]
+    fn delegated_responders_that_dont_count() {
+        // Each says Good for leaf.pem and is signed by its responder.
+        for (fixture, why) in [
+            ("ocsp-responder-noeku.der", "no OCSPSigning EKU"),
+            (
+                "ocsp-responder-otherkey.der",
+                "not signed by the issuer's key",
+            ),
+            ("ocsp-responder-othername.der", "issued under another name"),
+        ] {
+            assert_eq!(
+                check_response(
+                    &raw(fixture),
+                    &cert("leaf.pem"),
+                    &cert("int.pem"),
+                    t("2040-01-01")
+                )
+                .unwrap_err(),
+                "The OCSP response isn't signed by the issuer or a responder it authorized.",
+                "{why}"
+            );
+        }
     }
 }

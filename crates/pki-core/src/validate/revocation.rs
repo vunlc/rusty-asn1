@@ -17,7 +17,7 @@ use crate::cert::Certificate;
 use crate::crl::{Crl, RevocationReason};
 use crate::ext::{GeneralName, Idp, ext_name};
 use crate::key::{DsaParams, Spki};
-use crate::name::{NameKey, sanitize_text};
+use crate::name::{NameKey, sanitize_controls, sanitize_text};
 use crate::ocsp::OcspStatus;
 use crate::oids;
 use crate::sig::{self, SigOutcome};
@@ -247,7 +247,7 @@ pub(crate) fn check(
                     ocsp_note.get_or_insert_with(|| "it doesn't know this certificate".to_string());
                 }
                 Err(msg) => {
-                    ocsp_note.get_or_insert_with(|| sanitize_text(msg.trim_end_matches('.')));
+                    ocsp_note.get_or_insert_with(|| sanitize_controls(msg.trim_end_matches('.')));
                 }
             }
         }
@@ -263,7 +263,8 @@ pub(crate) fn check(
     // can be used then, so a good OCSP answer stands.
     if let Some(text) = unsupported_feature(cert) {
         if let Some(url) = ocsp_good {
-            return ocsp_pass(url);
+            return verified_revocation(cert, issuer_key, issuer_dsa, input, cache)
+                .unwrap_or_else(|| ocsp_pass(url));
         }
         return result(Status::Unsupported, text.into());
     }
@@ -367,7 +368,8 @@ pub(crate) fn check(
         ));
     }
     if let Some(url) = ocsp_good {
-        return ocsp_pass(url);
+        return verified_revocation(cert, issuer_key, issuer_dsa, input, cache)
+            .unwrap_or_else(|| ocsp_pass(url));
     }
     if let Some(reason) = unsupported {
         return result(
@@ -441,6 +443,44 @@ fn issued_after_expiry(crl: &Crl, cert: &Certificate) -> Result<bool, String> {
 fn removed_from_crl(crl: &Crl, cert: &Certificate) -> bool {
     crl.find(&cert.serial)
         .is_some_and(|e| e.reason() == Some(RevocationReason::RemoveFromCrl))
+}
+
+/// Ruling T12-d: a revocation of `cert` listed in a CRL from its issuer whose
+/// signature verifies with the issuer's key, whatever else about that CRL
+/// can't be checked (scope, delta CRLs, critical extensions, freshness). It
+/// overrules a good OCSP answer. At most [`MAX_CRLS_PER_ISSUER`] CRLs that
+/// list the certificate are verified, within the validation's budget.
+fn verified_revocation(
+    cert: &Certificate,
+    issuer_key: &Spki,
+    issuer_dsa: Option<&DsaParams>,
+    input: &ValidationInput,
+    cache: &RevocationCache,
+) -> Option<Check> {
+    input
+        .crls
+        .iter()
+        .filter(|crl| crl.issuer.matches(&cert.issuer))
+        .filter_map(|crl| {
+            let entry = crl.find(&cert.serial)?;
+            let revokes = entry.revocation_date <= input.time
+                && entry.reason() != Some(RevocationReason::RemoveFromCrl);
+            revokes.then_some((crl, entry))
+        })
+        .take(MAX_CRLS_PER_ISSUER)
+        .filter(|(crl, _)| {
+            crl.tbs_signature_alg == crl.signature_alg
+                && cache.verify(crl, issuer_key, issuer_dsa) == Some(true)
+        })
+        .map(|(_, entry)| entry)
+        .min_by_key(|e| e.revocation_date)
+        .map(|entry| {
+            Check::revoked(format!(
+                "Revoked on {} ({}).",
+                time::display(entry.revocation_date),
+                reason_text(entry.reason())
+            ))
+        })
 }
 
 /// Step 3: a feature of `cert` that keeps its CRLs from being checked.
@@ -1409,6 +1449,92 @@ mod tests {
             "2026-06-01",
         );
         assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Pass);
+
+        // Ruling T12-d: a revocation listed in a CRL whose signature verifies
+        // beats a good OCSP answer, even though the certificate's delta CRLs
+        // make that CRL otherwise unsupported.
+        let revoked_delta = with_cert_ext(
+            &cert("leaf-revoked.pem"),
+            oids::FRESHEST_CRL,
+            false,
+            &crldp(&[full_name(&uri(INT_URL))]),
+        );
+        let evidence = vec![ocsp_for(
+            &revoked_delta,
+            "http://ocsp.example.test",
+            Ok(OcspStatus::Good),
+        )];
+        let r = run_with(
+            revoked_delta,
+            vec![cert("int.pem")],
+            vec![crl("int.crl"), crl("root.crl")],
+            evidence,
+            RevocationMode::BestEffort,
+            "2026-06-01",
+        );
+        assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "Revoked on 2025-06-01 00:00:00 UTC (key compromise)."
+        );
+        // A CRL that can't be checked (split by reason) and doesn't list the
+        // certificate leaves the good answer standing.
+        let r = run_ocsp(
+            "leaf-revoked.pem",
+            &["int-idp-reasons.crl", "root.crl"],
+            Ok(OcspStatus::Good),
+            RevocationMode::BestEffort,
+        );
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Pass);
+    }
+
+    #[test]
+    fn crl_with_a_bad_signature_doesnt_overrule_ocsp_good() {
+        let revoked_delta = with_cert_ext(
+            &cert("leaf-revoked.pem"),
+            oids::FRESHEST_CRL,
+            false,
+            &crldp(&[full_name(&uri(INT_URL))]),
+        );
+        let evidence = vec![ocsp_for(
+            &revoked_delta,
+            "http://ocsp.example.test",
+            Ok(OcspStatus::Good),
+        )];
+        let mut forged = crl("int.crl");
+        let last = forged.signature.len() - 1;
+        forged.signature[last] ^= 1;
+        let r = run_with(
+            revoked_delta,
+            vec![cert("int.pem")],
+            vec![forged, crl("root.crl")],
+            evidence,
+            RevocationMode::BestEffort,
+            "2026-06-01",
+        );
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Pass);
+    }
+
+    #[test]
+    fn ocsp_error_texts_are_not_escaped_twice() {
+        let leaf = cert("leaf.pem");
+        let evidence = vec![ocsp_for(
+            &leaf,
+            "http://ocsp.example.test",
+            Err("https://x.test/\\0A can't be fetched\nnow.".into()),
+        )];
+        let r = run_with(
+            leaf,
+            vec![cert("int.pem")],
+            vec![crl("root.crl")],
+            evidence,
+            RevocationMode::BestEffort,
+            "2026-06-01",
+        );
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "Not checked: no CRL from Rusty Test Issuing CA was found. The OCSP responder couldn't confirm it either: https://x.test/\\0A can't be fetched\\0Anow."
+        );
     }
 
     #[test]

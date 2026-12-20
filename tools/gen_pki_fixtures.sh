@@ -343,4 +343,6 @@ for f in root.key int.key leaf.sha256 leaf.sha1 bundle.pem chain.p7b req.csr \
     ocsp-req.der ocsp-good.der ocsp-revoked.der ocsp-delegated.der sig-p256-tampered.der; do
     cp "$f" "$OUT/$f"
 done
+# Responses from delegated responders that must be refused.
+sh "$ROOT_DIR/tools/gen_pki_ocsp_responder_fixtures.sh"
 echo "Fixtures written to $OUT"

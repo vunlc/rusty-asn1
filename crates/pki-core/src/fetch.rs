@@ -1,15 +1,18 @@
 //! Fetching certificates, CRLs and OCSP answers over plain HTTP, only when
 //! the user asks for it.
 //!
-//! Rusty ASN.1 has no TLS library, so `https://` is refused before any I/O.
-//! Every body is capped at 16 MiB, redirects at 3, and one
-//! [`validate_online`] call at [`MAX_ROUNDS`] rounds and [`MAX_FETCHES`]
-//! requests. Whatever a server sends is only evidence: certificates still
-//! have to chain, CRLs and OCSP answers still have to verify.
+//! Rusty ASN.1 has no TLS library, so `https://` is refused before any I/O,
+//! and so are hosts on this computer or a link-local network (every redirect
+//! hop is checked again). Every body is capped at 16 MiB, redirects at 3,
+//! and one [`validate_online`] call at [`MAX_ROUNDS`] rounds and
+//! [`MAX_FETCHES`] requests. Whatever a server sends is only evidence:
+//! certificates still have to chain, CRLs and OCSP answers still have to
+//! verify.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asn1_core::input::MAX_INPUT_BYTES;
 
@@ -35,6 +38,11 @@ pub enum FetchError {
     HttpsUnsupported(String),
     #[error("{} isn't an http:// address, so it can't be fetched.", sanitize_text(.0))]
     UnsupportedScheme(String),
+    #[error(
+        "{} points to this computer or a link-local address, so Rusty ASN.1 won't fetch it.",
+        sanitize_text(.0)
+    )]
+    LocalAddress(String),
     #[error("The response is larger than 16 MiB.")]
     TooLarge,
     #[error("The server answered {0}.")]
@@ -47,16 +55,25 @@ pub enum FetchError {
 pub trait Fetcher: Send + Sync {
     fn get(&self, url: &str) -> Result<Vec<u8>, FetchError>;
     fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, FetchError>;
+
+    /// Whether calls go out to the network. [`OfflineFetcher`] says no, so
+    /// its refusals don't count as requests.
+    fn sends_requests(&self) -> bool {
+        true
+    }
 }
 
 /// Validation rounds in one [`validate_online`] call, each followed by fetching.
 pub const MAX_ROUNDS: usize = 3;
 
-/// Requests in one [`validate_online`] call, refused ones included.
+/// Requests sent in one [`validate_online`] call.
 pub const MAX_FETCHES: usize = 24;
 
 /// URLs of one kind (caIssuers, CRL or OCSP) taken from one certificate.
 const MAX_URLS_PER_CERT: usize = 4;
+
+/// Certificates taken from one caIssuers response; the rest are ignored.
+pub const MAX_CERTS_PER_RESPONSE: usize = 64;
 
 const MAX_REDIRECTS: u32 = 3;
 
@@ -68,18 +85,139 @@ fn has_scheme(url: &str, scheme: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
 }
 
-/// `Ok` only for `http://` URLs (any case). `https://` is refused, not tried.
+/// Whether `url` is http:// or https://, the schemes worth logging.
+fn is_web_url(url: &str) -> bool {
+    has_scheme(url, "http://") || has_scheme(url, "https://")
+}
+
+/// The host of an `http://` URL: without user info or port, IPv6 without
+/// brackets or zone, lower case, without a trailing dot.
+fn host_of(url: &str) -> String {
+    let rest = &url["http://".len()..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']')
+            .next()
+            .unwrap_or("")
+            .split('%')
+            .next()
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// One part of a numeric IPv4 host, as `inet_aton` reads it: `0x` hex,
+/// leading-zero octal, or decimal.
+fn ipv4_part(part: &str) -> Option<u64> {
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return Some(0);
+        }
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return u64::from_str_radix(&part[1..], 8).ok();
+    }
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+/// A host written as an IPv4 address in any spelling resolvers accept
+/// (`127.1`, `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`).
+fn numeric_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<u64> = host.split('.').map(ipv4_part).collect::<Option<_>>()?;
+    let (last, head) = parts.split_last()?;
+    if head.len() > 3 || head.iter().any(|&p| p > 0xff) {
+        return None;
+    }
+    let last_bits = 8 * (4 - head.len() as u32);
+    if last_bits < 64 && *last >= 1u64 << last_bits {
+        return None;
+    }
+    let value = head
+        .iter()
+        .enumerate()
+        .fold(*last, |acc, (i, &p)| acc | (p << (24 - 8 * i as u32)));
+    u32::try_from(value).ok().map(Ipv4Addr::from)
+}
+
+fn is_local_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 127 || a == 0 || (a == 169 && b == 254)
+}
+
+fn is_local_ipv6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (s[0] & 0xffc0) == 0xfe80
+        || ip.to_ipv4_mapped().is_some_and(is_local_ipv4)
+        // IPv4-compatible (::a.b.c.d).
+        || (s[..6] == [0; 6] && is_local_ipv4(Ipv4Addr::from(ip.to_bits() as u32)))
+}
+
+/// Whether `host` is this computer (localhost, loopback, unspecified) or a
+/// link-local address. Private LAN addresses are allowed.
+fn is_local_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(v6) = host.parse::<Ipv6Addr>() {
+        return is_local_ipv6(v6);
+    }
+    numeric_ipv4(host).is_some_and(is_local_ipv4)
+}
+
+/// `Ok` only for `http://` URLs (any case) whose host isn't this computer
+/// or link-local. `https://` is refused, not tried. Host names are checked
+/// as written; they aren't resolved here.
 pub fn check_url(url: &str) -> Result<(), FetchError> {
     if has_scheme(url, "https://") {
         Err(FetchError::HttpsUnsupported(url.to_string()))
-    } else if has_scheme(url, "http://") {
-        Ok(())
-    } else {
+    } else if !has_scheme(url, "http://") {
         Err(FetchError::UnsupportedScheme(url.to_string()))
+    } else if is_local_host(&host_of(url)) {
+        Err(FetchError::LocalAddress(url.to_string()))
+    } else {
+        Ok(())
     }
 }
 
-/// Plain HTTP with a global timeout, at most 3 redirects and 16 MiB bodies.
+/// Where a redirect from `base` to `location` goes.
+fn resolve_location(base: &str, location: &str) -> String {
+    let scheme_end = location.find("://");
+    if scheme_end.is_some_and(|i| {
+        i > 0
+            && location[..i]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    }) {
+        return location.to_string();
+    }
+    if let Some(rest) = location.strip_prefix("//") {
+        return format!("http://{rest}");
+    }
+    let after_scheme = &base["http://".len()..];
+    let authority_len = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let origin = &base[.."http://".len() + authority_len];
+    if location.starts_with('/') {
+        return format!("{origin}{location}");
+    }
+    let path = &after_scheme[authority_len..];
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let dir = path.rfind('/').map_or("/", |i| &path[..=i]);
+    format!("{origin}{dir}{location}")
+}
+
+/// Plain HTTP with a global timeout, at most 3 redirects (GET only, each hop
+/// checked with [`check_url`]) and 16 MiB bodies.
 pub struct HttpFetcher {
     pub timeout: Duration,
 }
@@ -92,21 +230,42 @@ impl Default for HttpFetcher {
     }
 }
 
+/// Tests talk to listeners on 127.0.0.1 only.
+#[cfg(test)]
+fn check_hop(url: &str) -> Result<(), FetchError> {
+    match check_url(url) {
+        Err(FetchError::LocalAddress(_)) if host_of(url) == "127.0.0.1" => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(not(test))]
+fn check_hop(url: &str) -> Result<(), FetchError> {
+    check_url(url)
+}
+
 impl HttpFetcher {
     fn agent(&self) -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_global(Some(self.timeout))
-            .max_redirects(MAX_REDIRECTS)
+            .max_redirects(0)
             .http_status_as_error(false)
             .build()
             .into()
     }
 
+    fn timed_out(&self) -> FetchError {
+        FetchError::Network(format!(
+            "the server didn't answer in {} seconds",
+            self.timeout.as_secs()
+        ))
+    }
+
     fn read(
         &self,
-        response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+        mut response: ureq::http::Response<ureq::Body>,
+        url: &str,
     ) -> Result<Vec<u8>, FetchError> {
-        let mut response = response.map_err(|e| self.error(e))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(FetchError::Http(status));
@@ -116,22 +275,17 @@ impl HttpFetcher {
             .with_config()
             .limit(MAX_INPUT_BYTES as u64)
             .read_to_vec()
-            .map_err(|e| self.error(e))
+            .map_err(|e| self.error(e, url))
     }
 
-    fn error(&self, e: ureq::Error) -> FetchError {
+    fn error(&self, e: ureq::Error, url: &str) -> FetchError {
         let detail = match e {
             ureq::Error::BodyExceedsLimit(_) => return FetchError::TooLarge,
             ureq::Error::StatusCode(code) => return FetchError::Http(code),
-            ureq::Error::Timeout(_) => format!(
-                "the server didn't answer in {} seconds",
-                self.timeout.as_secs()
-            ),
+            ureq::Error::TlsRequired => return FetchError::HttpsUnsupported(url.to_string()),
+            ureq::Error::Timeout(_) => return self.timed_out(),
             ureq::Error::HostNotFound => "the server's name wasn't found".to_string(),
             ureq::Error::ConnectionFailed => "the connection failed".to_string(),
-            ureq::Error::TooManyRedirects => {
-                format!("it was redirected more than {MAX_REDIRECTS} times")
-            }
             other => other.to_string().trim_end_matches('.').to_string(),
         };
         FetchError::Network(detail)
@@ -139,19 +293,52 @@ impl HttpFetcher {
 }
 
 impl Fetcher for HttpFetcher {
+    /// Follows up to 3 redirects itself, checking every hop, all within
+    /// one timeout.
     fn get(&self, url: &str) -> Result<Vec<u8>, FetchError> {
-        check_url(url)?;
-        self.read(self.agent().get(url).call())
+        let deadline = Instant::now() + self.timeout;
+        let agent = self.agent();
+        let mut url = url.to_string();
+        for _ in 0..=MAX_REDIRECTS {
+            check_hop(&url)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.timed_out());
+            }
+            let response = agent
+                .get(&url)
+                .config()
+                .timeout_global(Some(remaining))
+                .build()
+                .call()
+                .map_err(|e| self.error(e, &url))?;
+            let status = response.status().as_u16();
+            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+                return self.read(response, &url);
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or(FetchError::Http(status))?;
+            url = resolve_location(&url, location);
+        }
+        Err(FetchError::Network(format!(
+            "it was redirected more than {MAX_REDIRECTS} times"
+        )))
     }
 
+    /// Redirects aren't followed, so a request body is never replayed
+    /// elsewhere; a redirect is reported as the server's answer.
     fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, FetchError> {
-        check_url(url)?;
-        self.read(
-            self.agent()
-                .post(url)
-                .header("Content-Type", content_type)
-                .send(body),
-        )
+        check_hop(url)?;
+        let response = self
+            .agent()
+            .post(url)
+            .header("Content-Type", content_type)
+            .send(body)
+            .map_err(|e| self.error(e, url))?;
+        self.read(response, url)
     }
 }
 
@@ -194,6 +381,10 @@ impl Fetcher for OfflineFetcher {
     fn post(&self, url: &str, _content_type: &str, _body: &[u8]) -> Result<Vec<u8>, FetchError> {
         self.get(url)
     }
+
+    fn sends_requests(&self) -> bool {
+        false
+    }
 }
 
 /// One fetch: the URL (escaped) and what came of it.
@@ -210,12 +401,16 @@ pub struct Fetched {
     pub crls: Vec<Arc<Crl>>,
     pub ocsp: Vec<OcspEvidence>,
     pub log: Vec<FetchLogEntry>,
+    /// Requests that went out to the network.
+    sent: usize,
 }
 
 impl Fetched {
-    /// How many requests were tried, including ones refused before any I/O.
+    /// How many requests actually went out to the network. URLs refused
+    /// before any I/O (https://, other schemes, local hosts) and calls to
+    /// [`OfflineFetcher`] count 0.
     pub fn requests(&self) -> usize {
-        self.log.len()
+        self.sent
     }
 }
 
@@ -228,6 +423,7 @@ struct Session<'a> {
     out: Fetched,
     /// Escaped URLs already fetched for certificates or CRLs.
     tried: HashSet<String>,
+    /// Requests this call may still send.
     budget: usize,
 }
 
@@ -241,24 +437,34 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn spend(&mut self) -> bool {
+    /// Calls the fetcher for `url` once it passes [`check_url`]; a refused
+    /// URL costs nothing. `None` when the budget is spent.
+    fn send(
+        &mut self,
+        url: &str,
+        call: impl FnOnce(&dyn Fetcher) -> Result<Vec<u8>, FetchError>,
+    ) -> Option<Result<Vec<u8>, String>> {
+        if let Err(e) = check_url(url) {
+            return Some(Err(e.to_string()));
+        }
         if self.budget == 0 {
-            return false;
+            return None;
         }
         self.budget -= 1;
-        true
+        if self.fetcher.sends_requests() {
+            self.out.sent += 1;
+        }
+        Some(call(self.fetcher).map_err(|e| e.to_string()))
     }
 
     /// GETs `url` unless it was tried before or the budget is spent.
     fn get(&mut self, url: &str) -> Option<(String, Result<Vec<u8>, String>)> {
         let shown = sanitize_text(url);
-        if self.tried.contains(&shown) || !self.spend() {
+        if self.tried.contains(&shown) {
             return None;
         }
+        let body = self.send(url, |f| f.get(url))?;
         self.tried.insert(shown.clone());
-        let body = check_url(url)
-            .and_then(|()| self.fetcher.get(url))
-            .map_err(|e| e.to_string());
         Some((shown, body))
     }
 
@@ -267,21 +473,21 @@ impl<'a> Session<'a> {
             return;
         };
         let outcome = body.and_then(|bytes| {
-            let certs: Vec<_> = extract_input(&bytes)
+            let mut certs: Vec<_> = extract_input(&bytes)
                 .map_err(|_| NOT_CERTIFICATES.to_string())?
                 .certificates()
                 .cloned()
                 .collect();
-            match certs.len() {
+            let n = certs.len();
+            certs.truncate(MAX_CERTS_PER_RESPONSE);
+            self.out.certs.extend(certs);
+            match n {
                 0 => Err(NOT_CERTIFICATES.to_string()),
-                n => {
-                    self.out.certs.extend(certs);
-                    Ok(if n == 1 {
-                        "Got 1 certificate".to_string()
-                    } else {
-                        format!("Got {n} certificates")
-                    })
-                }
+                1 => Ok("Got 1 certificate".to_string()),
+                n if n > MAX_CERTS_PER_RESPONSE => Ok(format!(
+                    "Got {n} certificates and used the first {MAX_CERTS_PER_RESPONSE}"
+                )),
+                n => Ok(format!("Got {n} certificates")),
             }
         });
         self.out.log.push(FetchLogEntry {
@@ -336,19 +542,22 @@ impl<'a> Session<'a> {
                 && e.cert_sha256 == cert_sha256
                 && e.issuer_spki_sha256 == issuer_spki_sha256
         });
-        if asked || !self.spend() {
+        if asked {
             return;
         }
-        let outcome = ocsp::try_build_request(cert, issuer)
-            .ok_or_else(|| {
-                "This certificate's serial number is too long for an OCSP request.".to_string()
-            })
-            .and_then(|request| {
-                check_url(url)
-                    .and_then(|()| self.fetcher.post(url, "application/ocsp-request", &request))
-                    .map_err(|e| e.to_string())
-            })
-            .and_then(|body| ocsp::check_response(&body, cert, issuer, time));
+        let outcome = match ocsp::try_build_request(cert, issuer) {
+            None => {
+                Err("This certificate's serial number is too long for an OCSP request.".to_string())
+            }
+            Some(request) => {
+                let Some(body) =
+                    self.send(url, |f| f.post(url, "application/ocsp-request", &request))
+                else {
+                    return;
+                };
+                body.and_then(|body| ocsp::check_response(&body, cert, issuer, time))
+            }
+        };
         self.out.log.push(FetchLogEntry {
             url: sanitize_text(url),
             outcome: match &outcome {
@@ -368,15 +577,11 @@ impl<'a> Session<'a> {
 
     /// Fetches what `result` lacks. Returns whether anything was tried.
     fn fetch_round(&mut self, result: &ValidationResult, input: &ValidationInput) -> bool {
-        let before = self.budget;
+        let before = self.out.log.len();
         if !result.anchored
             && let Some(top) = result.certs.last()
         {
-            let urls = access_urls(&top.cert, &AccessMethod::CaIssuers)
-                .into_iter()
-                .filter(|u| has_scheme(u, "http://") || has_scheme(u, "https://"))
-                .take(MAX_URLS_PER_CERT);
-            for url in urls {
+            for url in access_urls(&top.cert, &AccessMethod::CaIssuers) {
                 self.fetch_ca_issuers(&url);
             }
         }
@@ -390,18 +595,18 @@ impl<'a> Session<'a> {
                     self.fetch_crl(&url);
                 }
                 if let Some(issuer) = result.certs.get(i + 1) {
-                    let urls = access_urls(cert, &AccessMethod::Ocsp);
-                    for url in urls.into_iter().take(MAX_URLS_PER_CERT) {
+                    for url in access_urls(cert, &AccessMethod::Ocsp) {
                         self.fetch_ocsp(&url, cert, &issuer.cert, input.time);
                     }
                 }
             }
         }
-        self.budget != before
+        self.out.log.len() != before
     }
 }
 
-/// The URIs of `cert`'s AIA entries with `method`.
+/// The http(s) URIs of `cert`'s AIA entries with `method`, at most
+/// [`MAX_URLS_PER_CERT`]. Others (ldap://, …) are skipped without a log line.
 fn access_urls(cert: &Certificate, method: &AccessMethod) -> Vec<String> {
     let Ok(Some(entries)) = cert.authority_info_access() else {
         return Vec::new();
@@ -413,10 +618,12 @@ fn access_urls(cert: &Certificate, method: &AccessMethod) -> Vec<String> {
             GeneralName::Uri(u) => Some(u),
             _ => None,
         })
+        .filter(|u| is_web_url(u))
+        .take(MAX_URLS_PER_CERT)
         .collect()
 }
 
-/// The fullName URIs of `cert`'s CRL distribution points, unless a point
+/// The http(s) fullName URIs of `cert`'s CRL distribution points, unless a point
 /// names a CRL issuer or reasons (CRLs Rusty ASN.1 can't use anyway).
 fn crl_urls(cert: &Certificate) -> Vec<String> {
     let Ok(Some(points)) = cert.crl_distribution_points() else {
@@ -428,6 +635,7 @@ fn crl_urls(cert: &Certificate) -> Vec<String> {
     points
         .into_iter()
         .flat_map(|p| p.urls)
+        .filter(|u| is_web_url(u))
         .take(MAX_URLS_PER_CERT)
         .collect()
 }
@@ -651,6 +859,25 @@ mod tests {
                 &format!("Location: http://127.0.0.1:{port}/small\r\n"),
                 b"",
             ),
+            "/to-small-relative" => reply(&mut s, "301 Moved", "Location: small\r\n", b""),
+            "/to-localhost" => reply(
+                &mut s,
+                "302 Found",
+                &format!("Location: http://localhost:{port}/small\r\n"),
+                b"",
+            ),
+            "/to-https" => reply(
+                &mut s,
+                "307 Temporary Redirect",
+                &format!("Location: https://127.0.0.1:{port}/small\r\n"),
+                b"",
+            ),
+            "/to-link-local" => reply(
+                &mut s,
+                "302 Found",
+                "Location: //169.254.169.254/latest\r\n",
+                b"",
+            ),
             _ => reply(&mut s, "404 Not Found", "", b"no"),
         }
     }
@@ -671,10 +898,251 @@ mod tests {
         );
         // Redirects are followed, but only a few times.
         assert_eq!(f.get(&format!("{base}/to-small")), Ok(b"abc".to_vec()));
-        assert!(matches!(
-            f.get(&format!("{base}/loop")),
-            Err(FetchError::Network(_))
-        ));
+        assert_eq!(
+            f.get(&format!("{base}/to-small-relative")),
+            Ok(b"abc".to_vec())
+        );
+        assert_eq!(
+            f.get(&format!("{base}/loop")).unwrap_err().to_string(),
+            "Couldn't connect: it was redirected more than 3 times."
+        );
+    }
+
+    #[test]
+    fn every_redirect_hop_is_checked() {
+        let base = serve();
+        let port = base.rsplit(':').next().unwrap();
+        let f = HttpFetcher::default();
+        assert_eq!(
+            f.get(&format!("{base}/to-localhost"))
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "http://localhost:{port}/small points to this computer or a link-local address, so Rusty ASN.1 won't fetch it."
+            )
+        );
+        assert_eq!(
+            f.get(&format!("{base}/to-link-local"))
+                .unwrap_err()
+                .to_string(),
+            "http://169.254.169.254/latest points to this computer or a link-local address, so Rusty ASN.1 won't fetch it."
+        );
+        assert_eq!(
+            f.get(&format!("{base}/to-https")).unwrap_err().to_string(),
+            format!(
+                "https://127.0.0.1:{port}/small can't be fetched: Rusty ASN.1 has no TLS library. Download it yourself and open it."
+            )
+        );
+    }
+
+    #[test]
+    fn local_hosts_are_refused() {
+        for url in [
+            "http://localhost/",
+            "http://LOCALHOST:8080/x",
+            "http://foo.localhost/",
+            "http://localhost./",
+            "http://127.0.0.1/",
+            "http://127.9.8.7:81/",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0x7f.0.0.1/",
+            "http://0177.0.0.1/",
+            "http://0.0.0.0/",
+            "http://0/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/",
+            "http://[::]:8080/",
+            "http://[0:0:0:0:0:0:0:1]/",
+            "http://[fe80::1%25en0]/",
+            "http://[FEBF::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:7f00:1]/",
+            "http://[::127.0.0.1]/",
+            "http://user:pw@127.0.0.1/",
+            "http://ca.example.test@localhost/x",
+        ] {
+            assert_eq!(
+                check_url(url).map_err(|e| e.to_string()),
+                Err(format!(
+                    "{url} points to this computer or a link-local address, so Rusty ASN.1 won't fetch it."
+                )),
+                "{url}"
+            );
+        }
+        for url in [
+            "http://192.168.1.10/crl",
+            "http://10.0.0.1/",
+            "http://172.16.0.1:8080/",
+            "http://[2001:db8::1]/",
+            "http://[fec0::1]/",
+            "http://1abc.example/",
+            "http://localhost.example.test/",
+            "http://127.0.0.1.example.test/",
+            "http://ca.example.test/?u=http://127.0.0.1/",
+        ] {
+            assert_eq!(check_url(url), Ok(()), "{url}");
+        }
+    }
+
+    /// DER helpers to give the leaf other URLs. The certificate's bytes (and
+    /// so its signature) stay the same; only the decoded extension changes.
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if content.len() < 0x80 {
+            out.push(content.len() as u8);
+        } else {
+            out.push(0x81);
+            out.push(content.len() as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn with_ext(c: &Certificate, oid: const_oid::ObjectIdentifier, value: Vec<u8>) -> Certificate {
+        let mut c = c.clone();
+        let e = c.extensions.iter_mut().find(|e| e.oid == oid).unwrap();
+        e.value = value;
+        c
+    }
+
+    fn aia(entries: &[(const_oid::ObjectIdentifier, &str)]) -> Vec<u8> {
+        let inner: Vec<u8> = entries
+            .iter()
+            .flat_map(|(m, url)| {
+                let mut ad = tlv(0x06, m.as_bytes());
+                ad.extend(tlv(0x86, url.as_bytes()));
+                tlv(0x30, &ad)
+            })
+            .collect();
+        tlv(0x30, &inner)
+    }
+
+    fn crldp(url: &str) -> Vec<u8> {
+        tlv(
+            0x30,
+            &tlv(0x30, &tlv(0xa0, &tlv(0xa0, &tlv(0x86, url.as_bytes())))),
+        )
+    }
+
+    fn leaf_with(
+        aia_entries: &[(const_oid::ObjectIdentifier, &str)],
+        crl: Option<&str>,
+    ) -> Arc<Certificate> {
+        let mut c = with_ext(
+            &cert("leaf.pem"),
+            crate::oids::AUTHORITY_INFO_ACCESS,
+            aia(aia_entries),
+        );
+        if let Some(url) = crl {
+            c = with_ext(&c, crate::oids::CRL_DISTRIBUTION_POINTS, crldp(url));
+        }
+        Arc::new(c)
+    }
+
+    #[test]
+    fn requests_count_only_sent_requests() {
+        // Ruling P5: an https:// caIssuers URL is refused before any I/O.
+        let f = map(&[], &[]);
+        let anchors = root_anchors();
+        let mut input = input("leaf.pem", &anchors, Vec::new());
+        input.target = leaf_with(
+            &[(
+                crate::oids::AD_CA_ISSUERS,
+                "https://ca.example.test/int.cer",
+            )],
+            None,
+        );
+        input.revocation = RevocationMode::Off;
+        let (_, fetched) = validate_online(&input, &f, &Fetched::default());
+        assert_eq!(fetched.log.len(), 1);
+        assert!(fetched.log[0].outcome.is_err());
+        assert_eq!(fetched.requests(), 0);
+        assert!(f.requests.lock().unwrap().is_empty());
+
+        // Offline, nothing goes out either.
+        let input = self::input("leaf.pem", &anchors, Vec::new());
+        let (_, fetched) = validate_online(&input, &OfflineFetcher, &Fetched::default());
+        assert!(!fetched.log.is_empty());
+        assert_eq!(fetched.requests(), 0);
+
+        // Requests that reach a fetcher count, and add up across runs.
+        let f = map(&[(CA_URL, raw("int.pem"))], &[]);
+        let (_, first) = validate_online(&input, &f, &Fetched::default());
+        assert_eq!(first.requests(), f.requests.lock().unwrap().len());
+        assert!(first.requests() > 0);
+        let g = map(&[], &[(OCSP_URL, raw("ocsp-good.der"))]);
+        let mut again = first.clone();
+        again.ocsp.clear();
+        let (_, second) = validate_online(&input, &g, &again);
+        assert_eq!(second.requests(), first.requests() + 1);
+    }
+
+    #[test]
+    fn ca_issuers_response_is_capped() {
+        let one = std::fs::read_to_string(fixture_path("int.pem")).unwrap();
+        let many = one.repeat(70);
+        let f = map(&[(CA_URL, many.into_bytes())], &[]);
+        let anchors = root_anchors();
+        let mut input = input("leaf.pem", &anchors, Vec::new());
+        input.revocation = RevocationMode::Off;
+        let (r, fetched) = validate_online(&input, &f, &Fetched::default());
+        assert_eq!(fetched.certs.len(), 64);
+        assert_eq!(
+            fetched.log[0].outcome,
+            Ok("Got 70 certificates and used the first 64".to_string())
+        );
+        assert!(r.anchored);
+    }
+
+    #[test]
+    fn only_web_urls_are_fetched_or_logged() {
+        let f = map(&[], &[]);
+        let anchors = root_anchors();
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        let mut input = input("leaf.pem", &anchors, vec![&pool]);
+        input.target = leaf_with(
+            &[(crate::oids::AD_OCSP, "ldap://ocsp.example.test/")],
+            Some("ldap://crl.example.test/int.crl"),
+        );
+        let (_, fetched) = validate_online(&input, &f, &Fetched::default());
+        // Only the Issuing CA's own http:// CRL is asked for.
+        assert!(
+            fetched.log.iter().all(|e| !e.url.starts_with("ldap")),
+            "{:?}",
+            fetched.log
+        );
+        assert_eq!(
+            *f.requests.lock().unwrap(),
+            ["http://crl.example.test/root.crl"]
+        );
+    }
+
+    #[test]
+    fn ocsp_fetch_errors_are_escaped_once() {
+        let f = map(&[], &[]);
+        let anchors = root_anchors();
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        let mut input = input("leaf.pem", &anchors, vec![&pool]);
+        input.target = leaf_with(
+            &[(crate::oids::AD_OCSP, "https://ocsp.example.test/\nx")],
+            None,
+        );
+        let (r, fetched) = validate_online(&input, &f, &Fetched::default());
+        let want = "https://ocsp.example.test/\\0Ax can't be fetched: Rusty ASN.1 has no TLS library. Download it yourself and open it";
+        let entry = fetched
+            .log
+            .iter()
+            .find(|e| e.url.starts_with("https"))
+            .unwrap();
+        assert_eq!(entry.url, "https://ocsp.example.test/\\0Ax");
+        assert_eq!(entry.outcome, Err(format!("{want}.")));
+        let text = expl(&r, 0, CheckKind::Revocation);
+        assert!(
+            text.ends_with(&format!("couldn't confirm it either: {want}.")),
+            "{text}"
+        );
     }
 
     #[test]
