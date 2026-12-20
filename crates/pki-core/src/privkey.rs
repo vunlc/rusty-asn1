@@ -11,6 +11,7 @@ use crate::der_util::{self, DerReader, Tlv};
 use crate::der_write;
 use crate::key::{KeyKind, Spki};
 use crate::oids;
+use crate::pbe;
 use crate::pem::PemBlock;
 use const_oid::ObjectIdentifier;
 use der::Decode;
@@ -237,23 +238,87 @@ impl PrivateKey {
     /// Reads a PEM block labelled `PRIVATE KEY`, `RSA PRIVATE KEY`,
     /// `EC PRIVATE KEY` or `DSA PRIVATE KEY`.
     pub fn from_pem_block(block: &PemBlock) -> Result<ParsedKey, KeyError> {
-        let encrypted_header = block.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("Proc-Type")
-                && value
-                    .split(',')
-                    .any(|v| v.trim().eq_ignore_ascii_case("ENCRYPTED"))
-        });
-        if block.label == "ENCRYPTED PRIVATE KEY" || encrypted_header {
+        if block.label == "ENCRYPTED PRIVATE KEY" || has_encrypted_header(block) {
             return Err(KeyError::Encrypted);
         }
-        match block.label.as_str() {
-            "PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY" | "DSA PRIVATE KEY" => {
-                PrivateKey::from_der(&block.der)
-            }
-            other => Err(KeyError::Unreadable(format!(
-                "a {other} block isn't a private key"
-            ))),
+        check_key_label(&block.label)?;
+        PrivateKey::from_der(&block.der)
+    }
+
+    /// Reads an EncryptedPrivateKeyInfo with its password; any other key is
+    /// read as by `from_der`.
+    pub fn from_der_with_password(der: &[u8], password: &str) -> Result<ParsedKey, KeyError> {
+        let Some((algorithm, ciphertext)) = encrypted_pkcs8(der) else {
+            return PrivateKey::from_der(der);
+        };
+        let plain = pbe::decrypt(&algorithm, password, ciphertext)?;
+        // A wrong password that happens to leave valid padding gives noise.
+        if pkcs8::PrivateKeyInfoRef::from_der(&plain).is_err() {
+            return Err(KeyError::WrongPassword);
         }
+        Ok(ParsedKey {
+            key: PrivateKey::from_der(&plain)?.key,
+            format: KeyFormat::EncryptedPkcs8,
+        })
+    }
+
+    /// Reads a PEM block with its password: `ENCRYPTED PRIVATE KEY`, or a
+    /// key with `Proc-Type: 4,ENCRYPTED` and `DEK-Info` headers. Any other
+    /// block is read as by `from_pem_block`.
+    pub fn from_pem_block_with_password(
+        block: &PemBlock,
+        password: &str,
+    ) -> Result<ParsedKey, KeyError> {
+        if block.label == "ENCRYPTED PRIVATE KEY" {
+            return PrivateKey::from_der_with_password(&block.der, password);
+        }
+        if !has_encrypted_header(block) {
+            return PrivateKey::from_pem_block(block);
+        }
+        check_key_label(&block.label)?;
+        let dek_info = block
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("DEK-Info"))
+            .map(|(_, value)| value.as_str())
+            .ok_or_else(|| unreadable("it is marked encrypted but names no cipher"))?;
+        let plain = pbe::decrypt_dek_info(dek_info, password, &block.der)?;
+        if !is_one_sequence(&plain) {
+            return Err(KeyError::WrongPassword);
+        }
+        Ok(ParsedKey {
+            key: PrivateKey::from_der(&plain)?.key,
+            format: KeyFormat::EncryptedPem,
+        })
+    }
+
+    /// An EncryptedPrivateKeyInfo under PBES2 (PBKDF2-HMAC-SHA256 with
+    /// `PBES2_ITERATIONS` rounds, AES-256-CBC).
+    pub fn to_encrypted_pkcs8_der(&self, password: &str) -> Result<Vec<u8>, KeyError> {
+        self.to_encrypted_pkcs8_der_with(password, pbe::PBES2_ITERATIONS)
+    }
+
+    /// `to_encrypted_pkcs8_der` with a chosen number of PBKDF2 rounds. A
+    /// verify-only SEC1 or traditional DSA key is wrapped in PKCS#8 first.
+    pub fn to_encrypted_pkcs8_der_with(
+        &self,
+        password: &str,
+        iterations: u32,
+    ) -> Result<Vec<u8>, KeyError> {
+        let plain = match self {
+            PrivateKey::VerifyOnly { label, der, .. } if label == "EC PRIVATE KEY" => {
+                sec1_to_pkcs8(der)?
+            }
+            PrivateKey::VerifyOnly { label, der, .. } if label == "DSA PRIVATE KEY" => {
+                dsa_to_pkcs8(der)?
+            }
+            _ => self.to_pkcs8_der()?,
+        };
+        let (algorithm, ciphertext) = pbe::encrypt_pbes2(password, &plain, iterations)?;
+        Ok(der_write::seq(&[
+            &algorithm.to_der(),
+            &der_write::octet_string(&ciphertext),
+        ]))
     }
 
     /// The public key, when known.
@@ -574,18 +639,101 @@ fn pkcs8_algorithm(der: &[u8]) -> Option<AlgorithmId> {
     read_algorithm(&s.read().ok()?).ok()
 }
 
-/// SEQUENCE { AlgorithmIdentifier, OCTET STRING }: an EncryptedPrivateKeyInfo.
+/// SEQUENCE { AlgorithmIdentifier, OCTET STRING }: an EncryptedPrivateKeyInfo,
+/// as its algorithm and ciphertext.
+fn encrypted_pkcs8(der: &[u8]) -> Option<(AlgorithmId, &[u8])> {
+    let mut r = DerReader::new(der);
+    let seq = r.read_tag(0x30).ok()?;
+    r.expect_end().ok()?;
+    let mut s = DerReader::sub(&seq);
+    let algorithm = read_algorithm(&s.read().ok()?).ok()?;
+    let ciphertext = s.read_tag(0x04).ok()?.value;
+    s.expect_end().ok()?;
+    Some((algorithm, ciphertext))
+}
+
 fn is_encrypted_pkcs8(der: &[u8]) -> bool {
-    let shape = || -> Option<()> {
+    encrypted_pkcs8(der).is_some()
+}
+
+/// `Proc-Type: 4,ENCRYPTED`.
+fn has_encrypted_header(block: &PemBlock) -> bool {
+    block.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("Proc-Type")
+            && value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("ENCRYPTED"))
+    })
+}
+
+fn check_key_label(label: &str) -> Result<(), KeyError> {
+    match label {
+        "PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY" | "DSA PRIVATE KEY" => Ok(()),
+        other => Err(KeyError::Unreadable(format!(
+            "a {other} block isn't a private key"
+        ))),
+    }
+}
+
+/// Exactly one DER SEQUENCE, as every unencrypted key is.
+fn is_one_sequence(der: &[u8]) -> bool {
+    let mut r = DerReader::new(der);
+    r.read_tag(0x30).is_ok() && r.expect_end().is_ok()
+}
+
+/// A TLV built in a `Zeroizing` buffer sized up front, for key material.
+fn secret_tlv(tag: u8, parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    let header = asn1_core::encode::encode_length(len);
+    let mut out = Zeroizing::new(Vec::with_capacity(1 + header.len() + len));
+    out.push(tag);
+    out.extend_from_slice(&header);
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// PrivateKeyInfo v1 around a key: SEQUENCE { 0, algorithm, OCTET STRING }.
+fn wrap_pkcs8(algorithm: &AlgorithmId, private_key: &[u8]) -> Zeroizing<Vec<u8>> {
+    let octets = secret_tlv(0x04, &[private_key]);
+    secret_tlv(
+        0x30,
+        &[&der_write::uint(&[0]), &algorithm.to_der(), &octets],
+    )
+}
+
+/// An RFC 5915 ECPrivateKey (with a named curve) as PKCS#8.
+fn sec1_to_pkcs8(der: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    let sec1 = Sec1::read(der).ok_or_else(|| KeyError::Unsupported(ENCODE_FAILED.into()))?;
+    let curve = named_curve(sec1.curve.map(|t| t.value))?;
+    let algorithm = AlgorithmId {
+        oid: oids::EC_PUBLIC_KEY,
+        params: Some(der_write::oid(&curve)),
+    };
+    Ok(wrap_pkcs8(&algorithm, der))
+}
+
+/// OpenSSL's traditional DSA key as PKCS#8: the parameters move to the
+/// algorithm and the private key is the INTEGER x.
+fn dsa_to_pkcs8(der: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    let read = || {
         let mut r = DerReader::new(der);
         let seq = r.read_tag(0x30).ok()?;
-        r.expect_end().ok()?;
         let mut s = DerReader::sub(&seq);
-        read_algorithm(&s.read().ok()?).ok()?;
-        s.read_tag(0x04).ok()?;
-        s.expect_end().ok()
+        s.read_tag(0x02).ok()?;
+        let mut ints = Vec::with_capacity(5);
+        for _ in 0..5 {
+            ints.push(s.read_tag(0x02).ok()?);
+        }
+        Some(ints)
     };
-    shape().is_some()
+    let ints = read().ok_or_else(|| KeyError::Unsupported(ENCODE_FAILED.into()))?;
+    let algorithm = AlgorithmId {
+        oid: oids::DSA,
+        params: Some(der_write::seq(&[ints[0].raw, ints[1].raw, ints[2].raw])),
+    };
+    Ok(wrap_pkcs8(&algorithm, ints[4].raw))
 }
 
 /// The fields of an RFC 5915 ECPrivateKey this module needs.
@@ -883,6 +1031,208 @@ mod tests {
             KeyError::Encrypted.to_string(),
             "This key is encrypted. Enter its password to import it."
         );
+    }
+
+    const ENCRYPTED: [&str; 5] = [
+        "p256-enc-aes256.key",
+        "p256-enc-des3-sha1.key",
+        "p256-enc-scrypt.key",
+        "p256-enc-pbe-sha1-3des.key",
+        "rsa2048-dekinfo.key",
+    ];
+
+    fn load_with_password(name: &str, password: &str) -> Result<ParsedKey, KeyError> {
+        let blocks = pem::parse_blocks(&raw(name)).unwrap();
+        PrivateKey::from_pem_block_with_password(&blocks[0], password)
+    }
+
+    #[test]
+    fn decrypts_openssl_encrypted_keys() {
+        for name in ENCRYPTED {
+            let parsed =
+                load_with_password(name, "rusty-test").unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (public, format) = if name.starts_with("rsa") {
+                ("rsa2048.pub", KeyFormat::EncryptedPem)
+            } else {
+                ("p256.pub", KeyFormat::EncryptedPkcs8)
+            };
+            assert_eq!(parsed.format, format, "{name}");
+            assert_eq!(
+                parsed.key.spki().unwrap().der,
+                fixture(&format!("m3/{public}")),
+                "{name}"
+            );
+        }
+        // The DER of an EncryptedPrivateKeyInfo, without its PEM label.
+        let parsed =
+            PrivateKey::from_der_with_password(&pem_der("p256-enc-aes256.key"), "rusty-test")
+                .unwrap();
+        assert_eq!(parsed.format, KeyFormat::EncryptedPkcs8);
+        // An unencrypted key needs no password.
+        let plain = PrivateKey::from_der_with_password(&raw("p256.der"), "ignored").unwrap();
+        assert_eq!(plain.format, KeyFormat::Pkcs8);
+    }
+
+    #[test]
+    fn wrong_password_is_reported() {
+        for name in ENCRYPTED {
+            assert_eq!(
+                load_with_password(name, "nope").err(),
+                Some(KeyError::WrongPassword),
+                "{name}"
+            );
+        }
+    }
+
+    /// An EncryptedPrivateKeyInfo under PBES2 with these KDF parameters.
+    fn pbes2_info(kdf: &[u8]) -> Vec<u8> {
+        let o = |s| der_write::oid(&ObjectIdentifier::new_unwrap(s));
+        let aes = der_write::seq(&[
+            &o("2.16.840.1.101.3.4.1.42"),
+            &der_write::octet_string(&[0; 16]),
+        ]);
+        let alg = der_write::seq(&[&o("1.2.840.113549.1.5.13"), &der_write::seq(&[kdf, &aes])]);
+        der_write::seq(&[&alg, &der_write::octet_string(&[0; 32])])
+    }
+
+    fn pbkdf2_kdf(iterations: u64) -> Vec<u8> {
+        let o = |s| der_write::oid(&ObjectIdentifier::new_unwrap(s));
+        der_write::seq(&[
+            &o("1.2.840.113549.1.5.12"),
+            &der_write::seq(&[
+                &der_write::octet_string(&[1]),
+                &der_write::uint_u64(iterations),
+                &der_write::seq(&[&o("1.2.840.113549.2.9"), &der_write::null()]),
+            ]),
+        ])
+    }
+
+    fn scrypt_kdf(log_n: u32, r: u64, p: u64) -> Vec<u8> {
+        der_write::seq(&[
+            &der_write::oid(&ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11591.4.11")),
+            &der_write::seq(&[
+                &der_write::octet_string(&[1]),
+                &der_write::uint_u64(1 << log_n),
+                &der_write::uint_u64(r),
+                &der_write::uint_u64(p),
+            ]),
+        ])
+    }
+
+    /// The refusal comes before any derivation: a slow derivation would
+    /// blow the (generous) bound by hours.
+    fn refused_at_once(der: &[u8]) -> String {
+        let started = std::time::Instant::now();
+        let e = PrivateKey::from_der_with_password(der, "pw").unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        match e {
+            KeyError::Unsupported(m) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn refuses_excessive_iterations_before_work() {
+        assert_eq!(
+            refused_at_once(&pbes2_info(&pbkdf2_kdf(2_000_000_000))),
+            "This file asks for 2000000000 key-derivation rounds; Rusty ASN.1 stops at 10000000."
+        );
+        assert_eq!(
+            refused_at_once(&pbes2_info(&pbkdf2_kdf(1 << 31))),
+            "This file asks for 2147483648 key-derivation rounds; Rusty ASN.1 stops at 10000000."
+        );
+    }
+
+    #[test]
+    fn refuses_huge_scrypt() {
+        const MEMORY: &str =
+            "This file asks for more memory to derive its key than Rusty ASN.1 allows (256 MiB).";
+        assert_eq!(refused_at_once(&pbes2_info(&scrypt_kdf(30, 8, 1))), MEMORY);
+        // 128·r·N one step past 256 MiB, and p above 16.
+        assert_eq!(refused_at_once(&pbes2_info(&scrypt_kdf(19, 8, 1))), MEMORY);
+        assert_eq!(refused_at_once(&pbes2_info(&scrypt_kdf(10, 8, 17))), MEMORY);
+    }
+
+    #[test]
+    fn encrypted_export_round_trip() {
+        let key = PrivateKey::generate(KeyAlgorithm::P256).unwrap();
+        let der = key.to_encrypted_pkcs8_der("pw").unwrap();
+        let back = PrivateKey::from_der_with_password(&der, "pw").unwrap();
+        assert_eq!(back.format, KeyFormat::EncryptedPkcs8);
+        assert_eq!(back.key.spki(), key.spki());
+
+        let mut r = DerReader::new(&der);
+        let mut info = DerReader::sub(&r.read_tag(0x30).unwrap());
+        let alg = read_algorithm(&info.read().unwrap()).unwrap();
+        assert_eq!(alg.oid.to_string(), "1.2.840.113549.1.5.13");
+        let params = pkcs5::pbes2::Parameters::from_der(&alg.params.unwrap()).unwrap();
+        assert_eq!(params.kdf.pbkdf2().unwrap().iteration_count, 600_000);
+        assert_eq!(
+            params.kdf.pbkdf2().unwrap().prf,
+            pkcs5::pbes2::Pbkdf2Prf::HmacWithSha256
+        );
+        assert!(matches!(
+            params.encryption,
+            pkcs5::pbes2::EncryptionScheme::Aes256Cbc { .. }
+        ));
+    }
+
+    #[test]
+    fn verify_only_keys_export_encrypted() {
+        // SEC1 and traditional DSA keys are wrapped in PKCS#8 first.
+        let bp = load("brainpool256-sec1.key").unwrap().key;
+        let der = bp.to_encrypted_pkcs8_der_with("pw", 1000).unwrap();
+        let back = PrivateKey::from_der_with_password(&der, "pw").unwrap();
+        assert_eq!(back.key.describe(), "EC brainpoolP256r1");
+        assert_eq!(back.key.spki(), bp.spki());
+
+        let dsa8 = load("dsa2048.key").unwrap().key;
+        let der = dsa8.to_encrypted_pkcs8_der_with("pw", 1000).unwrap();
+        let back = PrivateKey::from_der_with_password(&der, "pw").unwrap();
+        assert_eq!(*back.key.to_pkcs8_der().unwrap(), pem_der("dsa2048.key"));
+
+        let mut p = vec![0xC5u8; 256];
+        p[255] = 0x01;
+        let ints = [
+            der_write::uint(&[0]),
+            der_write::uint(&p),
+            der_write::uint(&[0x9B; 32]),
+            der_write::uint(&[0x47; 256]),
+            der_write::uint(&[0x31; 256]),
+            der_write::uint(&[0x2A; 32]),
+        ];
+        let parts: Vec<&[u8]> = ints.iter().map(Vec::as_slice).collect();
+        let traditional = PrivateKey::from_der(&der_write::seq(&parts)).unwrap().key;
+        let der = traditional.to_encrypted_pkcs8_der_with("pw", 1000).unwrap();
+        let back = PrivateKey::from_der_with_password(&der, "pw").unwrap();
+        assert_eq!(back.format, KeyFormat::EncryptedPkcs8);
+        assert_eq!(back.key.describe(), "DSA");
+        let expected = der_write::seq(&[
+            &der_write::uint(&[0]),
+            &der_write::seq(&[
+                &der_write::oid(&oids::DSA),
+                &der_write::seq(&[&ints[1], &ints[2], &ints[3]]),
+            ]),
+            &der_write::octet_string(&ints[5]),
+        ]);
+        assert_eq!(*back.key.to_pkcs8_der().unwrap(), expected);
+    }
+
+    #[test]
+    fn encrypted_pem_needs_its_headers() {
+        let mut block = pem::parse_blocks(&raw("rsa2048-dekinfo.key"))
+            .unwrap()
+            .remove(0);
+        block.headers.retain(|(name, _)| name != "DEK-Info");
+        assert!(matches!(
+            PrivateKey::from_pem_block_with_password(&block, "rusty-test"),
+            Err(KeyError::Unreadable(_))
+        ));
+        block.label = "CERTIFICATE".into();
+        assert!(matches!(
+            PrivateKey::from_pem_block_with_password(&block, "rusty-test"),
+            Err(KeyError::Unreadable(_))
+        ));
     }
 
     #[test]

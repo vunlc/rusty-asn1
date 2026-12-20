@@ -3406,24 +3406,30 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "pki-core"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "asn1-core",
  "base64ct",
  "bp256",
  "bp384",
+ "cbc",
  "chrono",
  "const-oid",
  "crypto-bigint",
  "der",
+ "des",
  "dsa",
  "ecdsa",
  "ed25519-dalek",
  "getrandom",
  "hex",
  "k256",
+ "md-5",
  "p256",
  "p384",
  "p521",
+ "pkcs5",
  "pkcs8",
+ "rc2",
  "rsa",
  "rustls-native-certs",
  "serde",
@@ -3689,6 +3695,15 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "rc2"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceda21af1ae61033b63175653a1af86cae399d79cd03ca80ba347eb3a6c4a7fe"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]

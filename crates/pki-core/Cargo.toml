@@ -36,6 +36,12 @@ serde_json.workspace = true
 getrandom.workspace = true
 pkcs8.workspace = true
 zeroize.workspace = true
+pkcs5.workspace = true
+aes.workspace = true
+cbc.workspace = true
+des.workspace = true
+rc2.workspace = true
+md-5.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
