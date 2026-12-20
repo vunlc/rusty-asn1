@@ -1,4 +1,4 @@
-//! User settings: theme, view toggles and the recent-files list.
+//! User settings: theme, view toggles, the recent-files list and the workspaces.
 
 use crate::theme::ThemePref;
 use asn1_core::value::ViewOptions;
@@ -52,6 +52,27 @@ pub struct Settings {
     pub view: ViewToggles,
     pub recent: Vec<PathBuf>,
     pub validate: ValidatePrefs,
+    pub workspaces: WorkspacePrefs,
+}
+
+/// The workspaces the switcher offers, and whether the private-key notice was read.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct WorkspacePrefs {
+    /// Most recent first, at most ten.
+    pub recent: Vec<PathBuf>,
+    /// Reopened at start-up when its folder is still there.
+    pub last: Option<PathBuf>,
+    pub key_notice_seen: bool,
+}
+
+impl WorkspacePrefs {
+    /// Newest first, no duplicates, at most ten entries.
+    pub fn push_recent(&mut self, p: PathBuf) {
+        self.recent.retain(|r| *r != p);
+        self.recent.insert(0, p);
+        self.recent.truncate(MAX_RECENT);
+    }
 }
 
 /// Where the Validate screen takes its trust anchors from.
@@ -133,6 +154,28 @@ mod tests {
         assert_eq!(old.validate, ValidatePrefs::default());
         assert_eq!(old.validate.trust, TrustPref::OsRoots);
         assert_eq!(old.recent, vec![PathBuf::from("/x")]);
+    }
+
+    #[test]
+    fn workspace_prefs_roundtrip_and_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        for i in 0..12 {
+            s.workspaces.push_recent(format!("/w{i}").into());
+        }
+        s.workspaces.push_recent("/w3".into());
+        s.workspaces.last = Some("/w3".into());
+        s.workspaces.key_notice_seen = true;
+        assert_eq!(s.workspaces.recent.len(), 10);
+        assert_eq!(s.workspaces.recent[0], PathBuf::from("/w3"));
+        s.save(d.path()).unwrap();
+        assert_eq!(Settings::load(d.path()).workspaces, s.workspaces);
+        // A settings file from before M3 has no such field.
+        std::fs::write(d.path().join("settings.json"), r#"{"recent":["/x"]}"#).unwrap();
+        assert_eq!(
+            Settings::load(d.path()).workspaces,
+            WorkspacePrefs::default()
+        );
     }
 
     #[test]

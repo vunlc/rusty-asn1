@@ -154,8 +154,7 @@ pub fn show_document(
     ui: &mut egui::Ui,
     tab: &mut crate::workbench::DocTab,
     extracted: &Extracted,
-    now: chrono::DateTime<chrono::Utc>,
-    oids: &asn1_core::oid::OidRegistry,
+    ctx: &detail::DetailCtx,
 ) -> Vec<detail::DetailAction> {
     if !extracted.problems.is_empty() {
         let lines = problem_lines(&tab.name, &extracted.problems);
@@ -167,7 +166,7 @@ pub fn show_document(
     }
     if extracted.items.is_empty() {
         if extracted.pkcs12 {
-            detail::show_pkcs12(ui);
+            return detail::show_pkcs12(ui, ctx);
         }
         return Vec::new();
     }
@@ -207,7 +206,7 @@ pub fn show_document(
     let mut actions = Vec::new();
     egui::CentralPanel::default().show(ui, |ui| {
         let item = &extracted.items[tab.pki_selected.min(extracted.items.len() - 1)];
-        actions = detail::show_item(ui, item, tab.pki_selected, now, oids);
+        actions = detail::show_item(ui, item, tab.pki_selected, ctx);
     });
     actions
 }
@@ -228,13 +227,24 @@ pub fn handle_action(app: &mut RustyApp, tab_uid: u64, action: detail::DetailAct
                 Err(e) => app.toast(e),
             }
         }
+        detail::DetailAction::ImportIntoWorkspace => {
+            let tab = app.tabs.iter().find(|t| t.uid == tab_uid);
+            if let Some((name, bytes)) =
+                tab.and_then(|t| Some((t.name.clone(), t.doc.as_ref()?.bytes().to_vec())))
+            {
+                crate::workspace::transfer::import_bytes(app, name, bytes);
+            }
+        }
     }
 }
 
 /// The status-bar text on the Certificates and Validate screens; the screens fill it in.
 pub fn status_text(app: &mut RustyApp) -> Option<String> {
     match app.screen {
-        crate::app::Screen::Certificates => Some(cert_list::status_text(app)),
+        // With a workspace open, the workspace's text, as on the other workspace screens.
+        crate::app::Screen::Certificates => {
+            crate::workspace::status_text(app).or_else(|| Some(cert_list::status_text(app)))
+        }
         crate::app::Screen::Validate => validate_view::status_text(app),
         _ => None,
     }

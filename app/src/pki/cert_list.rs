@@ -380,8 +380,8 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
         egui::CentralPanel::default().show(ui, |ui| {
             let tab_index = app.tabs.iter().position(|t| t.uid == sel.tab_uid);
             if let Some(extracted) = tab_index.and_then(|i| super::extracted(app, i)) {
-                actions =
-                    detail::show_item(ui, &extracted.items[sel.item], sel.item, now, &app.oids);
+                let ctx = detail::DetailCtx::new(now, &app.oids);
+                actions = detail::show_item(ui, &extracted.items[sel.item], sel.item, &ctx);
             }
         });
     }

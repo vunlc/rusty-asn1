@@ -28,7 +28,7 @@ fn sidebar_has_certificates_and_validate() {
     h.get_by_label("Validate").click();
     h.run();
     assert_eq!(h.state().screen, Screen::Validate);
-    assert!(h.query_by_label("Keys").is_none() && h.query_by_label("Templates").is_none());
+    assert!(h.query_by_label("Keys").is_some() && h.query_by_label("Templates").is_some());
 }
 
 #[test]

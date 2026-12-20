@@ -5,14 +5,21 @@ use crate::theme::ThemePref;
 use crate::workbench::TabView;
 use crate::workbench::tree_view::{self, ViewCtx};
 use crate::workbench::{actions, details, hex_view, input_panel, open};
-use crate::{fonts, icons};
+use crate::{fonts, icons, workspace};
 use egui::{Align, Atom, Button, Image, Layout, RichText, Sense, Ui, vec2};
 
 const SIDEBAR_WIDTH: f32 = 200.0;
 
 pub fn show(app: &mut RustyApp, ui: &mut Ui) {
-    open::handle_dropped(app, ui.ctx());
-    crate::commands::handle_shortcuts(app, ui.ctx());
+    let ctx = ui.ctx().clone();
+    if workspace::is_workspace_screen(app.screen) {
+        workspace::transfer::import_dropped(app, &ctx);
+    } else {
+        open::handle_dropped(app, &ctx);
+    }
+    workspace::check_focus(app, &ctx);
+    workspace::drain_notices(app);
+    crate::commands::handle_shortcuts(app, &ctx);
     crate::tools::sync_input(app);
     crate::pki::validate_view::poll(app);
     sidebar(app, ui);
@@ -20,20 +27,27 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
     if app.screen == Screen::Workbench {
         egui::Panel::top("tab_bar").show(ui, |ui| tab_bar(app, ui));
     }
+    app.ws.screen_rect = Some(ui.available_rect_before_wrap());
     egui::CentralPanel::default().show(ui, |ui| match app.screen {
         Screen::Workbench => match app.active {
             None => empty_state(app, ui),
             Some(i) => document(app, ui, i),
         },
+        Screen::Keys => workspace::keys_view::show(ui, app),
+        Screen::Requests => workspace::requests_view::show(ui, app),
+        Screen::Crls => workspace::crls_view::show(ui, app),
+        Screen::Templates => workspace::templates_view::show(ui, app),
         Screen::Certificates => crate::pki::cert_list::show(ui, app),
         Screen::Validate => crate::pki::validate_view::show(ui, app),
         Screen::Tool(kind) => crate::tools::show_tool(ui, app, kind),
         Screen::Settings => crate::settings_view::show(app, ui),
         Screen::About => crate::about::show(ui),
     });
-    actions::show_dialogs(app, ui.ctx());
-    crate::commands::show_palette(app, ui.ctx());
-    toasts(app, ui.ctx());
+    workspace::new_item::show(&ctx, app);
+    workspace::transfer::show_dialogs(&ctx, app);
+    actions::show_dialogs(app, &ctx);
+    crate::commands::show_palette(app, &ctx);
+    toasts(app, &ctx);
 }
 
 /// Stack the toasts at the bottom right and drop each after a few seconds.
@@ -98,10 +112,16 @@ fn sidebar(app: &mut RustyApp, ui: &mut Ui) {
                 strong_text(ui, "Rusty ASN.1", 16.0);
             });
             ui.add_space(12.0);
+            workspace::switcher(ui, app);
+            ui.add_space(8.0);
 
             let items = [
                 ("nav-workbench", "Workbench", Screen::Workbench),
+                ("nav-keys", "Keys", Screen::Keys),
                 ("nav-certificates", "Certificates", Screen::Certificates),
+                ("nav-requests", "Requests", Screen::Requests),
+                ("nav-crls", "CRLs", Screen::Crls),
+                ("nav-templates", "Templates", Screen::Templates),
                 ("nav-validate", "Validate", Screen::Validate),
                 ("nav-tools", "Tools", Screen::Tool(ToolKind::Dump)),
                 ("settings", "Settings", Screen::Settings),
@@ -208,6 +228,7 @@ fn status_bar(app: &mut RustyApp, ui: &mut Ui) {
         Some(tab) if app.screen == Screen::Workbench && tab.doc.is_some() => {
             Some(hex_view::status_text(tab))
         }
+        _ if workspace::is_workspace_screen(app.screen) => workspace::status_text(app),
         _ => crate::pki::status_text(app),
     };
     match text {
@@ -323,7 +344,11 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
         TabView::Pki => {
             let uid = tab.uid;
             if let Some(extracted) = &extracted {
-                pki_actions = crate::pki::show_document(ui, tab, extracted, now, &app.oids)
+                let ctx = crate::pki::detail::DetailCtx {
+                    workspace: app.ws.open.as_ref(),
+                    ..crate::pki::detail::DetailCtx::new(now, &app.oids)
+                };
+                pki_actions = crate::pki::show_document(ui, tab, extracted, &ctx)
                     .into_iter()
                     .map(|a| (uid, a))
                     .collect();

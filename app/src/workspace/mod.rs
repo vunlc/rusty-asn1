@@ -1,0 +1,447 @@
+//! Workspaces in the app: the open workspace, the switcher, opening and creating, rescans when the window
+//! gets the focus back, the private-key notice, the empty state and the status-bar text. The screens live
+//! in the submodules.
+//!
+//! Data read from the workspace (item names, file names, paths) is raw in pki-core and escaped here, once;
+//! messages from pki-core (errors, notices) are display-ready and shown as they are (ruling ESC).
+
+pub mod crls_view;
+pub mod forms;
+pub mod keys_view;
+pub mod new_item;
+pub mod requests_view;
+pub mod templates_view;
+pub mod transfer;
+
+use crate::app::{RustyApp, Screen};
+use crate::pki::{Job, spawn};
+use crate::{fonts, icons};
+use egui::containers::menu::{MenuButton, MenuConfig};
+use egui::text::LayoutJob;
+use egui::{Align, Atom, Button, FontSelection, Image, RichText, Ui, vec2};
+use pki_core::escape_text;
+use pki_core::privkey::{KeyAlgorithm, KeyError, PrivateKey};
+use pki_core::workspace::Workspace;
+use pki_core::workspace::meta::META_FILE;
+use std::path::{Path, PathBuf};
+
+/// At most this many notices are toasted; the rest are counted.
+const MAX_NOTICES: usize = 3;
+
+pub const KEY_NOTICE: &str = "Private keys are stored unencrypted, with file permissions 0600.";
+
+/// The open workspace and what its screens remember between frames.
+#[derive(Default)]
+pub struct WsState {
+    pub open: Option<Workspace>,
+    pub keys: keys_view::KeysState,
+    pub new_item: Option<new_item::NewItemState>,
+    pub requests: requests_view::RequestsState,
+    pub crls: crls_view::CrlsState,
+    pub templates: templates_view::TemplatesState,
+    pub transfer: transfer::TransferState,
+    /// Whether the window had the focus last frame, so a rescan runs when it comes back.
+    pub was_focused: Option<bool>,
+    /// Where the screens are drawn this frame (right of the sidebar, above the status bar), for the side
+    /// panels drawn over them (`side_panel`).
+    pub screen_rect: Option<egui::Rect>,
+}
+
+/// The screens that show the workspace and nothing else.
+pub fn is_workspace_screen(screen: Screen) -> bool {
+    matches!(
+        screen,
+        Screen::Keys | Screen::Requests | Screen::Crls | Screen::Templates
+    )
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// Open the workspace in `dir`, making the folder one when it isn't yet (its files are left as they are).
+/// Notices are toasted, and the workspace becomes the most recent and the one reopened at start-up.
+pub fn open_at(app: &mut RustyApp, dir: &Path) -> bool {
+    open_inner(app, dir, true)
+}
+
+/// Make a new workspace in `dir`, which must be missing or empty.
+pub fn create_at(app: &mut RustyApp, dir: &Path) -> bool {
+    let non_empty = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
+    if non_empty {
+        app.toast(format!(
+            "{} isn't empty. Choose a new folder, or use Open workspace…",
+            escape_text(&dir.display().to_string())
+        ));
+        return false;
+    }
+    open_inner(app, dir, false)
+}
+
+fn open_inner(app: &mut RustyApp, dir: &Path, announce_made: bool) -> bool {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let made = !dir.join(META_FILE).is_file();
+    match Workspace::open(&dir) {
+        Ok((ws, notices)) => {
+            let name = ws.name();
+            set_open(app, Some(ws));
+            if made && announce_made {
+                app.toast(format!("{} is now a workspace.", escape_text(&name)));
+            }
+            toast_notices(app, &notices);
+            app.settings.workspaces.push_recent(dir.clone());
+            app.settings.workspaces.last = Some(dir);
+            app.save_settings();
+            true
+        }
+        Err(e) => {
+            app.toast(e.to_string());
+            false
+        }
+    }
+}
+
+/// Replace the open workspace; what the screens remember about the old one is dropped.
+fn set_open(app: &mut RustyApp, ws: Option<Workspace>) {
+    let was_focused = app.ws.was_focused;
+    let screen_rect = app.ws.screen_rect;
+    app.ws = WsState {
+        open: ws,
+        was_focused,
+        screen_rect,
+        ..Default::default()
+    };
+}
+
+/// Close the workspace; it isn't reopened at the next start-up.
+pub fn close(app: &mut RustyApp) {
+    set_open(app, None);
+    app.settings.workspaces.last = None;
+    app.save_settings();
+}
+
+/// Read the folder again and toast what changed.
+pub fn rescan(app: &mut RustyApp) {
+    let Some(ws) = app.ws.open.as_mut() else {
+        return;
+    };
+    let notices = ws.rescan();
+    toast_notices(app, &notices);
+}
+
+/// Toast notices from pki-core, at most a few. Messages from pki-core are display-ready (it escapes the
+/// parts taken from files), so they are shown as they are (ruling ESC).
+pub fn toast_notices(app: &mut RustyApp, notices: &[String]) {
+    for notice in notices.iter().take(MAX_NOTICES) {
+        app.toast(notice.clone());
+    }
+    let more = notices.len().saturating_sub(MAX_NOTICES);
+    if more > 0 {
+        app.toast(format!("…and {more} more."));
+    }
+}
+
+/// Rescan when the window gets the focus back: the folder may have been changed outside the app.
+pub fn check_focus(app: &mut RustyApp, ctx: &egui::Context) {
+    let Some(focused) = ctx.input(|i| i.viewport().focused) else {
+        return;
+    };
+    let regained = app.ws.was_focused == Some(false) && focused;
+    app.ws.was_focused = Some(focused);
+    if regained {
+        rescan(app);
+    }
+}
+
+/// Toast the notices the workspace kept from operations that return only an id or nothing (adding keys,
+/// issuing, renewing, CRLs, deletions, templates). Called after each such operation and once a frame, so
+/// none piles up unseen.
+pub fn drain_notices(app: &mut RustyApp) {
+    let Some(ws) = app.ws.open.as_mut() else {
+        return;
+    };
+    let notices = ws.take_notices();
+    if !notices.is_empty() {
+        toast_notices(app, &notices);
+    }
+}
+
+/// Generate a key on a job (RSA 4096 takes seconds), for the New key and New certificate panels.
+pub fn spawn_key_generation(
+    app: &RustyApp,
+    alg: KeyAlgorithm,
+) -> Job<Result<PrivateKey, KeyError>> {
+    spawn(&app.pki.jobs, &app.ctx, move || PrivateKey::generate(alg))
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// `path`, with the home folder shown as `~`, escaped.
+pub fn shown_path(path: &Path) -> String {
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let text = match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    };
+    escape_text(&text)
+}
+
+/// The status-bar text of the workspace screens: where it is and what it holds.
+pub fn status_text(app: &RustyApp) -> Option<String> {
+    let ws = app.ws.open.as_ref()?;
+    Some(format!(
+        "{} · {} · {} · {} · {}",
+        shown_path(&ws.root),
+        count(ws.keys.len(), "key", "keys"),
+        count(ws.certs.len(), "certificate", "certificates"),
+        count(ws.requests.len(), "request", "requests"),
+        count(ws.crls.len(), "CRL", "CRLs"),
+    ))
+}
+
+/// What the switcher and the empty state let the user choose.
+enum Choice {
+    Recent(PathBuf),
+    New,
+    Open,
+    Close,
+}
+
+/// The workspace switcher at the top of the sidebar: the open workspace's name, and a menu with the recent
+/// workspaces, New, Open and Close.
+pub fn switcher(ui: &mut Ui, app: &mut RustyApp) {
+    let name = app
+        .ws
+        .open
+        .as_ref()
+        .map_or_else(|| "None".to_owned(), |ws| escape_text(&ws.name()));
+    let mut job = LayoutJob::default();
+    let weak = ui.visuals().weak_text_color();
+    let strong = ui.visuals().strong_text_color();
+    RichText::new("Workspace\n")
+        .size(11.0)
+        .color(weak)
+        .append_to(&mut job, ui.style(), FontSelection::Default, Align::Min);
+    RichText::new(name)
+        .font(egui::FontId::new(14.0, fonts::semibold()))
+        .color(strong)
+        .append_to(&mut job, ui.style(), FontSelection::Default, Align::Min);
+    let chevron =
+        Image::new(icons::ui(ui.ctx(), "chevron-down")).fit_to_exact_size(vec2(14.0, 14.0));
+    let button = Button::new((job, Atom::grow(), chevron))
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .min_size(vec2(ui.available_width(), 44.0));
+    let has_open = app.ws.open.is_some();
+    let recent = app.settings.workspaces.recent.clone();
+    let mut chosen = None;
+    MenuButton::from_button(button)
+        .config(MenuConfig::new())
+        .ui(ui, |ui| {
+            ui.set_min_width(220.0);
+            chosen = recent_buttons(ui, &recent);
+            if !recent.is_empty() {
+                ui.separator();
+            }
+            if ui.button("New workspace…").clicked() {
+                chosen = Some(Choice::New);
+            }
+            if ui.button("Open workspace…").clicked() {
+                chosen = Some(Choice::Open);
+            }
+            if has_open && ui.button("Close workspace").clicked() {
+                chosen = Some(Choice::Close);
+            }
+        });
+    if let Some(choice) = chosen {
+        run_choice(app, choice);
+    }
+}
+
+/// One button per recent workspace: the folder name, the full path as tooltip.
+fn recent_buttons(ui: &mut Ui, recent: &[PathBuf]) -> Option<Choice> {
+    let mut chosen = None;
+    for path in recent {
+        let button = Button::new(escape_text(&folder_name(path))).frame(false);
+        if ui
+            .add(button)
+            .on_hover_text(escape_text(&path.display().to_string()))
+            .clicked()
+        {
+            chosen = Some(Choice::Recent(path.clone()));
+        }
+    }
+    chosen
+}
+
+fn run_choice(app: &mut RustyApp, choice: Choice) {
+    match choice {
+        Choice::Recent(path) => open_recent(app, &path),
+        Choice::New => new_dialog(app),
+        Choice::Open => open_dialog(app),
+        Choice::Close => close(app),
+    }
+}
+
+/// Open a recent workspace; a folder that has gone is removed from the list.
+fn open_recent(app: &mut RustyApp, path: &Path) {
+    if path.is_dir() {
+        open_at(app, path);
+        return;
+    }
+    app.toast(format!(
+        "{} is no longer there and was removed from the list.",
+        escape_text(&path.display().to_string())
+    ));
+    let prefs = &mut app.settings.workspaces;
+    prefs.recent.retain(|p| p != path);
+    if prefs.last.as_deref() == Some(path) {
+        prefs.last = None;
+    }
+    app.save_settings();
+}
+
+/// Ask for a new folder with the system dialog and make it a workspace.
+pub fn new_dialog(app: &mut RustyApp) {
+    let picked = rfd::FileDialog::new()
+        .set_title("New workspace")
+        .set_file_name("workspace")
+        .save_file();
+    if let Some(path) = picked {
+        create_at(app, &path);
+    }
+}
+
+/// Ask for a folder with the system dialog and open it as a workspace.
+pub fn open_dialog(app: &mut RustyApp) {
+    let picked = rfd::FileDialog::new()
+        .set_title("Open workspace")
+        .pick_folder();
+    if let Some(path) = picked {
+        open_at(app, &path);
+    }
+}
+
+/// A screen's title.
+pub fn heading(ui: &mut Ui, title: &str) {
+    crate::shell::heading(ui, title);
+}
+
+/// What the workspace screens show while no workspace is open.
+pub fn empty_state(ui: &mut Ui, app: &mut RustyApp) {
+    let ctx = ui.ctx().clone();
+    let recent = app.settings.workspaces.recent.clone();
+    let mut chosen = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.5 - 170.0).max(0.0));
+        ui.add(
+            Image::new(icons::illustration(&ctx, "empty-workspace"))
+                .fit_to_exact_size(vec2(240.0, 160.0)),
+        );
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("No workspace open").font(egui::FontId::new(20.0, fonts::semibold())),
+        );
+        ui.label(
+            "A workspace is a folder that holds your keys, certificates, requests, CRLs and \
+             templates as files.",
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let width = 2.0 * 150.0 + ui.spacing().item_spacing.x;
+            ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+            let size = vec2(150.0, 30.0);
+            if ui.add_sized(size, Button::new("New workspace…")).clicked() {
+                chosen = Some(Choice::New);
+            }
+            if ui.add_sized(size, Button::new("Open workspace…")).clicked() {
+                chosen = Some(Choice::Open);
+            }
+        });
+        if !recent.is_empty() {
+            ui.add_space(20.0);
+            ui.label(RichText::new("Recent").strong());
+            if let Some(choice) = recent_buttons(ui, &recent) {
+                chosen = Some(choice);
+            }
+        }
+    });
+    if let Some(choice) = chosen {
+        run_choice(app, choice);
+    }
+}
+
+/// The one-time notice that private keys are stored unencrypted, until `Got it` is clicked.
+pub fn key_notice(ui: &mut Ui, app: &mut RustyApp) {
+    if app.settings.workspaces.key_notice_seen {
+        return;
+    }
+    let steel = crate::theme::Palette::PATINA.steel;
+    let mut seen = false;
+    egui::Frame::new()
+        .fill(steel.gamma_multiply(0.08))
+        .stroke(egui::Stroke::new(1.0, steel.gamma_multiply(0.4)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(
+                    Image::new(icons::ui_colored("info", steel))
+                        .fit_to_exact_size(vec2(18.0, 18.0)),
+                );
+                ui.label(KEY_NOTICE);
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Got it").clicked() {
+                        seen = true;
+                    }
+                });
+            });
+        });
+    if seen {
+        app.settings.workspaces.key_notice_seen = true;
+        app.save_settings();
+    }
+}
+
+/// A panel at the right edge of the screen area, drawn over the screen: the Export panel, and the New
+/// certificate panel (Task 12). `width` is in points.
+pub fn side_panel(
+    ctx: &egui::Context,
+    app: &RustyApp,
+    id: &str,
+    width: f32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let screen = app.ws.screen_rect.unwrap_or_else(|| ctx.content_rect());
+    let rect = egui::Rect::from_min_max(
+        egui::pos2((screen.right() - width).max(screen.left()), screen.top()),
+        screen.right_bottom(),
+    );
+    egui::Area::new(egui::Id::NULL.with(("side_panel", id)))
+        .fixed_pos(rect.min)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            egui::Frame::side_top_panel(ui.style())
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(rect.width() - 32.0);
+                    ui.set_min_height(rect.height() - 32.0);
+                    ui.set_max_height(rect.height() - 32.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, add_contents);
+                });
+        });
+}
