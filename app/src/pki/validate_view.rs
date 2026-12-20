@@ -310,23 +310,27 @@ fn build_anchors(app: &mut RustyApp) -> Result<TrustAnchors, Missing> {
             .flat_map(|r| r.iter().cloned())
             .collect::<Vec<_>>()
     };
-    let (mut label, mut certs) = match prefs.trust {
-        TrustPref::OsRoots => ("OS trust store".to_string(), os()),
+    // The OS store's roots anchor TLS only (ruling F-c); roots the user chose are trusted for
+    // every purpose.
+    let (mut label, os_certs, mut chosen) = match prefs.trust {
+        TrustPref::OsRoots => ("OS trust store".to_string(), os(), Vec::new()),
         TrustPref::AnchorFile => (
             file_label,
+            Vec::new(),
             anchor_file_certs(app).map_err(Missing::Message)?,
         ),
-        TrustPref::Both => {
-            let mut all = os();
-            all.extend(anchor_file_certs(app).map_err(Missing::Message)?);
-            (format!("OS trust store and {file_label}"), all)
-        }
+        TrustPref::Both => (
+            format!("OS trust store and {file_label}"),
+            os(),
+            anchor_file_certs(app).map_err(Missing::Message)?,
+        ),
     };
     if !app.pki.validate.session_anchors.is_empty() {
-        certs.extend(app.pki.validate.session_anchors.iter().cloned());
+        chosen.extend(app.pki.validate.session_anchors.iter().cloned());
         label.push_str(" and certificates you trusted for this session");
     }
-    Ok(TrustAnchors::new(label, certs))
+    let os_anchors = TrustAnchors::new_tls_only(String::new(), os_certs);
+    Ok(os_anchors.merge(TrustAnchors::new(String::new(), chosen), label))
 }
 
 /// Everything a validation needs, owned, so it can move to a background thread.
@@ -1155,6 +1159,37 @@ mod tests {
             "2026-12-19 10:42:00 UTC"
         );
         assert_eq!(parse_at("19/12/2026").unwrap_err(), AT_ERROR);
+    }
+
+    #[test]
+    fn os_roots_are_anchors_for_tls_only() {
+        // Ruling F-c: the OS trust store lists roots trusted for websites.
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RustyApp::new_for_test(&egui::Context::default(), dir.path().join("config"));
+        let root = certs("root.pem").remove(0);
+        let other = certs("other-root.pem").remove(0);
+        app.pki.validate.os_roots = Some(Ok(Arc::new(vec![root.clone(), other.clone()])));
+        let anchors = |app: &mut RustyApp| match build_anchors(app) {
+            Ok(a) => a,
+            Err(_) => panic!("no anchors"),
+        };
+        app.settings.validate.trust = TrustPref::OsRoots;
+        let a = anchors(&mut app);
+        assert!(a.is_tls_only(&root) && a.is_tls_only(&other));
+        // Roots the user chose, in a file or for this session, are trusted
+        // for every purpose.
+        let file = dir.path().join("anchors.pem");
+        std::fs::write(&file, fixture_bytes("root.pem")).unwrap();
+        app.settings.validate.trust = TrustPref::Both;
+        app.settings.validate.anchor_file = Some(file);
+        let a = anchors(&mut app);
+        assert!(!a.is_tls_only(&root) && a.is_tls_only(&other));
+        assert_eq!(a.label(), "OS trust store and anchors.pem");
+        app.pki.validate.session_anchors.push(other.clone());
+        let a = anchors(&mut app);
+        assert!(!a.is_tls_only(&root) && !a.is_tls_only(&other));
+        app.settings.validate.trust = TrustPref::AnchorFile;
+        assert!(!anchors(&mut app).is_tls_only(&root));
     }
 
     #[test]

@@ -708,6 +708,50 @@ mod tests {
     }
 
     #[test]
+    fn os_roots_anchor_only_tls_and_any_purpose() {
+        // Ruling F-c. sig-p256.pem has no key usage or extended key usage,
+        // so as its own anchor it passes every target check for every
+        // purpose; only where the anchor came from decides.
+        let target = cert("sig-p256.pem");
+        let run = |anchors: &TrustAnchors, purpose| {
+            let pool = CertPool::new("bundle.pem", Vec::new());
+            validate(&input_with(target.clone(), anchors, &pool, purpose))
+        };
+        let os = TrustAnchors::new_tls_only("OS trust store", vec![target.clone()]);
+        let file = TrustAnchors::new("anchors.pem", vec![target.clone()]);
+        for purpose in [Purpose::TlsServer, Purpose::TlsClient, Purpose::Any] {
+            let r = run(&os, purpose);
+            assert_eq!(
+                status(&r, 0, CheckKind::TrustAnchor),
+                Status::Pass,
+                "{purpose:?}"
+            );
+        }
+        for (purpose, what) in [
+            (Purpose::CodeSigning, "code signing"),
+            (Purpose::Email, "email"),
+        ] {
+            let r = run(&os, purpose);
+            assert_eq!(r.verdict, Verdict::Unsupported, "{purpose:?}");
+            assert_eq!(status(&r, 0, CheckKind::TrustAnchor), Status::Unsupported);
+            assert_eq!(
+                expl(&r, 0, CheckKind::TrustAnchor),
+                format!(
+                    "sig p256 comes from the system trust store, which lists roots trusted for websites. To check {what} certificates, choose a trust anchor file."
+                )
+            );
+            assert_eq!(run(&file, purpose).verdict, Verdict::Valid, "{purpose:?}");
+        }
+        // Below an OS root too.
+        let s = Setup::new(&[], &["int.pem"]);
+        let os = TrustAnchors::new_tls_only("OS trust store", vec![cert("root.pem")]);
+        let mut input = s.input(cert("leaf.pem"), Purpose::CodeSigning, t("2026-06-01"));
+        input.anchors = &os;
+        let r = validate(&input);
+        assert_eq!(status(&r, 2, CheckKind::TrustAnchor), Status::Unsupported);
+    }
+
+    #[test]
     fn good_chain_is_valid_for_tls_server() {
         let r = run(
             "leaf.pem",

@@ -208,18 +208,7 @@ pub(crate) fn validate_path_at(
     reports.reverse();
 
     if let Some(a) = anchor {
-        let mut checks = vec![
-            validity_check(a, input.time),
-            Check::new(
-                CheckKind::TrustAnchor,
-                Status::Pass,
-                format!(
-                    "{} is one of your trust anchors ({}).",
-                    a.display_name(),
-                    sanitize_text(&anchors_label)
-                ),
-            ),
-        ];
+        let mut checks = vec![validity_check(a, input.time), trust_anchor_check(a, input)];
         if anchor_nc_unreadable && n > 0 {
             checks.push(Check::new(
                 CheckKind::NameConstraints,
@@ -257,6 +246,36 @@ pub(crate) fn validate_path_at(
     result.verdict = Verdict::of(&reports);
     result.certs = reports;
     result
+}
+
+/// Whether the anchor may vouch for the purpose. The OS trust store lists
+/// roots trusted for websites, so its roots anchor only TLS and any-purpose
+/// validation (ruling F-c); for other purposes that can't be checked.
+fn trust_anchor_check(a: &Certificate, input: &ValidationInput) -> Check {
+    let tls = matches!(
+        input.purpose,
+        Purpose::TlsServer | Purpose::TlsClient | Purpose::Any
+    );
+    if !tls && input.anchors.is_tls_only(a) {
+        return Check::new(
+            CheckKind::TrustAnchor,
+            Status::Unsupported,
+            format!(
+                "{} comes from the system trust store, which lists roots trusted for websites. To check {} certificates, choose a trust anchor file.",
+                a.display_name(),
+                input.purpose.label().to_lowercase()
+            ),
+        );
+    }
+    Check::new(
+        CheckKind::TrustAnchor,
+        Status::Pass,
+        format!(
+            "{} is one of your trust anchors ({}).",
+            a.display_name(),
+            sanitize_text(input.anchors.label())
+        ),
+    )
 }
 
 fn report(
