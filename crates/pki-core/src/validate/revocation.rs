@@ -282,9 +282,11 @@ pub(crate) fn check(
     let mut usable: Vec<&Crl> = Vec::new();
     let mut issued_late: Vec<&Crl> = Vec::new();
     let mut unusable: Vec<String> = Vec::new();
+    // Limits reached while judging covering CRLs (ruling T10-j): any one of
+    // them means a CRL went unjudged, so no pass is possible.
+    let mut limits: Vec<Limit> = Vec::new();
     let mut seen = HashSet::new();
     let mut considered = 0;
-    let mut too_many = false;
     let signer = SigningContext {
         cert,
         key: issuer_key,
@@ -312,7 +314,7 @@ pub(crate) fn check(
             }
             Ok(Scope::Covers) if considered == MAX_CRLS_PER_ISSUER => {
                 // Fail closed: the rest can't make the result a pass.
-                too_many = true;
+                limits.push(Limit::CrlsPerIssuer);
                 break;
             }
             Ok(Scope::Covers) => {
@@ -323,6 +325,12 @@ pub(crate) fn check(
                         Err(Problem::Unusable(reason)) => Some(reason),
                         Err(Problem::Unsupported(reason)) => {
                             unsupported.get_or_insert(reason);
+                            None
+                        }
+                        Err(Problem::Capped(limit)) => {
+                            if !limits.contains(&limit) {
+                                limits.push(limit);
+                            }
                             None
                         }
                         Ok(()) if removed_from_crl(crl, cert) => Some(
@@ -346,11 +354,6 @@ pub(crate) fn check(
         {
             unusable.push(p);
         }
-    }
-    if too_many {
-        unusable.push(format!(
-            "Rusty ASN.1 checks at most {MAX_CRLS_PER_ISSUER} CRLs from one issuer, and more were offered"
-        ));
     }
 
     // Step 5: deciding.
@@ -380,7 +383,17 @@ pub(crate) fn check(
             ),
         );
     }
-    if !too_many && let Some(latest) = usable.iter().max_by_key(|c| c.this_update) {
+    if !limits.is_empty() {
+        let reasons: Vec<String> = limits.iter().map(|l| l.reason()).collect();
+        return result(
+            Status::Unsupported,
+            format!(
+                "Rusty ASN.1 reached a limit before it could check every CRL from {issuer_label}: {}.",
+                reasons.join("; ")
+            ),
+        );
+    }
+    if let Some(latest) = usable.iter().max_by_key(|c| c.this_update) {
         return result(
             Status::Pass,
             format!(
@@ -429,7 +442,8 @@ fn capitalise(s: &str) -> String {
 /// Whether `crl` was issued after `cert` expired without promising to keep
 /// expired certificates (ExpiredCertsOnCRL dated on or before notAfter). Such
 /// a CRL may have dropped the certificate, so it can't show that it wasn't
-/// revoked (RFC 5280 §5.2.7 has CAs stop listing expired certificates).
+/// revoked: CAs may stop listing expired certificates, and ExpiredCertsOnCRL
+/// (X.509, id-ce 60, 2.5.29.60) is how a CRL says it keeps them.
 fn issued_after_expiry(crl: &Crl, cert: &Certificate) -> Result<bool, String> {
     let keeps_expired = crl
         .expired_certs_on_crl()
@@ -519,6 +533,34 @@ type IssuerSignedKey = (Fingerprint, Fingerprint);
 /// part of the key: deeper searches are cut off sooner.
 type SeparateSignerKey = (Fingerprint, NameKey, Fingerprint, u8);
 
+/// A work limit that cut a CRL's judgement short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    CrlsPerIssuer,
+    SignatureChecks,
+    SignerAttempts,
+    SignersPerCrl,
+}
+
+impl Limit {
+    fn reason(self) -> String {
+        match self {
+            Limit::CrlsPerIssuer => format!(
+                "it checks at most {MAX_CRLS_PER_ISSUER} CRLs from one issuer, and more were offered"
+            ),
+            Limit::SignatureChecks => format!(
+                "it stopped checking CRL signatures after {MAX_CRL_SIGNATURE_CHECKS} in this validation"
+            ),
+            Limit::SignerAttempts => format!(
+                "it stopped trying CRL signing certificates after {MAX_SIGNER_ATTEMPTS} in this validation"
+            ),
+            Limit::SignersPerCrl => format!(
+                "it tries at most {MAX_SIGNERS} CRL signing certificates per CRL, and more were offered"
+            ),
+        }
+    }
+}
+
 /// What the search for a separate CRL signer found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignerSearch {
@@ -526,7 +568,10 @@ enum SignerSearch {
     Found,
     /// No valid signer, but one whose path is Unsupported.
     PathUnsupported,
+    /// Every eligible candidate was tried and none validates.
     NotFound,
+    /// The search stopped at a limit. Never cached.
+    Capped(Limit),
 }
 
 /// Why a covering CRL can't be used.
@@ -534,6 +579,8 @@ enum Problem {
     Unusable(String),
     /// Completes "The CRL from {issuer} …, which Rusty ASN.1 can't check."
     Unsupported(&'static str),
+    /// Judging it stopped at a limit; no pass is possible.
+    Capped(Limit),
 }
 
 /// Work shared by every revocation check of one validation: across its
@@ -594,20 +641,16 @@ struct SigningContext<'a> {
     cache: &'a RevocationCache,
 }
 
-fn budget_spent() -> String {
-    format!(
-        "Rusty ASN.1 stopped checking CRL signatures after {MAX_CRL_SIGNATURE_CHECKS} in this validation"
-    )
-}
-
 /// Whether a CRL that covers the certificate can be used, and if not, why.
 fn usability(crl: &Crl, signer: &SigningContext) -> Result<(), Problem> {
-    if checks_and_issuer_signature(crl, signer).map_err(Problem::Unusable)? {
+    crl_checks(crl, signer).map_err(Problem::Unusable)?;
+    if issuer_signed(crl, signer)? {
         return Ok(());
     }
     // (b) A separate CRL signing certificate, under the same anchor.
-    match separate_signer(crl, signer).map_err(Problem::Unusable)? {
+    match separate_signer(crl, signer) {
         SignerSearch::Found => Ok(()),
+        SignerSearch::Capped(limit) => Err(Problem::Capped(limit)),
         SignerSearch::PathUnsupported => Err(Problem::Unsupported(SIGNER_PATH_UNSUPPORTED)),
         SignerSearch::NotFound => Err(Problem::Unusable(format!(
             "its signature doesn't verify with {}'s key or any CRL signing certificate that chains to the same trust anchor",
@@ -616,9 +659,8 @@ fn usability(crl: &Crl, signer: &SigningContext) -> Result<(), Problem> {
     }
 }
 
-/// The CRL's own checks, then rule (a): `Ok(true)` when the certificate's
-/// issuer signed it with its own key, `Ok(false)` to try rule (b).
-fn checks_and_issuer_signature(crl: &Crl, signer: &SigningContext) -> Result<bool, String> {
+/// The CRL's own checks, before any signature.
+fn crl_checks(crl: &Crl, signer: &SigningContext) -> Result<(), String> {
     if let Some(e) = crl
         .extensions
         .iter()
@@ -651,43 +693,60 @@ fn checks_and_issuer_signature(crl: &Crl, signer: &SigningContext) -> Result<boo
     if crl.tbs_signature_alg != crl.signature_alg {
         return Err("its signature algorithm fields don't match".into());
     }
+    Ok(())
+}
 
-    // (a) The certificate's issuer signed it with its own key.
-    if let Some(issuer) = signer.issuer {
-        let key = (crl.fingerprint_sha256(), issuer.fingerprint_sha256());
-        let cached = signer.cache.issuer_signed.borrow().get(&key).copied();
-        let verified = match cached {
-            Some(v) => v,
-            None => {
-                let v = signer
-                    .cache
-                    .verify(crl, signer.key, signer.dsa)
-                    .ok_or_else(budget_spent)?;
+/// Rule (a): `Ok(true)` when the certificate's issuer signed the CRL with its
+/// own key, `Ok(false)` to try rule (b).
+fn issuer_signed(crl: &Crl, signer: &SigningContext) -> Result<bool, Problem> {
+    let Some(issuer) = signer.issuer else {
+        return Ok(false);
+    };
+    // DSA parameters inherited from above the issuer depend on the path, so
+    // such a verification isn't cached.
+    let key = (crl.fingerprint_sha256(), issuer.fingerprint_sha256());
+    let cacheable = signer.dsa.is_none();
+    let cached = if cacheable {
+        signer.cache.issuer_signed.borrow().get(&key).copied()
+    } else {
+        None
+    };
+    let verified = match cached {
+        Some(v) => v,
+        None => {
+            let v = signer
+                .cache
+                .verify(crl, signer.key, signer.dsa)
+                .ok_or(Problem::Capped(Limit::SignatureChecks))?;
+            if cacheable {
                 signer.cache.issuer_signed.borrow_mut().insert(key, v);
-                v
             }
-        };
-        if verified {
-            if allows_crl_signing(issuer) {
-                return Ok(true);
-            }
-            return Err(format!("{} isn't allowed to sign CRLs", signer.label));
+            v
         }
+    };
+    if !verified {
+        return Ok(false);
     }
-    Ok(false)
+    if allows_crl_signing(issuer) {
+        return Ok(true);
+    }
+    Err(Problem::Unusable(format!(
+        "{} isn't allowed to sign CRLs",
+        signer.label
+    )))
 }
 
 /// Rule (b): a certificate named like the CRL's issuer, allowed to sign CRLs,
 /// whose key verifies the CRL and which itself validates to the same anchor.
 /// Only tried below `MAX_SIGNER_DEPTH`. Candidates whose subject key
-/// identifier is the CRL's authority key identifier go first. `Err` when the
-/// validation's signature budget ran out.
-fn separate_signer(crl: &Crl, s: &SigningContext) -> Result<SignerSearch, String> {
+/// identifier is the CRL's authority key identifier go first (a hint only:
+/// SKIs can be copied, so a truncated search is `Capped`, never `NotFound`).
+fn separate_signer(crl: &Crl, s: &SigningContext) -> SignerSearch {
     if s.depth >= MAX_SIGNER_DEPTH {
-        return Ok(SignerSearch::NotFound);
+        return SignerSearch::NotFound;
     }
     let Some(anchor) = s.anchor else {
-        return Ok(SignerSearch::NotFound);
+        return SignerSearch::NotFound;
     };
     let key = (
         crl.fingerprint_sha256(),
@@ -696,18 +755,17 @@ fn separate_signer(crl: &Crl, s: &SigningContext) -> Result<SignerSearch, String
         s.depth,
     );
     if let Some(&v) = s.cache.separate_signer.borrow().get(&key) {
-        return Ok(v);
+        return v;
     }
-    let found = find_separate_signer(crl, s, anchor)?;
-    s.cache.separate_signer.borrow_mut().insert(key, found);
-    Ok(found)
+    let found = find_separate_signer(crl, s, anchor);
+    // A search cut short says nothing about the candidates it skipped.
+    if !matches!(found, SignerSearch::Capped(_)) {
+        s.cache.separate_signer.borrow_mut().insert(key, found);
+    }
+    found
 }
 
-fn find_separate_signer(
-    crl: &Crl,
-    s: &SigningContext,
-    anchor: &Arc<Certificate>,
-) -> Result<SignerSearch, String> {
+fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>) -> SignerSearch {
     let input = s.input;
     let mut unsupported = false;
     let not_found = |unsupported| {
@@ -732,19 +790,18 @@ fn find_separate_signer(
         // Stable: otherwise in source order.
         candidates.sort_by_key(|c| c.subject_key_id().as_deref() != Some(aki.as_slice()));
     }
+    let truncated = candidates.len() > MAX_SIGNERS;
     let anchors = TrustAnchors::new(input.anchors.label(), vec![anchor.clone()]);
     for candidate in candidates.into_iter().take(MAX_SIGNERS) {
         let attempts = s.cache.signer_attempts.get();
         if attempts == MAX_SIGNER_ATTEMPTS {
-            return Ok(not_found(unsupported));
+            return SignerSearch::Capped(Limit::SignerAttempts);
         }
         s.cache.signer_attempts.set(attempts + 1);
-        if !s
-            .cache
-            .verify(crl, &candidate.spki, None)
-            .ok_or_else(budget_spent)?
-        {
-            continue;
+        match s.cache.verify(crl, &candidate.spki, None) {
+            None => return SignerSearch::Capped(Limit::SignatureChecks),
+            Some(false) => continue,
+            Some(true) => {}
         }
         let signer_input = ValidationInput {
             target: candidate.clone(),
@@ -767,13 +824,16 @@ fn find_separate_signer(
         );
         for path in paths.iter().filter(|p| p.anchor.is_some()) {
             match validate_path_at(path, &signer_input, s.depth + 1, s.cache).verdict {
-                Verdict::Valid => return Ok(SignerSearch::Found),
+                Verdict::Valid => return SignerSearch::Found,
                 Verdict::Unsupported => unsupported = true,
                 Verdict::Invalid => {}
             }
         }
     }
-    Ok(not_found(unsupported))
+    if truncated {
+        return SignerSearch::Capped(Limit::SignersPerCrl);
+    }
+    not_found(unsupported)
 }
 
 #[cfg(test)]
@@ -2111,7 +2171,12 @@ mod tests {
             .extensions
             .retain(|e| e.oid != oids::AUTHORITY_KEY_IDENTIFIER);
         assert_eq!(run(MAX_SIGNERS as u8 - 1, no_aki.clone()), revoked);
-        assert_eq!(run(MAX_SIGNERS as u8, no_aki), UNUSABLE_SIG);
+        // One more candidate than the per-CRL limit: the search stops short,
+        // which is never read as "doesn't verify".
+        assert_eq!(
+            run(MAX_SIGNERS as u8, no_aki),
+            "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it tries at most 8 CRL signing certificates per CRL, and more were offered."
+        );
     }
 
     #[test]
@@ -2140,7 +2205,7 @@ mod tests {
 
     #[test]
     fn separate_crl_signer_under_another_anchor_is_refused() {
-        let run = |signer: &str| {
+        let run_in = |signer: &str, mode: RevocationMode| {
             let anchors = TrustAnchors::new(
                 "Test anchors",
                 vec![cert("root.pem"), cert("other-root.pem")],
@@ -2150,18 +2215,27 @@ mod tests {
                 &anchors,
                 &pool,
                 vec![crl("int-by-signer.crl"), crl("root.crl")],
-                RevocationMode::Require,
+                mode,
             );
             input.target = cert("leaf-revoked.pem");
             validate(&input)
         };
-        // Same key, certified by the leaf's own anchor: accepted.
-        let same = run("int-crlsigner.pem");
-        assert_eq!(same.certs[0].badge(), CertBadge::Revoked);
-        // Same key, certified only by another trusted anchor: refused.
-        let other = run("int-crlsigner-other.pem");
-        assert_eq!(expl(&other, 0, CheckKind::Revocation), UNUSABLE_SIG);
-        assert_eq!(other.verdict, Verdict::Invalid);
+        for mode in [RevocationMode::Require, RevocationMode::BestEffort] {
+            // Same key, certified by the leaf's own anchor: accepted.
+            let same = run_in("int-crlsigner.pem", mode);
+            assert_eq!(same.certs[0].badge(), CertBadge::Revoked, "{mode:?}");
+            // Same key, certified only by another trusted anchor: refused.
+            // Under BestEffort that signer's path validates (Other Root has
+            // no CRL, so its revocation is just not checked), so only the
+            // same-anchor rule refuses it.
+            let other = run_in("int-crlsigner-other.pem", mode);
+            assert_eq!(
+                expl(&other, 0, CheckKind::Revocation),
+                UNUSABLE_SIG,
+                "{mode:?}"
+            );
+            assert_eq!(other.verdict, Verdict::Invalid, "{mode:?}");
+        }
     }
 
     /// int.crl with the reason code of its one entry (serial 0x1001) set to
@@ -2392,15 +2466,15 @@ mod tests {
             "{}",
             cache.signer_attempts()
         );
-        assert_eq!(r.verdict, Verdict::Invalid);
-        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Fail);
+        assert_ne!(r.verdict, Verdict::Valid);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
         assert!(!r.certs[0].badge().eq(&CertBadge::Revoked));
     }
 
     #[test]
     fn too_many_crls_from_one_issuer_never_pass() {
         let cap = format!(
-            "Rusty ASN.1 checks at most {MAX_CRLS_PER_ISSUER} CRLs from one issuer, and more were offered"
+            "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it checks at most {MAX_CRLS_PER_ISSUER} CRLs from one issuer, and more were offered."
         );
         let crls = |real: &str| {
             let mut v = vec![crl(real)];
@@ -2409,9 +2483,8 @@ mod tests {
             v
         };
         let (r, _) = counted("leaf.pem", vec![cert("int.pem")], crls("int.crl"));
-        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Fail);
-        let e = expl(&r, 0, CheckKind::Revocation);
-        assert!(e.ends_with(&format!("{cap}.")), "{e}");
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
+        assert_eq!(expl(&r, 0, CheckKind::Revocation), cap);
         // A revocation found among the CRLs checked still counts.
         let (r, _) = counted("leaf-revoked.pem", vec![cert("int.pem")], crls("int.crl"));
         assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
@@ -2531,6 +2604,115 @@ mod tests {
         assert_eq!(
             missing.explanation,
             "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US can't be used: its signature doesn't verify with CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US's key or any CRL signing certificate that chains to the same trust anchor."
+        );
+    }
+
+    // ----- a truncated judgement never passes (ruling T10-j) -----
+
+    /// leaf-revoked under `mode` at 2025-07-01, with int-stale.crl (usable
+    /// then, lists nothing), `junk` unsigned CRLs, then int-by-signer.crl
+    /// (signed by the separate signer, revokes the leaf).
+    fn crowded(pool: Vec<Arc<Certificate>>, junk: u32, mode: RevocationMode) -> ValidationResult {
+        let mut crls = vec![crl("int-stale.crl")];
+        crls.extend(bogus_crls(junk));
+        crls.push(crl("int-by-signer.crl"));
+        crls.push(crl("root.crl"));
+        run_with(
+            cert("leaf-revoked.pem"),
+            pool,
+            crls,
+            Vec::new(),
+            mode,
+            "2025-07-01",
+        )
+    }
+
+    #[test]
+    fn an_older_crl_never_hides_a_newer_revocation() {
+        let r = crowded(
+            vec![cert("int.pem"), cert("int-crlsigner.pem")],
+            0,
+            RevocationMode::Require,
+        );
+        assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "Revoked on 2025-06-01 00:00:00 UTC (key compromise)."
+        );
+    }
+
+    #[test]
+    fn exhausting_the_signer_attempt_budget_blocks_a_pass() {
+        // Re-review (a): 7 look-alikes and 2 unsigned CRLs spend all 16
+        // attempts before the revoking CRL's real signer is reached.
+        let mut pool = vec![cert("int.pem"), cert("int-crlsigner.pem")];
+        pool.extend(lookalikes(7));
+        let r = crowded(pool, 2, RevocationMode::Require);
+        assert_ne!(r.verdict, Verdict::Valid);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it stopped trying CRL signing certificates after 16 in this validation."
+        );
+    }
+
+    #[test]
+    fn look_alikes_copying_the_signer_key_id_block_a_pass() {
+        // Re-review (b): 8 look-alikes with the real signer's SKI come first.
+        let signer = cert("int-crlsigner.pem");
+        let ski = signer
+            .extension(&oids::SUBJECT_KEY_IDENTIFIER)
+            .unwrap()
+            .value
+            .clone();
+        let mut pool = vec![cert("int.pem")];
+        pool.extend(
+            lookalikes(8)
+                .iter()
+                .map(|c| with_cert_ext(c, oids::SUBJECT_KEY_IDENTIFIER, false, &ski)),
+        );
+        pool.push(signer);
+        let r = crowded(pool, 0, RevocationMode::Require);
+        assert_ne!(r.verdict, Verdict::Valid);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it tries at most 8 CRL signing certificates per CRL, and more were offered."
+        );
+    }
+
+    #[test]
+    fn exhausting_the_signature_budget_blocks_a_pass() {
+        // Re-review (c): one verification left; int-stale.crl takes it.
+        let leaf = cert("leaf-revoked.pem");
+        let int = cert("int.pem");
+        let root = cert("root.pem");
+        let anchors = TrustAnchors::new("Test anchors", vec![root.clone()]);
+        let pool = CertPool::new("bundle.pem", vec![int.clone()]);
+        let mut input = input_for(
+            &anchors,
+            &pool,
+            vec![crl("int-stale.crl"), crl("int.crl")],
+            RevocationMode::Require,
+        );
+        input.time = t("2025-07-01");
+        let cache = RevocationCache::default();
+        cache.signature_checks.set(MAX_CRL_SIGNATURE_CHECKS - 1);
+        let c = check(
+            &leaf,
+            &int.spki,
+            Some(&int),
+            None,
+            &input,
+            Some(&root),
+            0,
+            &cache,
+        );
+        assert_ne!(c.status, Status::Pass);
+        assert_eq!(c.status, Status::Unsupported);
+        assert_eq!(
+            c.explanation,
+            "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it stopped checking CRL signatures after 128 in this validation."
         );
     }
 }
