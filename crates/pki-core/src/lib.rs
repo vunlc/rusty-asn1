@@ -29,6 +29,7 @@ pub mod store;
 pub mod time;
 pub mod trust;
 pub mod validate;
+pub mod workspace;
 
 pub use name::sanitize_text as escape_text;
 
