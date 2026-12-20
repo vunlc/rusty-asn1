@@ -168,6 +168,9 @@ pub struct Check {
     pub kind: CheckKind,
     pub status: Status,
     pub explanation: String,
+    /// Set only on a failed revocation check where a CRL or OCSP responder
+    /// says the certificate is revoked; it drives the Revoked badge.
+    pub revoked: bool,
 }
 
 impl Check {
@@ -176,6 +179,15 @@ impl Check {
             kind,
             status,
             explanation: explanation.into(),
+            revoked: false,
+        }
+    }
+
+    /// A failed revocation check: the certificate is revoked.
+    pub(crate) fn revoked(explanation: impl Into<String>) -> Check {
+        Check {
+            revoked: true,
+            ..Check::new(CheckKind::Revocation, Status::Fail, explanation)
         }
     }
 }
@@ -296,11 +308,9 @@ impl CertReport {
     /// Whether a CRL or OCSP responder says the certificate is revoked. A
     /// revocation check that fails for want of usable evidence doesn't count.
     fn is_revoked(&self) -> bool {
-        self.checks.iter().any(|c| {
-            c.kind == CheckKind::Revocation
-                && c.status == Status::Fail
-                && c.explanation.starts_with(revocation::REVOKED_PREFIX)
-        })
+        self.checks
+            .iter()
+            .any(|c| c.revoked && c.kind == CheckKind::Revocation && c.status == Status::Fail)
     }
 
     pub fn badge(&self) -> CertBadge {
@@ -437,13 +447,36 @@ pub fn validate(input: &ValidationInput) -> ValidationResult {
         input.time,
         &BuildOptions::default(),
     );
-    validate_paths(paths, input)
+    validate_paths(paths, input, &revocation::RevocationCache::default())
 }
 
-/// Picks the best result among `paths` (see [`validate`]).
-fn validate_paths(paths: Vec<CandidatePath>, input: &ValidationInput) -> ValidationResult {
-    let mut results: Vec<ValidationResult> =
-        paths.iter().map(|p| validate_path(p, input)).collect();
+/// [`validate`] with a revocation cache the caller can inspect.
+#[cfg(test)]
+pub(crate) fn validate_with(
+    input: &ValidationInput,
+    cache: &revocation::RevocationCache,
+) -> ValidationResult {
+    let paths = build_paths(
+        &input.target,
+        input.anchors,
+        &input.sources,
+        input.time,
+        &BuildOptions::default(),
+    );
+    validate_paths(paths, input, cache)
+}
+
+/// Picks the best result among `paths` (see [`validate`]). One revocation
+/// cache serves every path, so CRL work isn't repeated per path.
+fn validate_paths(
+    paths: Vec<CandidatePath>,
+    input: &ValidationInput,
+    cache: &revocation::RevocationCache,
+) -> ValidationResult {
+    let mut results: Vec<ValidationResult> = paths
+        .iter()
+        .map(|p| path::validate_path_at(p, input, 0, cache))
+        .collect();
     let pick = |pred: &dyn Fn(&ValidationResult) -> bool| results.iter().position(pred);
     let signatures_pass = |r: &ValidationResult| {
         r.certs
@@ -460,7 +493,7 @@ fn validate_paths(paths: Vec<CandidatePath>, input: &ValidationInput) -> Validat
             sources: vec!["target".to_string()],
             anchor: None,
         };
-        return validate_path(&alone, input);
+        return path::validate_path_at(&alone, input, 0, cache);
     }
     let index = pick(&|r| r.verdict == Verdict::Valid)
         .or_else(|| pick(&|r| r.verdict == Verdict::Unsupported))
@@ -472,7 +505,7 @@ fn validate_paths(paths: Vec<CandidatePath>, input: &ValidationInput) -> Validat
 
 /// Validates one candidate path (RFC 5280 §6.1).
 pub fn validate_path(path: &CandidatePath, input: &ValidationInput) -> ValidationResult {
-    path::validate_path_at(path, input, 0)
+    path::validate_path_at(path, input, 0, &revocation::RevocationCache::default())
 }
 
 #[cfg(test)]
@@ -1249,6 +1282,19 @@ mod tests {
     }
 
     #[test]
+    fn signature_with_unused_bits_fails() {
+        let mut c = leaf();
+        c.signature_unused_bits = 1;
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Signature),
+            "The signature is malformed: its BIT STRING has unused bits."
+        );
+        assert_eq!(r.certs[0].link, Some(LinkStatus::SignatureInvalid));
+    }
+
+    #[test]
     fn v1_intermediate_is_rejected() {
         let mut v1 = int();
         v1.version = 1;
@@ -1626,7 +1672,7 @@ mod tests {
     fn no_candidate_path_is_an_explained_failure() {
         let s = Setup::new(&["root.pem"], &[]);
         let input = s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01"));
-        let r = validate_paths(Vec::new(), &input);
+        let r = validate_paths(Vec::new(), &input, &revocation::RevocationCache::default());
         assert_eq!(r.verdict, Verdict::Invalid);
         assert_eq!(r.certs.len(), 1);
         assert_eq!(r.certs[0].link, Some(LinkStatus::IssuerNotFound));
