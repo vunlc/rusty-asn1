@@ -395,50 +395,42 @@ impl Workspace {
         self.crls.iter().map(|c| c.crl.clone()).collect()
     }
 
-    /// The CRLs validation should use: the newest verified CRL of each workspace CA, so a later CRL
-    /// supersedes an earlier one.
+    /// The CRLs validation should use: of the CRLs this workspace generated, only each CA's newest
+    /// verified one, so a later generated CRL supersedes an earlier one. Every other CRL counts.
     ///
-    /// A CRL belongs to a CA when the CA's subject matches its issuer and the CA's key verifies it
-    /// (`WsCrl::issuer`). Newest is the highest CRL number, then the latest thisUpdate; when one of the
-    /// CA's CRLs has no readable number, thisUpdate alone decides. CRLs tied for newest are all kept. A
-    /// CA with a delta CRL or a CRL with an issuingDistributionPoint keeps all its CRLs, since CRLs of
-    /// different scopes can't be compared. CRLs not linked to a workspace CA are all kept: they can only
-    /// add revocations. The result is in workspace order.
+    /// A generated CRL (listed in `Meta::generated_crls`) belongs to a CA when the CA's subject matches
+    /// its issuer and the CA's key verifies it (`WsCrl::issuer`); CAs are told apart by `ca_id`, so a
+    /// renewal with the same key is the same CA. Among one CA's generated CRLs, `newest_crls` decides.
+    /// Imported CRLs, CRLs no workspace CA verifies, and generated CRLs whose CA is gone are all kept:
+    /// they can only add revocations. Without `generated_crls` (a lost `workspace.json`) every CRL is
+    /// kept, so nothing can be hidden. The result is in workspace order.
     pub fn current_crls(&self) -> Vec<Arc<Crl>> {
-        let mut by_ca: HashMap<ItemId, Vec<&WsCrl>> = HashMap::new();
-        for c in &self.crls {
-            if let Some(ca) = c.issuer {
-                by_ca.entry(ca).or_default().push(c);
-            }
-        }
-        let mut kept: std::collections::HashSet<ItemId> = std::collections::HashSet::new();
-        for crls in by_ca.values() {
-            if crls.iter().any(|c| has_partitioned_scope(&c.crl)) {
-                kept.extend(crls.iter().map(|c| c.id));
+        let mut by_ca: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, c) in self.crls.iter().enumerate() {
+            if !self.meta.generated_crls.contains(&c.id.hex()) {
                 continue;
             }
-            let numbers: Option<Vec<Vec<u8>>> =
-                crls.iter().map(|c| crl_number_value(&c.crl)).collect();
-            let key = |i: usize| {
-                (
-                    numbers.as_ref().map(|n| n[i].as_slice()),
-                    crls[i].crl.this_update,
-                )
-            };
-            let newest = (0..crls.len())
-                .map(key)
-                .max_by(|a, b| newer(a, b))
-                .expect("a CA in the map has a CRL");
-            kept.extend(
-                (0..crls.len())
-                    .filter(|&i| newer(&key(i), &newest).is_eq())
-                    .map(|i| crls[i].id),
+            if let Some(ca) = c.issuer.and_then(|id| self.cert(&id)) {
+                by_ca.entry(ca_id(&ca.cert)).or_default().push(i);
+            }
+        }
+        let mut superseded = std::collections::HashSet::new();
+        for group in by_ca.values() {
+            let crls: Vec<&Crl> = group.iter().map(|&i| &*self.crls[i].crl).collect();
+            let kept = newest_crls(&crls);
+            superseded.extend(
+                group
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| !kept.contains(k))
+                    .map(|(_, &i)| i),
             );
         }
         self.crls
             .iter()
-            .filter(|c| c.issuer.is_none() || kept.contains(&c.id))
-            .map(|c| c.crl.clone())
+            .enumerate()
+            .filter(|(i, _)| !superseded.contains(i))
+            .map(|(_, c)| c.crl.clone())
             .collect()
     }
 
@@ -558,6 +550,29 @@ impl Workspace {
     }
 }
 
+/// Of one CA's CRLs, the indices of those validation uses: the newest, which is the highest CRL number,
+/// then the latest thisUpdate. When one of them has no readable number, thisUpdate alone decides. CRLs
+/// tied for newest are all kept. When one is a delta CRL or has an issuingDistributionPoint, all are
+/// kept, since CRLs of different scopes can't be compared.
+fn newest_crls(crls: &[&Crl]) -> Vec<usize> {
+    if crls.iter().any(|c| has_partitioned_scope(c)) {
+        return (0..crls.len()).collect();
+    }
+    let numbers: Option<Vec<Vec<u8>>> = crls.iter().map(|c| crl_number_value(c)).collect();
+    let key = |i: usize| {
+        (
+            numbers.as_ref().map(|n| n[i].as_slice()),
+            crls[i].this_update,
+        )
+    };
+    let Some(newest) = (0..crls.len()).map(key).max_by(|a, b| newer(a, b)) else {
+        return Vec::new();
+    };
+    (0..crls.len())
+        .filter(|&i| newer(&key(i), &newest).is_eq())
+        .collect()
+}
+
 /// A delta CRL, or one whose issuingDistributionPoint limits its scope.
 fn has_partitioned_scope(crl: &Crl) -> bool {
     crl.extension(&crate::oids::DELTA_CRL_INDICATOR).is_some()
@@ -568,7 +583,7 @@ fn has_partitioned_scope(crl: &Crl) -> bool {
 
 /// The CRL number as unsigned big-endian bytes without leading zeros; `None` when it is missing,
 /// unreadable or negative.
-fn crl_number_value(crl: &Crl) -> Option<Vec<u8>> {
+pub(crate) fn crl_number_value(crl: &Crl) -> Option<Vec<u8>> {
     let e = crl.extension(&crate::oids::CRL_NUMBER)?;
     let mut r = crate::der_util::DerReader::new(&e.value);
     let t = r.read_tag(0x02).ok()?;
@@ -610,6 +625,100 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
     use std::fs;
+
+    /// A CRL from "CA" with thisUpdate 2026-06-`day`, CRL number content `number` (as written, so it
+    /// can be non-minimal) and `extra` extensions. Only its fields matter here, not its signature.
+    fn crl_with(number: Option<&[u8]>, day: u32, extra: &[Vec<u8>]) -> Crl {
+        use crate::der_write::{
+            bit_string, context, octet_string, oid, seq, set_of, tlv, uint_u64, utf8,
+        };
+        use crate::oids;
+        let alg = seq(&[&oid(&oids::ECDSA_WITH_SHA256)]);
+        let name = seq(&[&set_of(&[&seq(&[
+            &oid(&oids::AT_COMMON_NAME),
+            &utf8("CA"),
+        ])])]);
+        let time = tlv(0x17, format!("2606{day:02}000000Z").as_bytes());
+        let mut exts: Vec<Vec<u8>> = number
+            .map(|n| seq(&[&oid(&oids::CRL_NUMBER), &octet_string(&tlv(0x02, n))]))
+            .into_iter()
+            .collect();
+        exts.extend(extra.iter().cloned());
+        let version = uint_u64(1);
+        let mut parts: Vec<&[u8]> = vec![&version, &alg, &name, &time];
+        let ext_refs: Vec<&[u8]> = exts.iter().map(Vec::as_slice).collect();
+        let exts = context(0, true, &seq(&ext_refs));
+        if !ext_refs.is_empty() {
+            parts.push(&exts);
+        }
+        let tbs = seq(&parts);
+        Crl::from_der(&seq(&[&tbs, &alg, &bit_string(0, &[0])])).unwrap()
+    }
+
+    fn kept(crls: &[Crl]) -> Vec<usize> {
+        newest_crls(&crls.iter().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn newest_crl_by_number_then_this_update() {
+        // Multi-byte numbers compare by value: 0x0100 (256) is above 0xFF (255, written 00 FF).
+        let crls = [
+            crl_with(Some(&[0x00, 0xff]), 9, &[]),
+            crl_with(Some(&[0x01, 0x00]), 1, &[]),
+            crl_with(Some(&[0x7f]), 20, &[]),
+        ];
+        assert_eq!(kept(&crls), [1]);
+        // Redundant leading zeros don't change a number: 00 00 05 ties with 05, and thisUpdate decides.
+        let crls = [
+            crl_with(Some(&[0x00, 0x00, 0x05]), 3, &[]),
+            crl_with(Some(&[0x05]), 2, &[]),
+        ];
+        assert_eq!(kept(&crls), [0]);
+        // A full tie keeps both.
+        let crls = [crl_with(Some(&[5]), 2, &[]), crl_with(Some(&[5]), 2, &[])];
+        assert_eq!(kept(&crls), [0, 1]);
+        assert!(kept(&[]).is_empty());
+    }
+
+    #[test]
+    fn newest_crl_without_numbers_is_the_latest() {
+        // One CRL has no number (and one a negative one): thisUpdate alone decides, for all of them.
+        let crls = [
+            crl_with(Some(&[0x09]), 1, &[]),
+            crl_with(None, 4, &[]),
+            crl_with(Some(&[0x02]), 3, &[]),
+        ];
+        assert_eq!(kept(&crls), [1]);
+        let crls = [
+            crl_with(Some(&[0x09]), 1, &[]),
+            crl_with(Some(&[0xff]), 2, &[]),
+        ];
+        assert_eq!(kept(&crls), [1]);
+    }
+
+    #[test]
+    fn delta_or_idp_crls_are_all_kept() {
+        use crate::der_write::{boolean, octet_string, oid, seq, tlv};
+        use crate::oids;
+        let delta = seq(&[
+            &oid(&oids::DELTA_CRL_INDICATOR),
+            &boolean(true),
+            &octet_string(&tlv(0x02, &[1])),
+        ]);
+        let idp = seq(&[
+            &oid(&oids::ISSUING_DISTRIBUTION_POINT),
+            &boolean(true),
+            &octet_string(&seq(&[])),
+        ]);
+        for scoped in [delta, idp] {
+            let crls = [
+                crl_with(Some(&[1]), 1, &[]),
+                crl_with(Some(&[2]), 2, std::slice::from_ref(&scoped)),
+                crl_with(Some(&[3]), 3, &[]),
+            ];
+            assert_eq!(kept(&crls), [0, 1, 2]);
+        }
+    }
 
     /// File names in notices and errors are escaped exactly once.
     #[cfg(unix)]

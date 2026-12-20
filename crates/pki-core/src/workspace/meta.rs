@@ -34,6 +34,9 @@ pub struct Meta {
     pub trusted: BTreeSet<String>,
     /// Revocation records, by `ca_id` of the CA certificate.
     pub cas: BTreeMap<String, CaState>,
+    /// The CRLs this workspace generated, by `ItemId::hex`. Of these, validation uses only each CA's
+    /// newest; every other CRL always counts. Missing in files from before it was added.
+    pub generated_crls: BTreeSet<String>,
 }
 
 impl Default for Meta {
@@ -43,6 +46,7 @@ impl Default for Meta {
             items: BTreeMap::new(),
             trusted: BTreeSet::new(),
             cas: BTreeMap::new(),
+            generated_crls: BTreeSet::new(),
         }
     }
 }

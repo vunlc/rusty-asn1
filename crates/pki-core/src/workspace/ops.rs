@@ -311,6 +311,38 @@ fn self_signed(cert: &Certificate) -> bool {
     cert.is_self_issued() && SignedData::of_cert(cert).verified_by(&cert.spki)
 }
 
+const NO_CRL_NUMBERS: &str = "This CA has run out of CRL numbers: a CRL of it already has the \
+     highest number Rusty ASN.1 can count to.";
+
+/// A CRL number that fits in the CA's counter.
+fn crl_number_u64(be: &[u8]) -> Option<u64> {
+    if be.len() > 8 {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    bytes[8 - be.len()..].copy_from_slice(be);
+    Some(u64::from_be_bytes(bytes))
+}
+
+/// Each serial once, in first-seen order, with its earliest revocation and
+/// that revocation's reason; on equal dates the first one seen wins.
+fn merge_revocations(all: impl Iterator<Item = RevokedEntry>) -> Vec<RevokedEntry> {
+    let mut out: Vec<RevokedEntry> = Vec::new();
+    let mut at: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    for e in all {
+        let key = crate::crl::normalize_serial(&e.serial).to_vec();
+        match at.get(&key) {
+            Some(&i) if out[i].date <= e.date => {}
+            Some(&i) => out[i] = e,
+            None => {
+                at.insert(key, out.len());
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
 /// A revocation from `workspace.json` for a new CRL. Anything unreadable
 /// refuses the CRL rather than leave the revocation out.
 fn revoked_entry(r: &Revocation) -> Result<RevokedEntry, WorkspaceError> {
@@ -666,8 +698,12 @@ impl Workspace {
         self.commit_meta(meta)
     }
 
-    /// A CRL from `ca` listing its revocations, numbered one higher than
-    /// the last, valid from `now` for `next_update_days`.
+    /// A CRL from `ca` listing its revocations, valid from `now` for
+    /// `next_update_days`. It lists the revocations in `workspace.json` and
+    /// every revocation in the CA's CRLs this workspace didn't generate
+    /// (imported ones), each serial once with its earliest date. Its number is
+    /// one above both the CA's counter and every CRL number of the CA's CRLs
+    /// here, so it never ties with or falls below one of them.
     pub fn generate_crl(
         &mut self,
         ca: &ItemId,
@@ -684,15 +720,35 @@ impl Workspace {
         let key = self.cert_key(ca).ok_or_else(|| self.no_ca_key(ca))?;
         let ca_key = ca_id(&ca_cert);
         let mut state = self.meta.cas.get(&ca_key).cloned().unwrap_or_default();
-        let entries = state
+        let recorded = state
             .revoked
             .iter()
             .map(revoked_entry)
             .collect::<Result<Vec<_>, _>>()?;
-        state.crl_number = state
-            .crl_number
+        let linked = self.crls_of_ca(&ca_key);
+        let imported = linked
+            .iter()
+            .filter(|c| !self.meta.generated_crls.contains(&c.id.hex()))
+            .flat_map(|c| c.crl.entries.iter())
+            // removeFromCRL (delta CRLs) takes a revocation back: it isn't one.
+            .filter(|e| e.reason() != Some(RevocationReason::RemoveFromCrl))
+            .map(|e| RevokedEntry {
+                serial: e.serial.clone(),
+                date: e.revocation_date,
+                reason: e.reason().unwrap_or(RevocationReason::Unspecified),
+                invalidity_date: e.invalidity_date(),
+            });
+        let entries = merge_revocations(recorded.into_iter().chain(imported));
+        let mut highest = state.crl_number;
+        for c in &linked {
+            if let Some(n) = super::crl_number_value(&c.crl) {
+                let n = crl_number_u64(&n).ok_or_else(|| refused(NO_CRL_NUMBERS))?;
+                highest = highest.max(n);
+            }
+        }
+        state.crl_number = highest
             .checked_add(1)
-            .ok_or_else(|| refused("This CA has run out of CRL numbers."))?;
+            .ok_or_else(|| refused(NO_CRL_NUMBERS))?;
         let next_update = now
             .checked_add_signed(Duration::days(i64::from(next_update_days)))
             .ok_or(CreateError::Refused(
@@ -720,8 +776,22 @@ impl Workspace {
             now,
             |meta| {
                 meta.cas.insert(ca_key, state);
+                meta.generated_crls.insert(id.hex());
             },
         )
+    }
+
+    /// The workspace CRLs a CA (by `ca_id`) signed: linked to one of its
+    /// certificates by subject and a verified signature.
+    fn crls_of_ca(&self, ca_key: &str) -> Vec<&super::WsCrl> {
+        self.crls
+            .iter()
+            .filter(|c| {
+                c.issuer
+                    .and_then(|id| self.cert(&id))
+                    .is_some_and(|w| ca_id(&w.cert) == ca_key)
+            })
+            .collect()
     }
 
     /// Writes what was read from a file into the workspace folders. Items
@@ -1017,6 +1087,7 @@ impl Workspace {
         let mut meta = self.meta.clone();
         meta.items.remove(&id.hex());
         meta.trusted.remove(&id.hex());
+        meta.generated_crls.remove(&id.hex());
         let saved = save_meta(&self.root, &meta);
         if saved.is_ok() {
             self.meta = meta;
@@ -1435,46 +1506,208 @@ mod tests {
         crls.iter().map(|c| c.der.clone()).collect()
     }
 
-    #[test]
-    fn current_crls_keeps_each_cas_newest() {
-        let mut p = pki();
-        let serial = p.cert(&p.leaf).serial.clone();
-        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
-            .unwrap();
-        p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
-        p.ws.unrevoke(&p.leaf).unwrap();
-        let crl2 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
-        assert_eq!(p.ws.crl_list().len(), 2, "both CRLs stay in the workspace");
-        let current = p.ws.current_crls();
-        assert_eq!(ders(&current), [p.ws.crl(&crl2).unwrap().crl.der.clone()]);
-        assert!(current[0].find(&serial).is_none());
+    /// A CRL of Test Root with `entries`, as an outside copy of the CA would make it.
+    fn root_crl(
+        p: &Pki,
+        entries: &[RevokedEntry],
+        number: u64,
+        this_update: DateTime<Utc>,
+    ) -> crate::crl::Crl {
+        create::create_crl(
+            &p.cert(&p.root),
+            &p.ws.cert_key(&p.root).unwrap(),
+            entries,
+            number,
+            this_update,
+            this_update + Duration::days(30),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn revoked(serial: &[u8], date: DateTime<Utc>, reason: RevocationReason) -> RevokedEntry {
+        RevokedEntry {
+            serial: serial.to_vec(),
+            date,
+            reason,
+            invalidity_date: None,
+        }
+    }
+
+    /// The leaf's badge when validated against the workspace's CAs, certificates and current CRLs.
+    fn leaf_badge(p: &Pki) -> crate::validate::CertBadge {
+        use crate::store::{CertSource, TrustAnchors};
+        use crate::validate::{PolicyInput, Purpose, RevocationMode, ValidationInput, validate};
+        let anchors = TrustAnchors::new("workspace CAs", p.ws.trusted_cas());
+        let pool = p.ws.cert_pool();
+        let input = ValidationInput {
+            target: p.cert(&p.leaf),
+            anchors: &anchors,
+            sources: vec![&pool as &dyn CertSource],
+            crls: p.ws.current_crls(),
+            ocsp: Vec::new(),
+            time: t() + Duration::days(3),
+            purpose: Purpose::TlsServer,
+            hostname: None,
+            revocation: RevocationMode::BestEffort,
+            policy: PolicyInput::default(),
+        };
+        validate(&input).certs[0].badge()
+    }
+
+    fn numbers(crls: &[Arc<crate::crl::Crl>]) -> Vec<Option<String>> {
+        crls.iter().map(|c| c.crl_number()).collect()
     }
 
     #[test]
-    fn current_crls_keeps_unlinked_crls() {
+    fn generated_crl_supersedes_an_older_generated_one() {
+        let mut p = pki();
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        let crl1 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+        p.ws.unrevoke(&p.leaf).unwrap();
+        let crl2 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(p.ws.crl_list().len(), 2, "both CRLs stay in the workspace");
+        let generated = &p.ws.meta.generated_crls;
+        assert!(generated.contains(&crl1.hex()) && generated.contains(&crl2.hex()));
+        assert_eq!(numbers(&p.ws.current_crls()), [Some("2".to_string())]);
+        assert_ne!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+        // On disk too.
+        let on_disk: super::super::Meta =
+            serde_json::from_slice(&fs::read(p.dir.path().join("workspace.json")).unwrap())
+                .unwrap();
+        assert_eq!(on_disk.generated_crls.len(), 2);
+    }
+
+    #[test]
+    fn imported_higher_numbered_crl_cant_hide_a_generated_revocation() {
+        // Reviewer probe 1: an imported, current, empty CRL 50 of the same CA.
+        let mut p = pki();
+        let imported = root_crl(&p, &[], 50, t());
+        drop_crl(&mut p, "imported.pem", &imported);
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        let id = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(
+            p.ws.crl(&id).unwrap().crl.crl_number().as_deref(),
+            Some("51"),
+            "numbered above every CRL of the CA"
+        );
+        assert_eq!(p.ws.meta.cas[&ca_id(&p.cert(&p.root))].crl_number, 51);
+        assert_eq!(
+            numbers(&p.ws.current_crls()),
+            [Some("50".to_string()), Some("51".to_string())],
+            "the imported CRL counts, and the generated one isn't superseded by it"
+        );
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+    }
+
+    #[test]
+    fn imported_revocation_survives_a_later_generated_crl() {
+        // Reviewer probe 2: an imported CRL 1 lists the leaf; the workspace never recorded it.
+        let mut p = pki();
+        let serial = p.cert(&p.leaf).serial.clone();
+        let entry = revoked(&serial, t(), RevocationReason::KeyCompromise);
+        let imported = root_crl(&p, &[entry], 1, t());
+        drop_crl(&mut p, "imported.pem", &imported);
+        assert!(p.ws.revocation(&p.leaf).is_none());
+        let id =
+            p.ws.generate_crl(&p.root, 30, None, t() + Duration::days(1))
+                .unwrap();
+        let generated = p.ws.crl(&id).unwrap().crl.clone();
+        assert_eq!(generated.crl_number().as_deref(), Some("2"), "never a tie");
+        let carried = generated
+            .find(&serial)
+            .expect("the imported revocation is carried");
+        assert_eq!(carried.reason(), Some(RevocationReason::KeyCompromise));
+        assert_eq!(carried.revocation_date, t());
+        assert_eq!(
+            p.ws.current_crls().len(),
+            2,
+            "an imported CRL always counts"
+        );
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+    }
+
+    #[test]
+    fn carried_revocations_merge_by_serial() {
+        let mut p = pki();
+        let serial = p.cert(&p.leaf).serial.clone();
+        // The same serial, written with a redundant leading zero, revoked earlier in the imported CRL.
+        let mut padded = vec![0u8];
+        padded.extend(&serial);
+        let other = vec![0x7a, 0x01];
+        let imported = root_crl(
+            &p,
+            &[
+                revoked(
+                    &padded,
+                    t() - Duration::days(2),
+                    RevocationReason::CaCompromise,
+                ),
+                revoked(&other, t(), RevocationReason::Superseded),
+            ],
+            7,
+            t(),
+        );
+        drop_crl(&mut p, "imported.pem", &imported);
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        let id = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        let crl = p.ws.crl(&id).unwrap().crl.clone();
+        assert_eq!(crl.crl_number().as_deref(), Some("8"));
+        assert_eq!(crl.entries.len(), 2, "each serial once");
+        let leaf = crl.find(&serial).unwrap();
+        assert_eq!(
+            leaf.revocation_date,
+            t() - Duration::days(2),
+            "the earliest date"
+        );
+        assert_eq!(
+            leaf.reason(),
+            Some(RevocationReason::CaCompromise),
+            "with its reason"
+        );
+        assert_eq!(
+            crl.find(&other).unwrap().reason(),
+            Some(RevocationReason::Superseded)
+        );
+        // Unrevoke removes only the workspace's record; the imported revocation stays until that CRL goes.
+        p.ws.unrevoke(&p.leaf).unwrap();
+        let id = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert!(p.ws.crl(&id).unwrap().crl.find(&serial).is_some());
+    }
+
+    #[test]
+    fn crl_numbers_never_wrap() {
+        let mut p = pki();
+        let imported = root_crl(&p, &[], u64::MAX, t());
+        drop_crl(&mut p, "imported.pem", &imported);
+        let crls = files_in(p.dir.path(), "crls");
+        assert_eq!(
+            refusal(p.ws.generate_crl(&p.root, 30, None, t())),
+            NO_CRL_NUMBERS
+        );
+        assert_eq!(files_in(p.dir.path(), "crls"), crls);
+        assert_eq!(crl_number_u64(&[1, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(crl_number_u64(&[1, 0]), Some(256));
+        assert_eq!(crl_number_u64(&[]), Some(0));
+    }
+
+    #[test]
+    fn unlinked_crls_always_count() {
         let mut p = pki();
         let serial = p.cert(&p.leaf).serial.clone();
         p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
         // Another "Test Root", outside this workspace, lists the leaf's serial.
         let other = pki();
-        let other_root = other.cert(&other.root);
-        let other_key = other.ws.cert_key(&other.root).unwrap();
-        let entry = RevokedEntry {
-            serial: serial.clone(),
-            date: t(),
-            reason: RevocationReason::KeyCompromise,
-            invalidity_date: None,
-        };
-        let foreign = create::create_crl(
-            &other_root,
-            &other_key,
-            &[entry],
+        let foreign = root_crl(
+            &other,
+            &[revoked(&serial, t(), RevocationReason::KeyCompromise)],
             9,
             t() + Duration::days(1),
-            t() + Duration::days(30),
-            None,
-        )
-        .unwrap();
+        );
         drop_crl(&mut p, "foreign.pem", &foreign);
         let w = p.ws.crls.iter().find(|c| c.crl.der == foreign.der).unwrap();
         assert_eq!(
@@ -1490,28 +1723,68 @@ mod tests {
     }
 
     #[test]
-    fn current_crls_equal_numbers_latest_this_update_wins() {
+    fn generated_crls_with_equal_numbers_latest_this_update_wins() {
         let mut p = pki();
-        let root = p.cert(&p.root);
-        let key = p.ws.cert_key(&p.root).unwrap();
-        let make = |day: i64| {
-            create::create_crl(
-                &root,
-                &key,
-                &[],
-                5,
-                t() + Duration::days(day),
-                t() + Duration::days(30),
-                None,
-            )
-            .unwrap()
-        };
-        let (earlier, later) = (make(1), make(2));
+        let (earlier, later) = (
+            root_crl(&p, &[], 5, t() + Duration::days(1)),
+            root_crl(&p, &[], 5, t() + Duration::days(2)),
+        );
         drop_crl(&mut p, "later.pem", &later);
         drop_crl(&mut p, "earlier.pem", &earlier);
-        assert_eq!(p.ws.crls.len(), 2);
         assert!(p.ws.crls.iter().all(|c| c.issuer == Some(p.root)));
+        assert_eq!(p.ws.current_crls().len(), 2, "imported: both count");
+        // As if this workspace had generated both.
+        for c in [&earlier, &later] {
+            p.ws.meta
+                .generated_crls
+                .insert(ItemId(c.fingerprint_sha256()).hex());
+        }
         assert_eq!(ders(&p.ws.current_crls()), std::slice::from_ref(&later.der));
+    }
+
+    #[test]
+    fn old_workspace_json_without_generated_crls_keeps_every_crl() {
+        let mut p = pki();
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        p.ws.unrevoke(&p.leaf).unwrap();
+        p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(p.ws.current_crls().len(), 1);
+        let path = p.dir.path().join("workspace.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            json.as_object_mut()
+                .unwrap()
+                .remove("generated_crls")
+                .is_some()
+        );
+        fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        let (ws, _) = Workspace::open(p.dir.path()).unwrap();
+        assert!(ws.meta.generated_crls.is_empty());
+        assert_eq!(
+            ws.current_crls().len(),
+            2,
+            "nothing is known generated, so both count"
+        );
+        p.ws = ws;
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+    }
+
+    #[test]
+    fn a_deleted_generated_crl_is_forgotten() {
+        let mut p = pki();
+        let crl1 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        let crl2 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        // Deleted in the app.
+        p.ws.delete(&crl1).unwrap();
+        assert!(!p.ws.meta.generated_crls.contains(&crl1.hex()));
+        // Deleted outside the app: pruned at the next complete scan.
+        let file = p.ws.abs_path(&p.ws.crl(&crl2).unwrap().file);
+        fs::remove_file(file).unwrap();
+        p.ws.rescan();
+        assert!(p.ws.meta.generated_crls.is_empty());
     }
 
     #[test]

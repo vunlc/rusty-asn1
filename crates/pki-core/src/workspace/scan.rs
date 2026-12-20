@@ -486,6 +486,14 @@ impl Workspace {
         for id in &gone {
             self.meta.items.remove(id);
         }
+        // A generated CRL whose file is gone is forgotten; if the file comes back, it counts as an
+        // imported CRL, which validation always uses.
+        let generated_before = self.meta.generated_crls.len();
+        let index = &self.index;
+        self.meta.generated_crls.retain(|id| {
+            ItemId::from_hex(id).is_some_and(|id| matches!(index.get(&id), Some(Slot::Crl(_))))
+        });
+        let pruned_generated = self.meta.generated_crls.len() != generated_before;
         match gone.len() {
             0 => {}
             1 => {
@@ -495,7 +503,7 @@ impl Workspace {
                 "Names and comments of {n} items whose files are gone were removed."
             )),
         }
-        !gone.is_empty()
+        !gone.is_empty() || pruned_generated
     }
 }
 
