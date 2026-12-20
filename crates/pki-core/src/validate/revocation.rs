@@ -20,7 +20,7 @@ use crate::cert::Certificate;
 use crate::crl::{Crl, RevocationReason};
 use crate::ext::{GeneralName, Idp, ext_name};
 use crate::key::{DsaParams, Spki};
-use crate::name::{NameKey, sanitize_controls, sanitize_text};
+use crate::name::{Name, NameKey, sanitize_controls, sanitize_text};
 use crate::ocsp::OcspStatus;
 use crate::oids;
 use crate::sig::{self, SigOutcome, SignatureCache};
@@ -339,7 +339,7 @@ pub(crate) fn check(
         depth,
         cache,
     };
-    for crl in input.crls.iter().filter(|c| c.issuer.matches(n)) {
+    for crl in cache.crls_from(&input.crls, n) {
         from_issuer = true;
         if !seen.insert(crl.fingerprint_sha256()) {
             continue;
@@ -524,7 +524,7 @@ fn verified_revocation(
     let mut cut_short = None;
     let mut checked = 0;
     let mut seen = HashSet::new();
-    for crl in input.crls.iter().filter(|c| c.issuer.matches(&cert.issuer)) {
+    for crl in cache.crls_from(&input.crls, &cert.issuer) {
         let Some(entry) = crl.find(&cert.serial) else {
             continue;
         };
@@ -596,6 +596,9 @@ type IssuerSignedKey = (Fingerprint, Fingerprint);
 /// (CRL fingerprint, issuer name, anchor fingerprint, depth). The depth is
 /// part of the key: deeper searches are cut off sooner.
 type SeparateSignerKey = (Fingerprint, NameKey, Fingerprint, u8);
+
+/// Positions in a validation's CRL list, by issuer match key.
+type CrlIndex = HashMap<NameKey, Vec<usize>>;
 
 /// A work limit that cut a CRL's judgement short.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -693,9 +696,56 @@ pub(crate) struct ValidationCache {
     /// CRLs dropped at the signer depth cap while a signer was on offer
     /// (see [`at_depth_cap`]).
     depth_drops: Cell<usize>,
+    /// The validation's CRLs by issuer name, as (CRL count, positions by
+    /// issuer match key), built on first use: one cache serves one
+    /// validation, whose CRLs (shared with its CRL signers' validations)
+    /// don't change (final review M11).
+    crl_index: RefCell<Option<(usize, CrlIndex)>>,
+    /// CRLs looked at while looking for those of an issuer, for tests.
+    #[cfg(test)]
+    crls_visited: Cell<usize>,
 }
 
 impl ValidationCache {
+    /// The CRLs in `crls` whose issuer matches `issuer`, in their order,
+    /// found through the issuer-name index rather than by scanning.
+    fn crls_from<'i>(&self, crls: &'i [Arc<Crl>], issuer: &Name) -> Vec<&'i Arc<Crl>> {
+        let mut index = self.crl_index.borrow_mut();
+        if index.as_ref().is_none_or(|(n, _)| *n != crls.len()) {
+            let mut by_issuer = CrlIndex::new();
+            for (i, c) in crls.iter().enumerate() {
+                by_issuer.entry(c.issuer.match_key()).or_default().push(i);
+            }
+            *index = Some((crls.len(), by_issuer));
+        }
+        let Some((_, by_issuer)) = index.as_ref() else {
+            return Vec::new();
+        };
+        // The index only narrows the search; `matches` still decides.
+        by_issuer
+            .get(&issuer.match_key())
+            .into_iter()
+            .flatten()
+            .map(|&i| &crls[i])
+            .filter(|c| {
+                self.visit();
+                c.issuer.matches(issuer)
+            })
+            .collect()
+    }
+
+    /// Counts one CRL looked at (tests only).
+    fn visit(&self) {
+        #[cfg(test)]
+        self.crls_visited.set(self.crls_visited.get() + 1);
+    }
+
+    /// CRLs looked at so far while looking for those of an issuer.
+    #[cfg(test)]
+    pub(crate) fn crls_visited(&self) -> usize {
+        self.crls_visited.get()
+    }
+
     /// A cache whose certificate signature budget is `budget`.
     #[cfg(test)]
     pub(crate) fn with_signature_budget(budget: usize) -> Self {
@@ -3334,5 +3384,33 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn crls_are_found_by_issuer_name_not_by_scanning() {
+        // Final review M11: many CRLs from other issuers cost nothing per
+        // certificate checked.
+        let mut others = Vec::new();
+        for i in 0..200u32 {
+            let mut c = crl("int.crl");
+            c.issuer = crate::name::Name::from_der(&crate::name::encode_for_test(&[&[(
+                "2.5.4.3",
+                0x0c,
+                &format!("Other CA {i}"),
+            )]]))
+            .unwrap();
+            others.push(reencode(&c));
+        }
+        others.push(crl("int.crl"));
+        others.push(crl("root.crl"));
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        let mut input = input_for(&anchors, &pool, others, RevocationMode::Require);
+        input.target = cert("leaf.pem");
+        let cache = ValidationCache::default();
+        let r = crate::validate::validate_with(&input, &cache);
+        assert_eq!(r.verdict, Verdict::Valid);
+        // One CRL from each of the two issuers checked.
+        assert!(cache.crls_visited() <= 4, "{}", cache.crls_visited());
     }
 }
