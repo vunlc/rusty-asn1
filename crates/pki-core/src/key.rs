@@ -179,6 +179,11 @@ impl Spki {
     pub fn key_sha1(&self) -> [u8; 20] {
         Sha1::digest(&self.key).into()
     }
+
+    /// SHA-256 of the whole SubjectPublicKeyInfo DER.
+    pub fn sha256(&self) -> [u8; 32] {
+        sha2::Sha256::digest(&self.der).into()
+    }
 }
 
 fn rsa_modulus_bits(key: &[u8]) -> Option<usize> {

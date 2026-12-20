@@ -193,12 +193,19 @@ pub(crate) fn check(
         return result(Status::NotChecked, "Revocation checking is off.".into());
     }
 
-    // Step 2: an OCSP answer for this certificate.
+    // Step 2: OCSP answers for this certificate, checked against this
+    // issuer's key; answers checked against any other key don't count. A
+    // revocation from any responder settles it. A good answer still lets a
+    // usable CRL that lists the certificate overrule it (step 5).
     let mut ocsp_note = None;
+    let mut ocsp_good = None;
     if !input.ocsp.is_empty() {
         let fingerprint = cert.fingerprint_sha256();
-        let answers = input.ocsp.iter().filter(|e| e.cert_sha256 == fingerprint);
-        let mut good = None;
+        let issuer_spki = issuer_key.sha256();
+        let answers = input
+            .ocsp
+            .iter()
+            .filter(|e| e.cert_sha256 == fingerprint && e.issuer_spki_sha256 == issuer_spki);
         for e in answers {
             let url = sanitize_text(&e.url);
             match &e.outcome {
@@ -213,7 +220,7 @@ pub(crate) fn check(
                     );
                 }
                 Ok(OcspStatus::Good) => {
-                    good.get_or_insert(url);
+                    ocsp_good.get_or_insert(url);
                 }
                 Ok(OcspStatus::Unknown) => {
                     ocsp_note.get_or_insert_with(|| "it doesn't know this certificate".to_string());
@@ -223,16 +230,20 @@ pub(crate) fn check(
                 }
             }
         }
-        if let Some(url) = good {
-            return result(
-                Status::Pass,
-                format!("Not revoked according to the OCSP responder at {url}."),
-            );
-        }
     }
+    let ocsp_pass = |url: String| {
+        result(
+            Status::Pass,
+            format!("Not revoked according to the OCSP responder at {url}."),
+        )
+    };
 
-    // Step 3: what Rusty ASN.1 can't check on the certificate itself.
+    // Step 3: what Rusty ASN.1 can't check on the certificate itself. No CRL
+    // can be used then, so a good OCSP answer stands.
     if let Some(text) = unsupported_feature(cert) {
+        if let Some(url) = ocsp_good {
+            return ocsp_pass(url);
+        }
         return result(Status::Unsupported, text.into());
     }
 
@@ -290,6 +301,9 @@ pub(crate) fn check(
                 reason_text(entry.reason())
             ),
         );
+    }
+    if let Some(url) = ocsp_good {
+        return ocsp_pass(url);
     }
     if let Some(reason) = unsupported {
         return result(
@@ -1027,12 +1041,71 @@ mod tests {
 
     // ----- OCSP evidence -----
 
+    /// OCSP evidence for `c`, checked against the Issuing CA's key.
     fn ocsp_for(c: &Certificate, url: &str, outcome: Result<OcspStatus, String>) -> OcspEvidence {
         OcspEvidence {
             url: url.to_string(),
             cert_sha256: c.fingerprint_sha256(),
+            issuer_spki_sha256: cert("int.pem").spki.sha256(),
             outcome,
         }
+    }
+
+    #[test]
+    fn ocsp_for_another_issuer_is_ignored() {
+        // The right certificate, but checked against another key (S16).
+        let leaf = cert("leaf.pem");
+        let mut evidence = ocsp_for(&leaf, "http://ocsp.example.test", Ok(OcspStatus::Good));
+        evidence.issuer_spki_sha256 = cert("root.pem").spki.sha256();
+        let r = run_with(
+            leaf,
+            vec![cert("int.pem")],
+            vec![crl("root.crl")],
+            vec![evidence],
+            RevocationMode::Require,
+            "2026-06-01",
+        );
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Fail);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "No CRL from Rusty Test Issuing CA was found."
+        );
+    }
+
+    #[test]
+    fn crl_revocation_beats_ocsp_good() {
+        let r = run_ocsp(
+            "leaf-revoked.pem",
+            &["int.crl", "root.crl"],
+            Ok(OcspStatus::Good),
+            RevocationMode::BestEffort,
+        );
+        assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Fail);
+        assert!(
+            expl(&r, 0, CheckKind::Revocation).starts_with(REVOKED_PREFIX),
+            "{}",
+            expl(&r, 0, CheckKind::Revocation)
+        );
+        // An OCSP revocation beats another responder's good answer.
+        let leaf = cert("leaf.pem");
+        let revoked = OcspStatus::Revoked {
+            time: t("2025-07-01"),
+            reason: None,
+        };
+        let evidence = vec![
+            ocsp_for(&leaf, "http://a.example.test", Ok(OcspStatus::Good)),
+            ocsp_for(&leaf, "http://b.example.test", Ok(revoked)),
+        ];
+        let r = run_with(
+            leaf,
+            vec![cert("int.pem")],
+            vec![crl("root.crl")],
+            evidence,
+            RevocationMode::BestEffort,
+            "2026-06-01",
+        );
+        assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
     }
 
     fn run_ocsp(

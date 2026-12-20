@@ -26,8 +26,9 @@ fn role(index: usize, count: usize, report: &CertReport) -> &'static str {
     }
 }
 
-/// The whole result as text, leaf first. Text taken from certificates is
-/// escaped; the report ends with a newline.
+/// The whole result as text, leaf first. Text taken from certificates, and
+/// the source and anchor labels (file names, URLs), is escaped; the report
+/// ends with a newline.
 pub fn to_text(result: &ValidationResult) -> String {
     let host = result
         .hostname
@@ -42,7 +43,7 @@ pub fn to_text(result: &ValidationResult) -> String {
          Result: {}. {}\n",
         time::display(result.time),
         result.purpose.label(),
-        result.anchors_label,
+        sanitize_text(&result.anchors_label),
         result.heading(),
         result.body(),
     );
@@ -58,7 +59,7 @@ pub fn to_text(result: &ValidationResult) -> String {
             c.subject.display(),
             c.issuer.display(),
             colon_hex(&c.fingerprint_sha256()),
-            r.source,
+            sanitize_text(&r.source),
         ));
         for check in &r.checks {
             out.push_str(&format!(

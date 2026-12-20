@@ -90,11 +90,15 @@ pub struct PolicyInput {
     pub initial_explicit_policy: bool,
 }
 
-/// An OCSP answer fetched for one certificate (matched by SHA-256).
+/// An OCSP answer fetched for one certificate (matched by SHA-256), checked
+/// against one issuer. It counts only on a path where that issuer's key
+/// (`issuer_spki_sha256`, the SHA-256 of its SubjectPublicKeyInfo DER) is the
+/// key above the certificate.
 #[derive(Debug, Clone)]
 pub struct OcspEvidence {
     pub url: String,
     pub cert_sha256: [u8; 32],
+    pub issuer_spki_sha256: [u8; 32],
     pub outcome: Result<crate::ocsp::OcspStatus, String>,
 }
 
@@ -1722,5 +1726,18 @@ mod tests {
         assert!(txt.contains(
             "PASS         Signature: Signed by Rusty Test Issuing CA (ecdsa-with-SHA384).\n"
         ));
+    }
+
+    #[test]
+    fn report_escapes_source_and_anchor_labels() {
+        let mut r = run("leaf.pem", Purpose::Any, None, t("2026-06-01"));
+        r.anchors_label = "evil\nanchors".to_string();
+        r.certs[1].source = "http://evil.test/\nPASS".to_string();
+        let txt = crate::report::to_text(&r);
+        assert!(txt.contains("Trust anchors: evil\\0Aanchors\n"), "{txt}");
+        assert!(
+            txt.contains("    Source: http://evil.test/\\0APASS\n"),
+            "{txt}"
+        );
     }
 }
