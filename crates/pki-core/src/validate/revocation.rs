@@ -36,6 +36,18 @@ const CRL_SIGN: u8 = 6;
 /// a bundle of look-alike certificates can't multiply the work.
 const MAX_SIGNERS: usize = 8;
 
+/// Rule (b) runs while validating at depths below this. A separate signer's
+/// path is validated one level deeper, revocation included (RFC 5280
+/// §6.3.3 (f)), so a path with a CA key rollover under another rollover
+/// (PKITS 4.6.17, 4.12.9) needs two levels. The work stays within the
+/// per-validation caps below.
+const MAX_SIGNER_DEPTH: u8 = 2;
+
+/// Completes "The CRL from {issuer} …" when the CRL's separate signer
+/// validates only as Unsupported.
+const SIGNER_PATH_UNSUPPORTED: &str =
+    "is signed by a separate CRL signing certificate whose path uses features";
+
 /// Work caps for one validation (all its paths and CRL signer validations).
 /// Hitting one fails closed: the CRLs left unchecked make the result
 /// "can't be used", never a pass.
@@ -296,7 +308,11 @@ pub(crate) fn check(
                 match issued_after_expiry(crl, cert) {
                     Err(reason) => Some(reason),
                     Ok(late) => match usability(crl, &signer) {
-                        Err(reason) => Some(reason),
+                        Err(Problem::Unusable(reason)) => Some(reason),
+                        Err(Problem::Unsupported(reason)) => {
+                            unsupported.get_or_insert(reason);
+                            None
+                        }
                         Ok(()) if removed_from_crl(crl, cert) => Some(
                             "it marks this certificate as removed from the CRL, which only a delta CRL may do"
                                 .to_string(),
@@ -445,8 +461,26 @@ fn unsupported_feature(cert: &Certificate) -> Option<&'static str> {
 type Fingerprint = [u8; 32];
 /// (CRL, issuer certificate) fingerprints.
 type IssuerSignedKey = (Fingerprint, Fingerprint);
-/// (CRL fingerprint, issuer name, anchor fingerprint).
-type SeparateSignerKey = (Fingerprint, NameKey, Fingerprint);
+/// (CRL fingerprint, issuer name, anchor fingerprint, depth). The depth is
+/// part of the key: deeper searches are cut off sooner.
+type SeparateSignerKey = (Fingerprint, NameKey, Fingerprint, u8);
+
+/// What the search for a separate CRL signer found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignerSearch {
+    /// A signer whose path validates.
+    Found,
+    /// No valid signer, but one whose path is Unsupported.
+    PathUnsupported,
+    NotFound,
+}
+
+/// Why a covering CRL can't be used.
+enum Problem {
+    Unusable(String),
+    /// Completes "The CRL from {issuer} …, which Rusty ASN.1 can't check."
+    Unsupported(&'static str),
+}
 
 /// Work shared by every revocation check of one validation: across its
 /// candidate paths and the validation of separate CRL signers. CRLs are
@@ -456,9 +490,8 @@ pub(crate) struct RevocationCache {
     /// Rule (a): whether the issuer's key verifies the CRL, per (CRL,
     /// issuer certificate) fingerprints.
     issuer_signed: RefCell<HashMap<IssuerSignedKey, bool>>,
-    /// Rule (b): whether a separate signer validates, per (CRL fingerprint,
-    /// issuer name, anchor fingerprint).
-    separate_signer: RefCell<HashMap<SeparateSignerKey, bool>>,
+    /// Rule (b): what the separate signer search found.
+    separate_signer: RefCell<HashMap<SeparateSignerKey, SignerSearch>>,
     /// CRL signature verifications performed.
     signature_checks: Cell<usize>,
     /// Separate signer candidates tried.
@@ -512,7 +545,24 @@ fn budget_spent() -> String {
 }
 
 /// Whether a CRL that covers the certificate can be used, and if not, why.
-fn usability(crl: &Crl, signer: &SigningContext) -> Result<(), String> {
+fn usability(crl: &Crl, signer: &SigningContext) -> Result<(), Problem> {
+    if checks_and_issuer_signature(crl, signer).map_err(Problem::Unusable)? {
+        return Ok(());
+    }
+    // (b) A separate CRL signing certificate, under the same anchor.
+    match separate_signer(crl, signer).map_err(Problem::Unusable)? {
+        SignerSearch::Found => Ok(()),
+        SignerSearch::PathUnsupported => Err(Problem::Unsupported(SIGNER_PATH_UNSUPPORTED)),
+        SignerSearch::NotFound => Err(Problem::Unusable(format!(
+            "its signature doesn't verify with {}'s key or any CRL signing certificate that chains to the same trust anchor",
+            signer.label
+        ))),
+    }
+}
+
+/// The CRL's own checks, then rule (a): `Ok(true)` when the certificate's
+/// issuer signed it with its own key, `Ok(false)` to try rule (b).
+fn checks_and_issuer_signature(crl: &Crl, signer: &SigningContext) -> Result<bool, String> {
     if let Some(e) = crl
         .extensions
         .iter()
@@ -563,37 +613,31 @@ fn usability(crl: &Crl, signer: &SigningContext) -> Result<(), String> {
         };
         if verified {
             if allows_crl_signing(issuer) {
-                return Ok(());
+                return Ok(true);
             }
             return Err(format!("{} isn't allowed to sign CRLs", signer.label));
         }
     }
-    // (b) A separate CRL signing certificate, under the same anchor.
-    if separate_signer_validates(crl, signer)? {
-        return Ok(());
-    }
-    Err(format!(
-        "its signature doesn't verify with {}'s key or any CRL signing certificate that chains to the same trust anchor",
-        signer.label
-    ))
+    Ok(false)
 }
 
 /// Rule (b): a certificate named like the CRL's issuer, allowed to sign CRLs,
 /// whose key verifies the CRL and which itself validates to the same anchor.
-/// Only tried at depth 0, so the signer's own CRLs use rule (a) alone.
-/// Candidates whose subject key identifier is the CRL's authority key
-/// identifier go first. `Err` when the validation's signature budget ran out.
-fn separate_signer_validates(crl: &Crl, s: &SigningContext) -> Result<bool, String> {
-    if s.depth != 0 {
-        return Ok(false);
+/// Only tried below `MAX_SIGNER_DEPTH`. Candidates whose subject key
+/// identifier is the CRL's authority key identifier go first. `Err` when the
+/// validation's signature budget ran out.
+fn separate_signer(crl: &Crl, s: &SigningContext) -> Result<SignerSearch, String> {
+    if s.depth >= MAX_SIGNER_DEPTH {
+        return Ok(SignerSearch::NotFound);
     }
     let Some(anchor) = s.anchor else {
-        return Ok(false);
+        return Ok(SignerSearch::NotFound);
     };
     let key = (
         crl.fingerprint_sha256(),
         s.cert.issuer.match_key(),
         anchor.fingerprint_sha256(),
+        s.depth,
     );
     if let Some(&v) = s.cache.separate_signer.borrow().get(&key) {
         return Ok(v);
@@ -607,8 +651,16 @@ fn find_separate_signer(
     crl: &Crl,
     s: &SigningContext,
     anchor: &Arc<Certificate>,
-) -> Result<bool, String> {
+) -> Result<SignerSearch, String> {
     let input = s.input;
+    let mut unsupported = false;
+    let not_found = |unsupported| {
+        if unsupported {
+            SignerSearch::PathUnsupported
+        } else {
+            SignerSearch::NotFound
+        }
+    };
     let mut seen = HashSet::new();
     if let Some(issuer) = s.issuer {
         // Its key has already been tried.
@@ -628,7 +680,7 @@ fn find_separate_signer(
     for candidate in candidates.into_iter().take(MAX_SIGNERS) {
         let attempts = s.cache.signer_attempts.get();
         if attempts == MAX_SIGNER_ATTEMPTS {
-            return Ok(false);
+            return Ok(not_found(unsupported));
         }
         s.cache.signer_attempts.set(attempts + 1);
         if !s
@@ -657,15 +709,15 @@ fn find_separate_signer(
             input.time,
             &BuildOptions::default(),
         );
-        if paths.iter().any(|p| {
-            p.anchor.is_some()
-                && validate_path_at(p, &signer_input, s.depth + 1, s.cache).verdict
-                    == Verdict::Valid
-        }) {
-            return Ok(true);
+        for path in paths.iter().filter(|p| p.anchor.is_some()) {
+            match validate_path_at(path, &signer_input, s.depth + 1, s.cache).verdict {
+                Verdict::Valid => return Ok(SignerSearch::Found),
+                Verdict::Unsupported => unsupported = true,
+                Verdict::Invalid => {}
+            }
         }
     }
-    Ok(false)
+    Ok(not_found(unsupported))
 }
 
 #[cfg(test)]
@@ -1862,6 +1914,30 @@ mod tests {
     }
 
     #[test]
+    fn separate_crl_signer_with_an_unsupported_path_is_unsupported() {
+        // policyConstraints on the signer makes its own path Unsupported, so
+        // its CRL can't be relied on, and that is never a pass or a Fail.
+        let signer = with_cert_ext(
+            &cert("int-crlsigner.pem"),
+            oids::POLICY_CONSTRAINTS,
+            false,
+            &[0x30, 0x03, 0x80, 0x01, 0x00],
+        );
+        let r = signer_run(
+            "leaf-revoked.pem",
+            vec![cert("int.pem"), signer],
+            &["int-by-signer.crl", "root.crl"],
+            RevocationMode::Require,
+        );
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US is signed by a separate CRL signing certificate whose path uses features, which Rusty ASN.1 can't check."
+        );
+    }
+
+    #[test]
     fn separate_crl_signer_under_another_anchor_is_refused() {
         let run = |signer: &str| {
             let anchors = TrustAnchors::new(
@@ -2171,7 +2247,7 @@ mod tests {
     }
 
     #[test]
-    fn separate_crl_signers_are_only_searched_at_depth_zero() {
+    fn separate_crl_signers_are_searched_only_below_the_depth_cap() {
         let leaf = cert("leaf-revoked.pem");
         let int = cert("int.pem");
         let root = cert("root.pem");
@@ -2198,6 +2274,8 @@ mod tests {
             at0.explanation,
             "Revoked on 2025-06-01 00:00:00 UTC (key compromise)."
         );
+        // A signer's own path may need a separate signer too (a CA key
+        // rollover under another), so one nested level still searches.
         let at1 = check(
             &leaf,
             &int.spki,
@@ -2208,7 +2286,18 @@ mod tests {
             1,
             &RevocationCache::default(),
         );
-        assert_eq!(at1.explanation, UNUSABLE_SIG);
+        assert_eq!(at1.explanation, at0.explanation);
+        let at_cap = check(
+            &leaf,
+            &int.spki,
+            Some(&int),
+            None,
+            &input,
+            Some(&root),
+            MAX_SIGNER_DEPTH,
+            &RevocationCache::default(),
+        );
+        assert_eq!(at_cap.explanation, UNUSABLE_SIG);
         // Without an anchor (a partial path) there is nothing to chain to.
         let none = check(
             &leaf,
@@ -2234,7 +2323,7 @@ mod tests {
                 RevocationMode::Require,
             ),
             Some(&root),
-            1,
+            MAX_SIGNER_DEPTH,
             &RevocationCache::default(),
         );
         assert_eq!(missing.status, Status::Fail);

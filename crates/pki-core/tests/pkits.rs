@@ -23,14 +23,6 @@ const KNOWN_MISMATCHES: &[&str] = &[
     "4.1.2 [-]",
     "4.1.6 [-]",
     "4.4.4 [-]",
-    // The CRL's signing key belongs to the self-issued sibling of a CA in the
-    // path (same subject, different key); the CRL signer search misses it.
-    "4.6.17 [-]",
-    "4.9.6 [-]",
-    "4.12.7 [-]",
-    "4.12.9 [-]",
-    // Reported Invalid ("Uses Policy mappings") where PKITS says valid.
-    "4.11.7 [-]",
 ];
 
 const POLICY_1: &str = "2.16.840.1.101.3.2.1.48.1";
