@@ -435,13 +435,17 @@ pub(crate) fn check(
         );
     }
     if !unusable.is_empty() {
-        return result(
-            Status::Fail,
-            format!(
-                "The CRL from {issuer_label} can't be used: {}.",
-                unusable.join("; ")
-            ),
-        );
+        // A fresh CRL could replace a stale or damaged one.
+        return Check {
+            missing_evidence: true,
+            ..result(
+                Status::Fail,
+                format!(
+                    "The CRL from {issuer_label} can't be used: {}.",
+                    unusable.join("; ")
+                ),
+            )
+        };
     }
     // A CRL fetched for the certificate could settle it, unless every CRL
     // on hand was issued after it expired.

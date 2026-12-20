@@ -190,7 +190,8 @@ pub struct Check {
     pub revoked: bool,
     /// Set only on a revocation check that more or fresher evidence could
     /// settle: no CRL was found or covers the certificate (Not checked, or a
-    /// failure under `Require`). "Fetch online…" looks for evidence then.
+    /// failure under `Require`), or none of those on hand can be used (stale,
+    /// badly signed, …). "Fetch online…" looks for evidence then.
     pub missing_evidence: bool,
 }
 
