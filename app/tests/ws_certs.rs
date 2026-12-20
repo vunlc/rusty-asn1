@@ -303,6 +303,79 @@ fn rename_saves_the_name() {
     assert_eq!(ws.display_name(&leaf), "api.example.test v2");
 }
 
+/// New 1: the field holds the raw name, so a backslash (as in a Windows friendlyName) isn't escaped again on
+/// each edit; and focus leaving an unchanged name saves nothing (T11).
+#[test]
+fn rename_keeps_a_backslash_and_skips_an_unchanged_name() {
+    let mut h = harness();
+    let (_, _, leaf) = certificates(&mut h);
+    h.state_mut()
+        .ws
+        .open
+        .as_mut()
+        .unwrap()
+        .set_name(&leaf, "DOMAIN\\user")
+        .unwrap();
+    h.run();
+    // Shown escaped in the list.
+    select_row(&mut h, "DOMAIN\\\\user");
+    let edit = |h: &mut Harness, typed: &str| {
+        h.get_by_role_and_label(Role::TextInput, "Name").focus();
+        h.run();
+        if !typed.is_empty() {
+            h.get_by_role_and_label(Role::TextInput, "Name")
+                .type_text(typed);
+            h.run();
+        }
+        h.key_press(egui::Key::Enter);
+        h.run();
+    };
+    let generation = h.state().ws.open.as_ref().unwrap().generation;
+    edit(&mut h, "");
+    assert_eq!(
+        h.state().ws.open.as_ref().unwrap().generation,
+        generation,
+        "nothing saved"
+    );
+    edit(&mut h, " v2");
+    assert_eq!(
+        h.state().ws.open.as_ref().unwrap().display_name(&leaf),
+        "DOMAIN\\user v2"
+    );
+    edit(&mut h, "3");
+    assert_eq!(
+        h.state().ws.open.as_ref().unwrap().display_name(&leaf),
+        "DOMAIN\\user v23"
+    );
+}
+
+/// New 7: a Revoke, Renew or Unrevoke dialog opened in workspace A is gone after switching to B.
+#[test]
+fn certificate_dialogs_close_when_the_workspace_changes() {
+    let mut h = harness();
+    let (dir_a, _, leaf) = certificates(&mut h);
+    let dir_b = dir_a.with_file_name("other");
+    select_row(&mut h, "api.example.test");
+    click_last(&mut h, "Revoke…");
+    assert!(h.state().pki.certs.revoke.is_some());
+    h.state_mut().pki.certs.unrevoke = Some(leaf);
+    assert!(rusty_asn1::workspace::open_at(h.state_mut(), &dir_b));
+    h.run();
+    let certs = &h.state().pki.certs;
+    assert!(certs.revoke.is_none() && certs.renew.is_none() && certs.unrevoke.is_none());
+    assert!(!has(&h, "Revoke api.example.test"));
+
+    assert!(rusty_asn1::workspace::open_at(h.state_mut(), &dir_a));
+    click_sidebar(&mut h, "Certificates");
+    clear_toasts(&mut h);
+    select_row(&mut h, "api.example.test");
+    click_last(&mut h, "Renew…");
+    assert!(h.state().pki.certs.renew.is_some());
+    rusty_asn1::workspace::close(h.state_mut());
+    h.run();
+    assert!(h.state().pki.certs.renew.is_none());
+}
+
 #[test]
 fn reopened_workspace_shows_what_is_on_disk() {
     let mut h = harness();

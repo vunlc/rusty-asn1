@@ -511,3 +511,144 @@ fn unsaved_prompt_escapes_the_template_name() {
     assert!(!escaped.contains('\u{202e}'));
     assert!(has(&h, &format!("Save changes to \"{escaped}\"?")));
 }
+
+/// A duplicated built-in in the editor with an unsaved comment, on the Keys screen (leaving the Templates
+/// screen keeps the edits).
+fn unsaved_template_elsewhere(h: &mut Harness) {
+    h.state_mut().screen = Screen::Templates;
+    h.run();
+    click_header(h, "CA");
+    click_last(h, "Duplicate");
+    type_into(h, "Comment", "unsaved");
+    click_sidebar(h, "Keys");
+    assert!(h.state().ws.templates.dirty());
+}
+
+/// Ask the window to close; returns the viewport commands sent over the next frames.
+fn request_quit(h: &mut Harness) -> Vec<egui::ViewportCommand> {
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let mut commands = Vec::new();
+    for _ in 0..4 {
+        h.step();
+        if let Some(out) = h.output().viewport_output.get(&egui::ViewportId::ROOT) {
+            commands.extend(out.commands.iter().cloned());
+        }
+    }
+    commands
+}
+
+/// FW-3: closing or switching the workspace with unsaved template edits asks Save / Discard / Cancel first.
+#[test]
+fn closing_or_switching_the_workspace_asks_about_unsaved_template_edits() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    let other = dir.with_file_name("other");
+    unsaved_template_elsewhere(&mut h);
+
+    rusty_asn1::workspace::close(h.state_mut());
+    h.run();
+    assert!(h.state().ws.open.is_some(), "not closed yet");
+    assert_eq!(h.state().screen, Screen::Templates);
+    assert!(has(&h, "Save changes to \"CA copy\"?"));
+    click_last(&mut h, "Cancel");
+    assert!(h.state().ws.open.is_some());
+    assert!(editing(&h).comment.ends_with("unsaved"));
+
+    // Switching: Save writes the template, then the other workspace opens.
+    assert!(!rusty_asn1::workspace::open_at(h.state_mut(), &other));
+    h.run();
+    assert!(has(&h, "Save changes to \"CA copy\"?"));
+    click_last(&mut h, "Save");
+    assert!(dir.join("templates/ca-copy.json").is_file());
+    assert_eq!(h.state().ws.open.as_ref().unwrap().name(), "other");
+
+    // Closing: Discard drops the edits, then the workspace closes.
+    assert!(rusty_asn1::workspace::open_at(h.state_mut(), &dir));
+    unsaved_template_elsewhere(&mut h);
+    rusty_asn1::workspace::close(h.state_mut());
+    h.run();
+    click_last(&mut h, "Discard");
+    assert!(h.state().ws.open.is_none());
+    assert!(!dir.join("templates/ca-copy-2.json").exists());
+}
+
+/// FW-3: quitting with unsaved template edits asks first; Discard lets the window close.
+#[test]
+fn quitting_asks_about_unsaved_template_edits() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    unsaved_template_elsewhere(&mut h);
+    let commands = request_quit(&mut h);
+    assert!(
+        commands.contains(&egui::ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+    assert!(!commands.contains(&egui::ViewportCommand::Close));
+    assert!(has(&h, "Save changes to \"CA copy\"?"));
+    click_last(&mut h, "Cancel");
+    assert!(h.state().ws.templates.dirty(), "Cancel keeps the edits");
+
+    request_quit(&mut h);
+    h.query_all_by_label("Discard").last().unwrap().click();
+    let mut commands = Vec::new();
+    for _ in 0..4 {
+        h.step();
+        if let Some(out) = h.output().viewport_output.get(&egui::ViewportId::ROOT) {
+            commands.extend(out.commands.iter().cloned());
+        }
+    }
+    assert!(
+        commands.contains(&egui::ViewportCommand::Close),
+        "{commands:?}"
+    );
+    assert!(!h.state().ws.templates.dirty());
+}
+
+/// New 8: Requests and CRLs sort by the name as read, as Keys does, not by its escaped form. Escaped,
+/// "a\u{202e}" starts with "a\" and would come before "a~"; as read, U+202E comes after "~".
+#[test]
+fn requests_and_crls_sort_by_the_raw_name() {
+    let mut h = harness();
+    revoked_leaf(&mut h);
+    let bidi = "a\u{202e}";
+    let shown = pki_core::escape_text(bidi);
+    assert!(shown.as_str() < "a~" && "a~" < bidi);
+
+    make_request(&mut h, "one");
+    make_request(&mut h, "two");
+    let ws = h.state_mut().ws.open.as_mut().unwrap();
+    let requests: Vec<_> = ws.requests.iter().map(|r| r.id).collect();
+    ws.set_name(&requests[0], bidi).unwrap();
+    ws.set_name(&requests[1], "a~").unwrap();
+    h.state_mut().screen = Screen::Requests;
+    h.run();
+    assert!(y_of(&h, "a~") < y_of(&h, &shown));
+
+    for _ in 0..2 {
+        rusty_asn1::workspace::crls_view::open_generate(h.state_mut());
+        h.run();
+        click_last(&mut h, "Generate");
+    }
+    let ids: Vec<_> = h
+        .state()
+        .ws
+        .open
+        .as_ref()
+        .unwrap()
+        .crls
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    let ws = h.state_mut().ws.open.as_mut().unwrap();
+    ws.set_name(&ids[0], bidi).unwrap();
+    ws.set_name(&ids[1], "a~").unwrap();
+    h.state_mut().ws.crls.selected = None;
+    h.state_mut().screen = Screen::Crls;
+    h.run();
+    assert!(y_of(&h, "a~") < y_of(&h, &shown));
+}

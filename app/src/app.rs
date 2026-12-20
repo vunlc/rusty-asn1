@@ -620,6 +620,15 @@ impl RustyApp {
             return;
         }
         self.apply_pending_input();
+        // Unsaved template edits first; the close is asked for again once they are dealt with.
+        if self.ws.templates.dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::workspace::templates_view::ask_before(
+                self,
+                crate::workspace::templates_view::Pending::Quit,
+            );
+            return;
+        }
         if !self.tabs.iter().any(lost_on_quit) {
             return;
         }

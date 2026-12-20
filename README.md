@@ -123,11 +123,11 @@ The validator fails closed: a case that should fail must fail or be reported as 
 - Generate CRL…: choose a workspace CA, the next update (1 to 3650 days) and the hash. The CRL lists that CA's revocations, including those in its CRLs you imported, and its CRL number is one above that of every CRL of the CA in the workspace. CRLs can also be imported, exported and viewed.
 
 **Templates**
-- The Templates screen shows the built-in templates, which can be duplicated, and your own (New template), saved as JSON in the `templates` folder. A template holds a subject, extensions and a validity. Switching to another template while one has unsaved changes asks whether to save them.
+- The Templates screen shows the built-in templates, which can be duplicated, and your own (New template), saved as JSON in the `templates` folder. A template holds a subject, extensions and a validity. Switching to another template while one has unsaved changes asks whether to save them, and so do switching or closing the workspace and quitting the app.
 
 **Import and export**
 - Import on the Keys, Certificates, Requests and CRLs screens, Import into workspace in the command palette, or drop files on the Keys, Requests, CRLs or Templates screen: keys, certificates, requests and CRLs as PEM or DER, PKCS#7 (`.p7b`) bundles, and PKCS#12 (`.p12`, `.pfx`) files, which ask for their password. Everything in a file is imported, and a key is matched to its certificate. The file you import from is never changed.
-- Certificates export as PEM, DER, PEM with chain, PKCS#7 (`.p7b`), or PKCS#12 (`.p12`) with the key and chain. The PKCS#12 export uses AES-256 and 600,000 PBKDF2 rounds; "PKCS#12, compatible with older systems" uses 3DES and SHA-1 for software that reads nothing newer.
+- Certificates export as PEM, DER, PEM with chain, PKCS#7 (`.p7b`), or PKCS#12 (`.p12`) with the key and chain; the panel says when the key is locked or not in the workspace, and the file then holds certificates only. The PKCS#12 export uses AES-256 and 600,000 PBKDF2 rounds; "PKCS#12, compatible with older systems" uses 3DES and SHA-1 for software that reads nothing newer.
 
 **Validation with the workspace**
 - On the Validate screen, Workspace CAs uses the CAs you trust in the open workspace as trust anchors. Whatever the trust choice, the workspace's certificates are offered first when the chain is built, and its CRLs are used as revocation evidence. For each workspace CA, validation uses the newest CRL that CA generated in this workspace; imported CRLs always count. A change to the workspace clears the result, as any other changed input does.
@@ -149,6 +149,7 @@ The validator fails closed: a case that should fail must fail or be reported as 
 - DSA, brainpool, Ed448, X25519 and X448 keys are verify-only: they can't sign certificates, requests or CRLs.
 - Name constraints can't be edited for directory names (only DNS names, email addresses, URIs and IP address ranges).
 - Changes made to the folder outside the app are picked up when the window regains focus, not while it has focus.
+- Very large workspaces (thousands of files) can pause the window briefly when they are opened or the window regains focus.
 - Changes to `workspace.json` made by another copy of the app, or by git, are picked up when the window regains focus. An action that would overwrite them is refused, the workspace is reloaded, and the action must be done again.
 
 ## Build and run

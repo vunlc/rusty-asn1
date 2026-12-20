@@ -14,7 +14,7 @@ use egui::{Align, Button, Color32, FontSelection, Key, RichText, TextEdit, Ui};
 use pki_core::escape_text;
 use pki_core::import::{self, ImportOutcome};
 use pki_core::privkey::KeyError;
-use pki_core::workspace::{ExportFormat, ItemId, Workspace, WsFile, slug};
+use pki_core::workspace::{ExportFormat, ItemId, KeyState, Workspace, WsFile, slug};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +24,8 @@ const OPEN_FIRST: &str = "Open a workspace first, then import.";
 const WRONG_PASSWORD: &str = "The password is wrong, or the file is damaged.";
 const ENTER_PASSWORD: &str = "Enter a password.";
 const MISMATCH: &str = "The passwords don't match.";
+const KEY_LOCKED_NOTE: &str = "The key is locked. Unlock it on the Keys screen to include it.";
+const CERTS_ONLY_NOTE: &str = "This file will hold certificates only.";
 const LEGACY_NOTE: &str = "Uses 3DES and SHA-1, which older Windows and macOS versions need. Prefer \
                            the standard PKCS#12 when you can.";
 const PANEL_WIDTH: f32 = 380.0;
@@ -103,6 +105,40 @@ struct ExportRun {
     name: String,
     path: PathBuf,
     private: bool,
+    /// What the file holds, for the toast: `held` of the export.
+    held: &'static str,
+}
+
+/// Whether a PKCS#12 export of a certificate carries its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum P12Key {
+    Included,
+    Locked,
+    Absent,
+}
+
+/// What a PKCS#12 export of `id` will hold besides certificates: the key when it is here and unlocked. An
+/// encrypted key shows its public key only once unlocked, so with a locked key in the workspace and none
+/// linked, the key may be that one.
+fn p12_key(ws: &Workspace, id: &ItemId) -> P12Key {
+    let linked = ws.cert(id).and_then(|c| c.key).and_then(|k| ws.key(&k));
+    match linked {
+        Some(k) if matches!(k.state, KeyState::Ready(_)) => P12Key::Included,
+        Some(_) => P12Key::Locked,
+        None if ws.keys.iter().any(|k| matches!(k.state, KeyState::Locked)) => P12Key::Locked,
+        None => P12Key::Absent,
+    }
+}
+
+/// The end of the export toast saying what the file holds; empty for formats that hold one thing.
+fn held(ws: &Workspace, id: &ItemId, format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Pkcs12 { .. } if p12_key(ws, id) == P12Key::Included => {
+            ", with its private key"
+        }
+        ExportFormat::Pkcs12 { .. } => ", certificates only",
+        _ => "",
+    }
 }
 
 /// Ask for a file with the system dialog and import it.
@@ -353,19 +389,20 @@ pub fn export_to(
     };
     let name = ws.display_name(&id);
     let private = format.is_private();
+    let held = held(ws, &id, format);
     if let Some(refusal) = inside_workspace(&ws.root, path) {
-        return finish_export(app, &name, path, private, Err(refusal));
+        return finish_export(app, &name, path, private, held, Err(refusal));
     }
     let task = match ws.prepare_export(&id, format) {
         Ok(task) => task,
-        Err(e) => return finish_export(app, &name, path, private, Err(e.to_string())),
+        Err(e) => return finish_export(app, &name, path, private, held, Err(e.to_string())),
     };
     let run = |task: pki_core::workspace::ExportTask, password: Option<&str>| {
         task.run(password).map_err(|e| e.to_string())
     };
     if !format.needs_password() {
         let bytes = run(task, None);
-        return finish_export(app, &name, path, private, bytes);
+        return finish_export(app, &name, path, private, held, bytes);
     }
     let password = password.map(|p| Zeroizing::new(p.to_owned()));
     let job = spawn(&app.pki.jobs, &app.ctx, move || {
@@ -376,6 +413,7 @@ pub fn export_to(
         name,
         path: path.to_path_buf(),
         private,
+        held,
     });
     poll_export(app).unwrap_or(Ok(()))
 }
@@ -410,7 +448,14 @@ fn inside_workspace(root: &Path, target: &Path) -> Option<String> {
 fn poll_export(app: &mut RustyApp) -> Option<Result<(), String>> {
     let bytes = app.ws.transfer.exporting.as_mut()?.job.poll()?;
     let run = app.ws.transfer.exporting.take()?;
-    Some(finish_export(app, &run.name, &run.path, run.private, bytes))
+    Some(finish_export(
+        app,
+        &run.name,
+        &run.path,
+        run.private,
+        run.held,
+        bytes,
+    ))
 }
 
 /// Write what an export made, toast how it went, and close the panel when it worked.
@@ -419,6 +464,7 @@ fn finish_export(
     name: &str,
     path: &Path,
     private: bool,
+    held: &str,
     bytes: ExportBytes,
 ) -> Result<(), String> {
     let result =
@@ -427,7 +473,7 @@ fn finish_export(
     match &result {
         Ok(()) => {
             app.toast(format!(
-                "Exported {name} to {}.",
+                "Exported {name} to {}{held}.",
                 escape_text(&file_name(path))
             ));
             app.ws.transfer.export = None;
@@ -672,6 +718,7 @@ fn export_panel(ctx: &egui::Context, app: &mut RustyApp) {
         return; // The item is gone: the panel closes.
     }
     let name = ws.display_name(&panel.id);
+    let key_note = p12_key(ws, &panel.id);
     let running = app.ws.transfer.exporting.is_some();
     let (mut save, mut close) = (false, false);
     super::side_panel(ctx, app, "export", PANEL_WIDTH, |ui| {
@@ -683,6 +730,18 @@ fn export_panel(ctx: &egui::Context, app: &mut RustyApp) {
         if panel.format == (ExportFormat::Pkcs12 { legacy: true }) {
             let weak = ui.visuals().weak_text_color();
             ui.add(egui::Label::new(RichText::new(LEGACY_NOTE).color(weak)).wrap());
+        }
+        // The main reason for a .p12 is the key: say when it won't be in the file.
+        if matches!(panel.format, ExportFormat::Pkcs12 { .. }) {
+            let note = match key_note {
+                P12Key::Included => None,
+                P12Key::Locked => Some(KEY_LOCKED_NOTE),
+                P12Key::Absent => Some(CERTS_ONLY_NOTE),
+            };
+            if let Some(note) = note {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(note).wrap());
+            }
         }
         if panel.format.needs_password() {
             ui.add_space(8.0);

@@ -258,3 +258,70 @@ fn locked_key_cannot_be_exported_before_unlock() {
     assert!(h.get_by_label("Export…").accesskit_node().is_disabled());
     assert!(has(&h, "Unlock…"));
 }
+
+/// New 3: unlocking runs the key derivation as a job, on another thread as in the app; the prompt waits for
+/// it, and a wrong password says so.
+#[test]
+fn unlock_runs_as_a_job() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    keys_screen(&mut h);
+    std::fs::copy(
+        fixture_path("m3/p256-enc-aes256.key"),
+        dir.join("keys/p256-enc-aes256.key"),
+    )
+    .unwrap();
+    workspace::rescan(h.state_mut());
+    clear_toasts(&mut h);
+    let id = h.state().ws.open.as_ref().unwrap().keys[0].id;
+    h.state_mut().ws.keys.selected = Some(id);
+    h.state_mut().pki.jobs = rusty_asn1::pki::JobRunner::Threaded;
+    h.run();
+    click_last(&mut h, "Unlock…");
+    let attempt = |h: &mut Harness, password: &str| {
+        let field = h.get_by_role_and_label(Role::PasswordInput, "Password");
+        field.click();
+        h.run();
+        for _ in 0..8 {
+            h.key_press(egui::Key::Backspace);
+        }
+        h.get_by_role_and_label(Role::PasswordInput, "Password")
+            .type_text(password);
+        h.run();
+        h.query_all_by_label("Unlock").last().unwrap().click();
+        // The spinner turns until the job has finished: then the prompt closes, or says what went wrong.
+        h.step();
+        for _ in 0..500 {
+            h.step();
+            if !has(h, "Unlocking…") {
+                break;
+            }
+            assert!(
+                h.query_all_by_label("Unlock")
+                    .last()
+                    .unwrap()
+                    .accesskit_node()
+                    .is_disabled(),
+                "busy"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        h.run();
+    };
+    attempt(&mut h, "nope");
+    assert!(h.state().ws.keys.modal_open(), "still asking");
+    assert!(matches!(
+        h.state().ws.open.as_ref().unwrap().keys[0].state,
+        pki_core::workspace::KeyState::Locked
+    ));
+    let wrong = pki_core::privkey::KeyError::WrongPassword.to_string();
+    assert!(has(&h, &wrong), "{wrong}");
+
+    attempt(&mut h, "rusty-test");
+    assert_eq!(last_toast(&h), "Unlocked p256-enc-aes256 for this session.");
+    assert!(!h.state().ws.keys.modal_open());
+    assert!(matches!(
+        h.state().ws.open.as_ref().unwrap().keys[0].state,
+        pki_core::workspace::KeyState::Ready(_)
+    ));
+}

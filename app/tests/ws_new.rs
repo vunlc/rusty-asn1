@@ -317,6 +317,46 @@ fn apply_subject_only() {
     assert_eq!(panel(&h).draft.subject, [SubjectRow::new("O", "Acme")]);
     assert_eq!(panel(&h).draft.extensions, before);
     assert!(toasts(&h).contains(&"Applied the subject from Acme.".to_string()));
+    click_last(&mut h, "More template actions");
+    click_last(&mut h, "Apply extensions");
+    assert!(toasts(&h).contains(&"Applied the extensions and validity from Acme.".to_string()));
+
+    // T12-3: a template without a subject applies none, and says so.
+    choose(&mut h, "Template", "TLS server");
+    click_last(&mut h, "More template actions");
+    click_last(&mut h, "Apply subject");
+    assert_eq!(panel(&h).draft.subject, [SubjectRow::new("O", "Acme")]);
+    assert!(toasts(&h).contains(&"TLS server has no subject to apply.".to_string()));
+    assert!(!toasts(&h).contains(&"Applied the subject from TLS server.".to_string()));
+}
+
+/// T12-4: a template removed while chosen is refused with what to do.
+#[test]
+fn a_template_gone_says_what_to_do() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    let acme = Template {
+        name: "Acme".into(),
+        ..Default::default()
+    };
+    let path = h
+        .state_mut()
+        .ws
+        .open
+        .as_mut()
+        .unwrap()
+        .save_template(&acme, None)
+        .unwrap();
+    open(&mut h, NewItemMode::Certificate);
+    choose(&mut h, "Template", "Acme");
+    let ws = h.state_mut().ws.open.as_mut().unwrap();
+    ws.delete_template(&path).unwrap();
+    h.run();
+    click_last(&mut h, "Apply all");
+    assert_eq!(
+        panel(&h).error.as_deref(),
+        Some("This template isn't in the workspace any more. Choose another template.")
+    );
 }
 
 #[test]

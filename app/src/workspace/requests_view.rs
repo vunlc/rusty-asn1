@@ -42,7 +42,10 @@ enum Action {
 /// One table row, read out of the workspace before drawing.
 struct RowData {
     id: ItemId,
+    /// Escaped, for showing.
     name: String,
+    /// As read, for sorting (as on the Keys screen).
+    raw_name: String,
     subject: String,
     has_key: bool,
     signed: bool,
@@ -63,6 +66,7 @@ fn rows(ws: &Workspace, filter: &str, sort: super::SortState) -> Vec<RowData> {
         .map(|w| RowData {
             id: w.id,
             name: escape_text(&ws.display_name(&w.id)),
+            raw_name: ws.display_name(&w.id),
             subject: w.csr.subject.display(),
             has_key: w.key.is_some(),
             signed: is_signed(ws, w),
@@ -73,7 +77,7 @@ fn rows(ws: &Workspace, filter: &str, sort: super::SortState) -> Vec<RowData> {
                 || r.subject.to_lowercase().contains(&query)
         })
         .collect();
-    sort.apply(&mut rows, |r| r.name.clone(), |_| None);
+    sort.apply(&mut rows, |r| r.raw_name.clone(), |_| None);
     rows
 }
 

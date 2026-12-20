@@ -25,8 +25,8 @@ use zeroize::Zeroizing;
 
 use super::meta;
 use super::{
-    ItemId, KeyState, SUBFOLDERS, SignedData, Slot, Workspace, WorkspaceError, WsCert, WsCrl,
-    WsCsr, WsFile, WsKey, WsTemplate,
+    ItemId, KeyState, SUBFOLDERS, SignedData, Slot, Workspace, WsCert, WsCrl, WsCsr, WsFile, WsKey,
+    WsTemplate,
 };
 use crate::cert::Certificate;
 use crate::crl::Crl;
@@ -156,28 +156,47 @@ impl Entry {
 }
 
 impl Cache {
-    /// Decrypts the locked key at `index` in `path` and keeps it for the
-    /// session (until the file changes).
-    pub(super) fn unlock(
+    /// The encrypted block of the locked key at `index` in `path`.
+    pub(super) fn locked_block(&self, path: &Path, index: usize) -> Option<&PemBlock> {
+        match self.entry(path, index)? {
+            Entry::Locked { block, .. } => Some(block),
+            _ => None,
+        }
+    }
+
+    /// Keeps `key`, decrypted from `block`, for the session (until the file
+    /// changes). False when the key at `index` in `path` is no longer that
+    /// locked block: the file changed meanwhile.
+    pub(super) fn set_unlocked(
         &mut self,
         path: &Path,
         index: usize,
-        password: &str,
-    ) -> Result<(Arc<PrivateKey>, Option<Spki>), WorkspaceError> {
+        block: &PemBlock,
+        key: Arc<PrivateKey>,
+        spki: Option<Spki>,
+    ) -> bool {
         let entry = self.files.get_mut(path).and_then(|f| match &mut f.content {
             Content::Items(entries) => entries.get_mut(index),
             _ => None,
         });
-        let Some(Entry::Locked {
-            block, unlocked, ..
-        }) = entry
-        else {
-            return Err(WorkspaceError::Refused("This key isn't locked.".into()));
-        };
-        let key = Arc::new(PrivateKey::from_pem_block_with_password(block, password)?.key);
-        let spki = key.spki();
-        *unlocked = Some((key.clone(), spki.clone()));
-        Ok((key, spki))
+        match entry {
+            Some(Entry::Locked {
+                block: held,
+                unlocked,
+                ..
+            }) if held == block => {
+                *unlocked = Some((key, spki));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn entry(&self, path: &Path, index: usize) -> Option<&Entry> {
+        match &self.files.get(path)?.content {
+            Content::Items(entries) => entries.get(index),
+            _ => None,
+        }
     }
 }
 

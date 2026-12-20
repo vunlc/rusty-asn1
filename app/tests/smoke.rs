@@ -592,7 +592,7 @@ fn milestone3_smoke() {
     )
     .unwrap();
     h.run();
-    toasted(&mut h, "Exported web.example.test to web.p12.");
+    toasted(&mut h, "Exported web.example.test to web.p12, with its private key.");
     let second = home.join("second");
     assert!(workspace::create_at(h.state_mut(), &second));
     h.run();

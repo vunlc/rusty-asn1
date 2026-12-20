@@ -39,7 +39,8 @@ const FIXED_SUBJECT: &str =
     "This subject can't be edited as fields; it is kept exactly as requested.";
 const CHOOSE_KEY: &str = "Key: Choose a key, or generate one.";
 const CHOOSE_REQUEST: &str = "Start from: Choose a request, or start from scratch.";
-const TEMPLATE_GONE: &str = "This template isn't in the workspace any more.";
+const TEMPLATE_GONE: &str =
+    "This template isn't in the workspace any more. Choose another template.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewItemMode {
@@ -238,12 +239,19 @@ pub fn apply_template(app: &mut RustyApp, how: ApplyHow) {
         st.ext_text = ExtText::from_spec(&st.draft.extensions);
     }
     st.error = None;
+    let name = escape_text(&name);
     let what = match how {
+        // Nothing changed: say so rather than claim it was applied.
+        ApplyHow::Subject if t.subject.is_empty() => {
+            app.toast(format!("{name} has no subject to apply."));
+            return;
+        }
         ApplyHow::Subject => "the subject",
-        ApplyHow::Extensions => "the extensions",
+        // XCA's extensions tab holds the validity too.
+        ApplyHow::Extensions => "the extensions and validity",
         ApplyHow::All => "all",
     };
-    app.toast(format!("Applied {what} from {}.", escape_text(&name)));
+    app.toast(format!("Applied {what} from {name}."));
 }
 
 /// Step 1's checks: a key or request, the subject and the validity.

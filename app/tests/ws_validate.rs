@@ -221,6 +221,57 @@ fn workspace_supplies_intermediates_and_crls() {
     assert_ne!(result.verdict, Verdict::Valid);
 }
 
+/// T15 anti-goal: with Workspace CAs, only the CAs trusted in the workspace anchor, never the OS roots: the
+/// workspace's root, untrusted here but in the OS store, doesn't make the leaf valid.
+#[test]
+fn workspace_cas_exclude_os_roots() {
+    let mut h = harness();
+    let (root, _) = valid_with_workspace_cas(&mut h);
+    let other_key = add_key(&mut h, "other", KeyAlgorithm::P256);
+    let other = issue(&mut h, "Other Root", other_key, "CA", None);
+    assert!(ws(&mut h).is_trusted(&other), "trusted from the start");
+    let root_cert = ws(&mut h).cert(&root).unwrap().cert.clone();
+    h.state_mut().pki.roots = std::sync::Arc::new(pki_core::trust::FixedRoots(vec![root_cert]));
+    ws(&mut h).set_trusted(&root, false).unwrap();
+    h.run();
+    clear_toasts(&mut h);
+    validate_view::run(h.state_mut());
+    h.run();
+    let result = h.state().pki.validate.result.clone().expect("a verdict");
+    assert_eq!(result.anchors_label, "workspace CAs");
+    assert_ne!(result.verdict, Verdict::Valid, "{:?}", toasts(&h));
+    assert!(result.certs.iter().all(|c| !c.is_anchor));
+    // The same OS store does anchor it when asked for.
+    h.state_mut().settings.validate.trust = TrustPref::OsRoots;
+    validate_view::run(h.state_mut());
+    h.run();
+    assert_eq!(verdict(&h), Some(Verdict::Valid), "{:?}", toasts(&h));
+}
+
+/// T15 anti-goal: a workspace CA that isn't trusted is no anchor, even while another workspace CA is.
+#[test]
+fn an_untrusted_workspace_ca_is_no_anchor_when_another_is_trusted() {
+    let mut h = harness();
+    let (root, _) = valid_with_workspace_cas(&mut h);
+    let other_key = add_key(&mut h, "other", KeyAlgorithm::P256);
+    let other = issue(&mut h, "Other Root", other_key, "CA", None);
+    ws(&mut h).set_trusted(&root, false).unwrap();
+    h.run();
+    let ws_ref = h.state().ws.open.as_ref().unwrap();
+    assert!(ws_ref.is_trusted(&other) && !ws_ref.is_trusted(&root));
+    assert_eq!(ws_ref.trusted_cas().len(), 1);
+    clear_toasts(&mut h);
+    validate_view::run(h.state_mut());
+    h.run();
+    let result = h.state().pki.validate.result.clone().expect("a verdict");
+    assert_ne!(result.verdict, Verdict::Valid, "{:?}", toasts(&h));
+    assert!(result.certs.iter().all(|c| !c.is_anchor));
+    assert!(
+        !toasts(&h).contains(&NO_TRUSTED_CA.to_string()),
+        "a CA is trusted, so validation ran"
+    );
+}
+
 fn ws(h: &mut Harness) -> &mut pki_core::workspace::Workspace {
     h.state_mut().ws.open.as_mut().unwrap()
 }
@@ -446,6 +497,11 @@ fn resign_edited_certificate() {
     let edited = tab_bytes(&h);
 
     click_last(&mut h, "Re-sign with workspace key…");
+    assert!(has(
+        &h,
+        "Signs the certificate again with the key you choose. Its contents stay as they are; Undo puts \
+         the old signature back."
+    ));
     let keys: Vec<String> = h
         .query_all_by_role(Role::Button)
         .filter_map(|n| n.accesskit_node().label())
@@ -502,6 +558,11 @@ fn resign_a_crl_with_its_issuers_key() {
     h.run();
     clear_toasts(&mut h);
     click_last(&mut h, "Re-sign with workspace key…");
+    assert!(has(
+        &h,
+        "Signs the CRL again with the key you choose. Its contents stay as they are; Undo puts the old \
+         signature back."
+    ));
     let keys: Vec<String> = h
         .query_all_by_role(Role::Button)
         .filter_map(|n| n.accesskit_node().label())

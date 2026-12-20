@@ -436,7 +436,11 @@ pub fn show_resign(ctx: &egui::Context, app: &mut RustyApp) {
         return;
     }
     let title = format!("Re-sign {}", pki_core::escape_text(&app.tabs[index].name));
-    let kind = object.kind_label().to_lowercase();
+    let kind = match object {
+        PkiObject::Certificate(_) => "certificate",
+        PkiObject::Crl(_) => "CRL",
+        PkiObject::Csr(_) => "request",
+    };
     let (mut chosen, mut cancel) = (None, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("resign")).show(ctx, |ui| {
         ui.set_width(420.0);
@@ -444,7 +448,8 @@ pub fn show_resign(ctx: &egui::Context, app: &mut RustyApp) {
         ui.add_space(4.0);
         ui.add(
             egui::Label::new(format!(
-                "Signs the {kind} again with the key you choose. Its contents stay as they are;                  Undo puts the old signature back."
+                "Signs the {kind} again with the key you choose. Its contents stay as they are; \
+                 Undo puts the old signature back."
             ))
             .wrap(),
         );

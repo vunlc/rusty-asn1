@@ -171,6 +171,35 @@ pub enum WorkspaceError {
     Key(#[from] KeyError),
 }
 
+/// A locked key taken out of the workspace by `Workspace::prepare_unlock`:
+/// its encrypted block and where it is. It can move to another thread.
+pub struct UnlockTask {
+    key: ItemId,
+    path: PathBuf,
+    index: usize,
+    block: crate::pem::PemBlock,
+}
+
+impl UnlockTask {
+    /// Decrypts the key with `password`, for `Workspace::finish_unlock`.
+    pub fn run(self, password: &str) -> Result<Unlocked, WorkspaceError> {
+        let key = Arc::new(PrivateKey::from_pem_block_with_password(&self.block, password)?.key);
+        let spki = key.spki();
+        Ok(Unlocked {
+            task: self,
+            key,
+            spki,
+        })
+    }
+}
+
+/// A key `UnlockTask::run` decrypted.
+pub struct Unlocked {
+    task: UnlockTask,
+    key: Arc<PrivateKey>,
+    spki: Option<Spki>,
+}
+
 /// What a signature covers, for finding the certificate whose key made it.
 #[derive(Debug, Clone, Copy)]
 pub struct SignedData<'a> {
@@ -478,17 +507,54 @@ impl Workspace {
     }
 
     /// Decrypts a locked key for this session. The file stays encrypted.
+    /// `prepare_unlock`, `UnlockTask::run` and `finish_unlock` in one go.
     pub fn unlock(&mut self, key: &ItemId, password: &str) -> Result<(), WorkspaceError> {
+        match self.prepare_unlock(key)? {
+            None => Ok(()),
+            Some(task) => self.finish_unlock(task.run(password)?),
+        }
+    }
+
+    /// What unlocking `key` needs, taken out of the workspace, so the key
+    /// derivation (seconds, for a costly one) can run on another thread.
+    /// `None` when the key is unlocked already.
+    pub fn prepare_unlock(&self, key: &ItemId) -> Result<Option<UnlockTask>, WorkspaceError> {
         let Some(k) = self.key(key) else {
             return Err(WorkspaceError::Refused(NOT_HERE.into()));
         };
         if matches!(k.state, KeyState::Ready(_)) {
-            return Ok(());
+            return Ok(None);
         }
-        let (path, index) = (k.file.path.clone(), k.file.index);
-        let (private, spki) = self.cache.unlock(&path, index, password)?;
-        if let Some(k) = self.keys.iter_mut().find(|k| k.id == *key) {
-            k.state = KeyState::Ready(private);
+        let block = self
+            .cache
+            .locked_block(&k.file.path, k.file.index)
+            .ok_or_else(|| WorkspaceError::Refused("This key isn't locked.".into()))?
+            .clone();
+        Ok(Some(UnlockTask {
+            key: *key,
+            path: k.file.path.clone(),
+            index: k.file.index,
+            block,
+        }))
+    }
+
+    /// Keeps a key `UnlockTask::run` decrypted for this session, unless its
+    /// file changed meanwhile.
+    pub fn finish_unlock(&mut self, unlocked: Unlocked) -> Result<(), WorkspaceError> {
+        let Unlocked { task, key, spki } = unlocked;
+        if !self.cache.set_unlocked(
+            &task.path,
+            task.index,
+            &task.block,
+            key.clone(),
+            spki.clone(),
+        ) {
+            return Err(WorkspaceError::Refused(
+                "This key's file changed while it was being unlocked. Unlock it again.".into(),
+            ));
+        }
+        if let Some(k) = self.keys.iter_mut().find(|k| k.id == task.key) {
+            k.state = KeyState::Ready(key);
             k.spki = spki;
         }
         self.link();
@@ -1515,6 +1581,52 @@ mod tests {
         assert_eq!(ws.display_name(&id), "Fixed");
         ws.set_name(&id, "Other").unwrap();
         assert_eq!(on_disk(root).items[&id.hex()].name, "Other");
+    }
+
+    /// New 3: the key derivation runs away from the workspace (another thread), and a key whose file
+    /// changed meanwhile isn't kept.
+    #[test]
+    fn unlock_runs_on_another_thread() {
+        let (dir, mut ws) = new_ws();
+        let root = dir.path();
+        put_key(root, "keys/enc.key", &raw_fixture("m3/p256-enc-aes256.key"));
+        ws.rescan();
+        let id = ws.keys[0].id;
+        let task = ws.prepare_unlock(&id).unwrap().expect("locked");
+        let wrong = ws.prepare_unlock(&id).unwrap().unwrap();
+        let unlocked = std::thread::spawn(move || task.run(PW))
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            std::thread::spawn(move || wrong.run("nope"))
+                .join()
+                .unwrap(),
+            Err(WorkspaceError::Key(KeyError::WrongPassword))
+        ));
+        let generation = ws.generation;
+        ws.finish_unlock(unlocked).unwrap();
+        assert!(ws.generation > generation);
+        assert!(matches!(ws.key(&id).unwrap().state, KeyState::Ready(_)));
+        assert!(
+            ws.prepare_unlock(&id).unwrap().is_none(),
+            "unlocked already"
+        );
+
+        // Another encrypted key replaces the file while its old key is being unlocked.
+        let (dir, mut ws) = new_ws();
+        let root = dir.path();
+        put_key(root, "keys/enc.key", &raw_fixture("m3/p256-enc-aes256.key"));
+        ws.rescan();
+        let id = ws.keys[0].id;
+        let unlocked = ws.prepare_unlock(&id).unwrap().unwrap().run(PW).unwrap();
+        put_key(root, "keys/enc.key", &raw_fixture("m3/p256-enc-scrypt.key"));
+        ws.rescan();
+        assert_eq!(
+            ws.finish_unlock(unlocked).unwrap_err().to_string(),
+            "This key's file changed while it was being unlocked. Unlock it again."
+        );
+        assert!(ws.keys.iter().all(|k| matches!(k.state, KeyState::Locked)));
     }
 
     #[test]

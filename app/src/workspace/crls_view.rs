@@ -140,7 +140,10 @@ pub fn generate_confirmed(app: &mut RustyApp) {
 /// One table row, read out of the workspace before drawing.
 struct RowData {
     id: ItemId,
+    /// Escaped, for showing.
     name: String,
+    /// As read, for sorting (as on the Keys screen).
+    raw_name: String,
     number: String,
     this_update: String,
     next_update: String,
@@ -157,6 +160,7 @@ fn rows(ws: &Workspace, filter: &str, sort: super::SortState) -> Vec<RowData> {
         .map(|w| RowData {
             id: w.id,
             name: escape_text(&ws.display_name(&w.id)),
+            raw_name: ws.display_name(&w.id),
             number: w.crl.crl_number().unwrap_or_else(|| "–".to_owned()),
             this_update: w.crl.this_update.format(DATE_FORMAT).to_string(),
             next_update: w
@@ -173,7 +177,7 @@ fn rows(ws: &Workspace, filter: &str, sort: super::SortState) -> Vec<RowData> {
                 || r.issuer.to_lowercase().contains(&query)
         })
         .collect();
-    sort.apply(&mut rows, |r| r.name.clone(), |r| r.next);
+    sort.apply(&mut rows, |r| r.raw_name.clone(), |r| r.next);
     rows
 }
 

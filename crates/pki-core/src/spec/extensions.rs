@@ -248,8 +248,15 @@ fn eku_oid(name: &str) -> Option<ObjectIdentifier> {
         })
 }
 
+/// A URI GeneralName. One `URI:` prefix, as in the subject alternative
+/// names, is allowed and dropped, so it isn't written twice.
 fn uri_name(field: &'static str, uri: &str) -> Result<Vec<u8>, SpecError> {
-    parse_general_name(&format!("URI:{}", uri.trim())).map_err(|m| SpecError::new(field, m))
+    let uri = uri.trim();
+    let uri = match uri.get(..4) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("URI:") => uri[4..].trim_start(),
+        _ => uri,
+    };
+    parse_general_name(&format!("URI:{uri}")).map_err(|m| SpecError::new(field, m))
 }
 
 fn join(parts: &[Vec<u8>]) -> Vec<&[u8]> {
@@ -577,6 +584,32 @@ mod tests {
         let bc = find(&exts, &oids::BASIC_CONSTRAINTS);
         assert_eq!(bc.value, [0x30, 0x03, 0x01, 0x01, 0xFF]);
         assert!(bc.critical);
+    }
+
+    /// T4-1: a `URI:` prefix typed into a URI list is dropped, never encoded
+    /// as part of the address.
+    #[test]
+    fn uri_prefix_is_not_encoded_twice() {
+        let leaf = cert("leaf.pem");
+        let ctx = ExtContext {
+            subject_cn: None,
+            subject_spki: &leaf.spki,
+            issuer: None,
+        };
+        let spec = |uri: &str| ExtensionSpec {
+            crl_distribution_points: vec![uri.into()],
+            ocsp: vec![uri.into()],
+            ca_issuers: vec![uri.into()],
+            ..Default::default()
+        };
+        let plain = encode_extensions(&spec("http://x.test/a"), &ctx).unwrap();
+        for typed in ["URI:http://x.test/a", " uri: http://x.test/a "] {
+            let exts = encode_extensions(&spec(typed), &ctx).unwrap();
+            assert_eq!(exts.len(), 2);
+            for (a, b) in exts.iter().zip(&plain) {
+                assert_eq!(a.value, b.value, "{typed}");
+            }
+        }
     }
 
     #[test]

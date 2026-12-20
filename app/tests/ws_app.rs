@@ -299,8 +299,77 @@ fn pkcs12_export_reads_back_with_its_password() {
     );
     assert_eq!(
         h.state().toasts.last().unwrap().text,
-        "Exported api.example.test to api.p12."
+        "Exported api.example.test to api.p12, with its private key."
     );
+    // With its key here and unlocked, the panel has nothing to warn about.
+    transfer::open_export(
+        h.state_mut(),
+        leaf,
+        Some(ExportFormat::Pkcs12 { legacy: false }),
+    );
+    h.run();
+    assert!(!has(&h, "This file will hold certificates only."));
+    assert!(!has(
+        &h,
+        "The key is locked. Unlock it on the Keys screen to include it."
+    ));
+}
+
+/// New 2: a PKCS#12 export without the key (not in the workspace, or locked) says so in the panel and the
+/// toast.
+#[test]
+fn pkcs12_export_says_when_the_key_is_left_out() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    std::fs::copy(fixture_path("root.pem"), dir.join("certs/root.pem")).unwrap();
+    workspace::rescan(h.state_mut());
+    let root = h.state().ws.open.as_ref().unwrap().certs[0].id;
+    transfer::open_export(
+        h.state_mut(),
+        root,
+        Some(ExportFormat::Pkcs12 { legacy: true }),
+    );
+    h.run();
+    assert!(has(&h, "This file will hold certificates only."));
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("root.p12");
+    transfer::export_to(
+        h.state_mut(),
+        root,
+        ExportFormat::Pkcs12 { legacy: true },
+        Some("rusty-test"),
+        &path,
+    )
+    .unwrap();
+    assert!(
+        h.state()
+            .toasts
+            .last()
+            .unwrap()
+            .text
+            .ends_with("to root.p12, certificates only."),
+        "{}",
+        h.state().toasts.last().unwrap().text
+    );
+
+    // A locked key may be the certificate's: unlocking it is the way to include it.
+    std::fs::copy(
+        fixture_path("m3/p256-enc-aes256.key"),
+        dir.join("keys/enc.key"),
+    )
+    .unwrap();
+    workspace::rescan(h.state_mut());
+    transfer::open_export(
+        h.state_mut(),
+        root,
+        Some(ExportFormat::Pkcs12 { legacy: false }),
+    );
+    h.run();
+    assert!(has(
+        &h,
+        "The key is locked. Unlock it on the Keys screen to include it."
+    ));
+    assert!(!has(&h, "This file will hold certificates only."));
 }
 
 #[test]

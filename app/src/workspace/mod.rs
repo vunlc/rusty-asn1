@@ -86,7 +86,9 @@ pub fn create_at(app: &mut RustyApp, dir: &Path) -> bool {
     open_inner(app, dir, false)
 }
 
-fn open_inner(app: &mut RustyApp, dir: &Path, announce_made: bool) -> bool {
+/// Unsaved template edits are asked about first: then this returns false, and the workspace opens once they
+/// are saved or discarded.
+pub(crate) fn open_inner(app: &mut RustyApp, dir: &Path, announce_made: bool) -> bool {
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     // The workspace that is open already: read it again, and keep what the screens show.
     let already_open = app
@@ -100,6 +102,13 @@ fn open_inner(app: &mut RustyApp, dir: &Path, announce_made: bool) -> bool {
         app.settings.workspaces.last = Some(dir);
         app.save_settings();
         return true;
+    }
+    let then = templates_view::Pending::OpenWorkspace {
+        dir: dir.clone(),
+        announce: announce_made,
+    };
+    if templates_view::ask_before(app, then) {
+        return false;
     }
     let made = !dir.join(META_FILE).is_file();
     match Workspace::open(&dir) {
@@ -139,6 +148,11 @@ fn set_open(app: &mut RustyApp, ws: Option<Workspace>) {
     {
         app.toast("The key that was being generated was dropped because the workspace changed.");
     }
+    // The Certificates screen's dialogs act on an item of the old workspace (New 7).
+    let certs = &mut app.pki.certs;
+    certs.renew = None;
+    certs.revoke = None;
+    certs.unrevoke = None;
     let was_focused = app.ws.was_focused;
     let screen_rect = app.ws.screen_rect;
     let home = app.ws.home.take();
@@ -153,8 +167,11 @@ fn set_open(app: &mut RustyApp, ws: Option<Workspace>) {
     };
 }
 
-/// Close the workspace; it isn't reopened at the next start-up.
+/// Close the workspace; it isn't reopened at the next start-up. Unsaved template edits are asked about first.
 pub fn close(app: &mut RustyApp) {
+    if templates_view::ask_before(app, templates_view::Pending::CloseWorkspace) {
+        return;
+    }
     set_open(app, None);
     app.settings.workspaces.last = None;
     app.save_settings();

@@ -46,12 +46,20 @@ pub struct TemplatesState {
     pub pending: Option<Pending>,
 }
 
-/// What replaces the editor's template, once the unsaved changes are dealt with.
+/// What replaces the editor's template, once the unsaved changes are dealt with: another template, or
+/// leaving the workspace (switching, closing, quitting the app), which drops the editor (FW-3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
     Select(TemplateRef),
     New,
     Duplicate(TemplateRef),
+    /// Open the workspace in `dir` (`announce`: toast when the folder becomes one).
+    OpenWorkspace {
+        dir: PathBuf,
+        announce: bool,
+    },
+    CloseWorkspace,
+    Quit,
 }
 
 impl TemplatesState {
@@ -225,7 +233,25 @@ fn run(app: &mut RustyApp, to: Pending) {
         Pending::Select(which) => select(app, which),
         Pending::New => new_template(app),
         Pending::Duplicate(from) => duplicate(app, from),
+        Pending::OpenWorkspace { dir, announce } => {
+            super::open_inner(app, &dir, announce);
+        }
+        Pending::CloseWorkspace => super::close(app),
+        // The window is asked to close again, and goes on with the other questions it asks.
+        Pending::Quit => app.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
     }
+}
+
+/// With unsaved changes in the template editor, ask Save / Discard / Cancel on the Templates screen before
+/// `then`, and return true: `then` runs once they are saved or discarded. Without, return false.
+pub fn ask_before(app: &mut RustyApp, then: Pending) -> bool {
+    if !app.ws.templates.dirty() {
+        return false;
+    }
+    app.ws.templates.pending = Some(then);
+    app.palette = None;
+    app.screen = crate::app::Screen::Templates;
+    true
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustyApp) {
@@ -568,7 +594,10 @@ fn pending_modal(ctx: &egui::Context, app: &mut RustyApp) {
             run(app, to);
         }
     } else if discard {
-        app.ws.templates.pending = None;
+        let state = &mut app.ws.templates;
+        state.pending = None;
+        state.editing = None;
+        state.saved = None;
         run(app, to);
     } else if cancel {
         app.ws.templates.pending = None;

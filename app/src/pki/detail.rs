@@ -556,9 +556,8 @@ fn workspace_card(ui: &mut Ui, w: &WorkspaceCert, actions: &mut Vec<DetailAction
     let mut push = |action| actions.push(DetailAction::Workspace { id, action });
     card(ui, |ui| {
         row(ui, "Name", |ui| {
-            // The name is data: shown escaped, and saved as it was shown and edited.
-            if let Some(name) = saved_field(ui, ("ws-cert-name", id), "Name", &escape_text(&w.name))
-            {
+            // The name is edited as it is, unescaped: escaping is only for showing it (New 1).
+            if let Some(name) = saved_field(ui, ("ws-cert-name", id), "Name", &w.name) {
                 push(WorkspaceAction::Rename(name));
             }
         });

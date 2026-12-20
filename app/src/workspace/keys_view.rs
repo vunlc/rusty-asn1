@@ -6,10 +6,10 @@
 
 use super::transfer;
 use crate::app::{RustyApp, Screen};
-use crate::pki::Job;
 use crate::pki::detail::{
     card, copy_row, icon, icon_button, mono, primary_button, row, semibold, weak,
 };
+use crate::pki::{Job, spawn};
 use crate::theme::Palette;
 use crate::{fonts, icons};
 use egui::{
@@ -20,7 +20,9 @@ use pki_core::cert::colon_hex;
 use pki_core::escape_text;
 use pki_core::key::KeyKind;
 use pki_core::privkey::{KeyAlgorithm, KeyError, KeyFormat, PrivateKey};
-use pki_core::workspace::{ExportFormat, ItemId, KeyState, Workspace, WsKey};
+use pki_core::workspace::{
+    ExportFormat, ItemId, KeyState, Unlocked, Workspace, WorkspaceError, WsKey,
+};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
@@ -70,6 +72,8 @@ struct UnlockPrompt {
     /// Why the last attempt failed (display-ready).
     error: Option<String>,
     focus: bool,
+    /// The key derivation, running as a job (it can take seconds); the prompt waits for it.
+    job: Option<Job<Result<Unlocked, WorkspaceError>>>,
 }
 
 /// What the user chose this frame; applied after drawing, when nothing is borrowed.
@@ -349,6 +353,7 @@ fn apply(app: &mut RustyApp, actions: Vec<Action>) {
                     password: Zeroizing::default(),
                     error: None,
                     focus: true,
+                    job: None,
                 });
             }
             Action::Delete(id) => transfer::confirm_delete(app, id),
@@ -732,9 +737,9 @@ fn name_editor(
         if !field.has_focus() && !field.lost_focus() {
             field.request_focus();
         }
-        // Enter saves, and so does clicking elsewhere; Escape cancels.
+        // Enter saves, and so does clicking elsewhere; Escape cancels. An unchanged name isn't saved.
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
-        if field.lost_focus() && !escape {
+        if field.lost_focus() && !escape && text.trim() != name {
             actions.push(Action::SaveName(id, text.clone()));
         }
         if escape || field.lost_focus() {
@@ -853,6 +858,7 @@ fn unlock_modal(ctx: &egui::Context, app: &mut RustyApp) {
     };
     let name = ws.display_name(&prompt.id);
     let shown = escape_text(&name);
+    let running = prompt.job.is_some();
     let (mut submit, mut cancel) = (false, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("unlock_key")).show(ctx, |ui| {
         ui.set_width(380.0);
@@ -879,9 +885,15 @@ fn unlock_modal(ctx: &egui::Context, app: &mut RustyApp) {
         if let Some(error) = &prompt.error {
             ui.add(Label::new(crimson(error.as_str())).wrap());
         }
+        if running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Unlocking…");
+            });
+        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui.button("Unlock").clicked() {
+            if ui.add_enabled(!running, Button::new("Unlock")).clicked() {
                 submit = true;
             }
             if ui.button("Cancel").clicked() {
@@ -889,14 +901,37 @@ fn unlock_modal(ctx: &egui::Context, app: &mut RustyApp) {
             }
         });
     });
+    // Cancel drops a running job and its result.
     if cancel || (modal.should_close() && !submit) {
         return;
     }
-    if submit {
-        let Some(ws) = app.ws.open.as_mut() else {
+    if submit && !running {
+        let Some(ws) = app.ws.open.as_ref() else {
             return;
         };
-        match ws.unlock(&prompt.id, &prompt.password) {
+        match ws.prepare_unlock(&prompt.id) {
+            Ok(Some(task)) => {
+                // The job holds its own copy of the password, wiped when it ends.
+                let password = prompt.password.clone();
+                prompt.error = None;
+                prompt.job = Some(spawn(&app.pki.jobs, &app.ctx, move || task.run(&password)));
+            }
+            Ok(None) => {
+                app.toast(format!("Unlocked {shown} for this session."));
+                return;
+            }
+            Err(e) => prompt.error = Some(e.to_string()),
+        }
+    }
+    let finished = prompt.job.as_mut().and_then(Job::poll);
+    if let Some(result) = finished {
+        prompt.job = None;
+        let kept = match (result, app.ws.open.as_mut()) {
+            (Ok(unlocked), Some(ws)) => ws.finish_unlock(unlocked),
+            (Err(e), _) => Err(e),
+            (Ok(_), None) => return,
+        };
+        match kept {
             Ok(()) => {
                 app.toast(format!("Unlocked {shown} for this session."));
                 super::drain_notices(app);
