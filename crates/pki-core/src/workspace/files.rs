@@ -33,9 +33,23 @@ pub fn slug(name: &str) -> String {
     // Only ASCII is left, so bytes are characters.
     let short = trimmed[..trimmed.len().min(MAX_SLUG)].trim_matches(edge);
     if short.is_empty() {
-        "item".to_string()
+        return "item".to_string();
+    }
+    // Windows opens a device for these names, whatever the extension.
+    let (base, rest) = short.split_at(short.find('.').unwrap_or(short.len()));
+    if is_device_name(base) {
+        format!("{base}-item{rest}")
     } else {
         short.to_string()
+    }
+}
+
+/// CON, PRN, AUX, NUL, COM0–COM9 and LPT0–LPT9, in lowercase.
+fn is_device_name(base: &str) -> bool {
+    match base.as_bytes() {
+        b"con" | b"prn" | b"aux" | b"nul" => true,
+        [b'c', b'o', b'm', d] | [b'l', b'p', b't', d] => d.is_ascii_digit(),
+        _ => false,
     }
 }
 
@@ -85,6 +99,13 @@ pub fn write_new(
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(not_written(&rel, &e)),
         };
+        // Whatever was opened isn't ours to remove unless it is a new file.
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(WorkspaceError::Refused(format!(
+                "{} isn't a file, so nothing was written.",
+                rel.display()
+            )));
+        }
         if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
             drop(file);
             let _ = fs::remove_file(&path);
@@ -216,6 +237,16 @@ mod tests {
         assert_eq!(slug("Ünïcode name"), "n-code-name");
         assert_eq!(slug(&"a".repeat(100)).len(), 64);
         assert_eq!(slug(&format!("{}-b", "a".repeat(63))), "a".repeat(63));
+        // Windows device names, with or without an extension.
+        assert_eq!(slug("CON"), "con-item");
+        assert_eq!(slug("nul.txt"), "nul-item.txt");
+        assert_eq!(slug("Com1"), "com1-item");
+        assert_eq!(slug("lpt9.tar.gz"), "lpt9-item.tar.gz");
+        assert_eq!(slug("aux"), "aux-item");
+        assert_eq!(slug("prn"), "prn-item");
+        assert_eq!(slug("console"), "console");
+        assert_eq!(slug("com10"), "com10");
+        assert_eq!(slug("aux-1"), "aux-1");
     }
 
     #[test]
@@ -266,15 +297,22 @@ mod tests {
         let path = root.join("keys/shared.pem");
         fs::write(&path, shared.as_bytes()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        // Any group or other bit counts, not only read.
+        let group = PrivateKey::generate(KeyAlgorithm::P256)
+            .unwrap()
+            .storage_pem()
+            .unwrap();
+        let path = root.join("keys/group.pem");
+        fs::write(&path, group.as_bytes()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).unwrap();
         let notices = ws.rescan();
-        assert_eq!(
-            notices,
-            vec![
-                "keys/shared.pem can be read by other users. Rusty ASN.1 keeps key files \
+        let notice = |file: &str| {
+            format!(
+                "keys/{file} can be read by other users. Rusty ASN.1 keeps key files \
                  owner-only (0600)."
-                    .to_string()
-            ]
-        );
+            )
+        };
+        assert_eq!(notices, vec![notice("group.pem"), notice("shared.pem")]);
         let modes: Vec<_> = ws
             .keys
             .iter()
@@ -283,6 +321,7 @@ mod tests {
         assert_eq!(
             modes,
             vec![
+                (PathBuf::from("keys/group.pem"), Some(0o620)),
                 (PathBuf::from("keys/own.pem"), Some(0o600)),
                 (PathBuf::from("keys/shared.pem"), Some(0o644)),
             ]
