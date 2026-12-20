@@ -1,0 +1,155 @@
+//! `workspace.json`: names, comments, trust and revocation records, keyed
+//! by item id. It never holds private keys or passwords.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+
+use asn1_core::input::MAX_INPUT_BYTES;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::WorkspaceError;
+use crate::cert::Certificate;
+
+/// The file name of a workspace's metadata, in its root folder.
+pub const META_FILE: &str = "workspace.json";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Meta {
+    /// 1.
+    pub version: u32,
+    /// Names and comments, by `ItemId::hex`.
+    pub items: BTreeMap<String, ItemMeta>,
+    /// Certificates trusted as anchors for validation, by `ItemId::hex`.
+    pub trusted: BTreeSet<String>,
+    /// Revocation records, by `ca_id` of the CA certificate.
+    pub cas: BTreeMap<String, CaState>,
+}
+
+impl Default for Meta {
+    fn default() -> Meta {
+        Meta {
+            version: 1,
+            items: BTreeMap::new(),
+            trusted: BTreeSet::new(),
+            cas: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemMeta {
+    pub name: String,
+    pub comment: String,
+    pub created: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaState {
+    /// The number of the last CRL generated.
+    pub crl_number: u64,
+    pub revoked: Vec<Revocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Revocation {
+    /// The certificate's serial bytes as hex.
+    pub serial: String,
+    pub date: DateTime<Utc>,
+    /// The RFC 5280 name, as `RevocationReason::rfc_name` gives it.
+    pub reason: String,
+    pub invalidity_date: Option<DateTime<Utc>>,
+}
+
+/// Identifies a CA across renewals of its certificate: hex SHA-256 of the
+/// subject DER followed by the SubjectPublicKeyInfo DER.
+pub fn ca_id(cert: &Certificate) -> String {
+    let mut h = Sha256::new();
+    h.update(&cert.subject.der);
+    h.update(&cert.spki.der);
+    hex::encode(h.finalize())
+}
+
+/// Reads `workspace.json`; `None` when there is none. A file that can't be
+/// read is an error, and is left as it is.
+pub(super) fn load(root: &Path) -> Result<Option<Meta>, WorkspaceError> {
+    let path = root.join(META_FILE);
+    let unreadable = |detail: String| {
+        WorkspaceError::Refused(format!(
+            "{META_FILE} can't be read: {detail}. Fix or remove it, then open the workspace again."
+        ))
+    };
+    // A FIFO or device would block or never end.
+    match fs::metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(unreadable("it isn't a file".into())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(e.to_string())),
+    }
+    let file = fs::File::open(&path).map_err(|e| unreadable(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| unreadable(e.to_string()))?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(unreadable("it is larger than 16 MiB".into()));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| unreadable(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crl::RevocationReason;
+    use crate::test_util::fixture;
+    use chrono::TimeZone;
+
+    #[test]
+    fn meta_round_trips_with_rfc_reason_names() {
+        let t = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let mut meta = Meta::default();
+        meta.items.insert(
+            "ab".repeat(32),
+            ItemMeta {
+                name: "My root".into(),
+                comment: "Offline".into(),
+                created: Some(t),
+            },
+        );
+        meta.trusted.insert("ab".repeat(32));
+        meta.cas.insert(
+            "cd".repeat(32),
+            CaState {
+                crl_number: 2,
+                revoked: vec![Revocation {
+                    serial: "1001".into(),
+                    date: t,
+                    reason: RevocationReason::KeyCompromise.rfc_name().into(),
+                    invalidity_date: None,
+                }],
+            },
+        );
+        let json = serde_json::to_string(&meta).unwrap();
+        assert!(json.contains("\"keyCompromise\""), "{json}");
+        assert!(json.contains("2026-06-01T12:00:00Z"), "{json}");
+        assert_eq!(serde_json::from_str::<Meta>(&json).unwrap(), meta);
+        // Missing fields take their defaults.
+        assert_eq!(serde_json::from_str::<Meta>("{}").unwrap(), Meta::default());
+    }
+
+    #[test]
+    fn ca_id_hashes_subject_and_key() {
+        let cert = Certificate::from_der(&fixture("root.pem")).unwrap();
+        let mut both = cert.subject.der.clone();
+        both.extend_from_slice(&cert.spki.der);
+        assert_eq!(ca_id(&cert), hex::encode(Sha256::digest(&both)));
+    }
+}

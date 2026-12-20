@@ -1,0 +1,559 @@
+//! Scanning a workspace folder: what each file holds, cached by length,
+//! modification time and mode so unchanged files aren't parsed again, then
+//! deduplicated by id and linked.
+//!
+//! Notices are given when a file is first seen or has changed, so a
+//! rescan of an unchanged folder is quiet.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use asn1_core::input::MAX_INPUT_BYTES;
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use super::meta::ca_id;
+use super::{
+    ItemId, KeyState, SUBFOLDERS, SignedData, Slot, Workspace, WorkspaceError, WsCert, WsCrl,
+    WsCsr, WsFile, WsKey, WsTemplate,
+};
+use crate::cert::Certificate;
+use crate::crl::Crl;
+use crate::csr::Csr;
+use crate::import::{self, Found};
+use crate::key::Spki;
+use crate::pem::{self, PemBlock};
+use crate::privkey::{KeyFormat, PrivateKey};
+use crate::source::PkiObject;
+use crate::spec::template::Template;
+
+/// Files read per folder.
+const MAX_FILES: usize = 10_000;
+
+/// What the last scan read.
+#[derive(Debug, Default)]
+pub(super) struct Cache {
+    files: BTreeMap<PathBuf, Scanned>,
+    /// The notice last given about each folder (too many files, unreadable).
+    folder_notes: BTreeMap<&'static str, String>,
+    /// Whether a certificate's key verifies a CRL, by (CRL, certificate).
+    /// Ids are content hashes, so an answer never goes stale.
+    crl_signers: HashMap<(ItemId, ItemId), bool>,
+}
+
+/// Identifies a version of a file without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    mode: Option<u32>,
+}
+
+impl Stamp {
+    fn of(stat: &fs::Metadata) -> Stamp {
+        Stamp {
+            len: stat.len(),
+            modified: stat.modified().ok(),
+            mode: mode_bits(stat),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn mode_bits(stat: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(stat.mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn mode_bits(_: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+#[derive(Debug)]
+struct Scanned {
+    stamp: Stamp,
+    pem: bool,
+    content: Content,
+}
+
+#[derive(Debug)]
+enum Content {
+    /// Too large, unreadable, or nothing usable (a notice said why).
+    Nothing,
+    Template(Box<Template>),
+    /// Everything in the file, in file order.
+    Items(Vec<Entry>),
+}
+
+#[derive(Debug)]
+enum Entry {
+    Key {
+        id: ItemId,
+        key: Arc<PrivateKey>,
+        spki: Option<Spki>,
+        format: KeyFormat,
+    },
+    /// An encrypted key, and the key itself once unlocked this session.
+    Locked {
+        id: ItemId,
+        format: KeyFormat,
+        block: PemBlock,
+        unlocked: Option<(Arc<PrivateKey>, Option<Spki>)>,
+    },
+    Cert(ItemId, Arc<Certificate>),
+    Csr(ItemId, Arc<Csr>),
+    Crl(ItemId, Arc<Crl>),
+    /// A PKCS#12 file: it counts as an object but needs a password.
+    Pfx,
+}
+
+impl Entry {
+    fn id(&self) -> Option<ItemId> {
+        match self {
+            Entry::Key { id, .. } | Entry::Locked { id, .. } => Some(*id),
+            Entry::Cert(id, _) | Entry::Csr(id, _) | Entry::Crl(id, _) => Some(*id),
+            Entry::Pfx => None,
+        }
+    }
+
+    fn is_key(&self) -> bool {
+        matches!(self, Entry::Key { .. } | Entry::Locked { .. })
+    }
+}
+
+impl Cache {
+    /// Decrypts the locked key at `index` in `path` and keeps it for the
+    /// session (until the file changes).
+    pub(super) fn unlock(
+        &mut self,
+        path: &Path,
+        index: usize,
+        password: &str,
+    ) -> Result<(Arc<PrivateKey>, Option<Spki>), WorkspaceError> {
+        let entry = self.files.get_mut(path).and_then(|f| match &mut f.content {
+            Content::Items(entries) => entries.get_mut(index),
+            _ => None,
+        });
+        let Some(Entry::Locked {
+            block, unlocked, ..
+        }) = entry
+        else {
+            return Err(WorkspaceError::Refused("This key isn't locked.".into()));
+        };
+        let key = Arc::new(PrivateKey::from_pem_block_with_password(block, password)?.key);
+        let spki = key.spki();
+        *unlocked = Some((key.clone(), spki.clone()));
+        Ok((key, spki))
+    }
+}
+
+impl Workspace {
+    /// Reads the folders, rebuilds the lists and links, and drops metadata
+    /// of items that are gone. Returns notices.
+    pub(super) fn scan(&mut self) -> Vec<String> {
+        let mut notices = Vec::new();
+        let mut previous = std::mem::take(&mut self.cache.files);
+        let mut changed = false;
+        for sub in SUBFOLDERS {
+            for name in self.list_folder(sub, &mut notices) {
+                let rel = Path::new(sub).join(&name);
+                let path = self.root.join(&rel);
+                let shown = format!("{sub}/{}", name.to_string_lossy());
+                // Follows symlinks: a link counts as the file it points to.
+                let stat = match fs::metadata(&path) {
+                    Ok(stat) if stat.is_file() => stat,
+                    // Folders, devices, FIFOs, links to nothing, and files
+                    // deleted since the listing.
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        notices.push(format!("{shown} couldn't be read: {e}."));
+                        continue;
+                    }
+                };
+                let stamp = Stamp::of(&stat);
+                if let Some(old) = previous.remove(&rel)
+                    && old.stamp == stamp
+                {
+                    self.cache.files.insert(rel, old);
+                    continue;
+                }
+                changed = true;
+                let scanned = read_file(&path, sub, &shown, stamp, &mut notices);
+                self.cache.files.insert(rel, scanned);
+            }
+        }
+        // Whatever is left was deleted.
+        changed |= !previous.is_empty();
+        self.rebuild();
+        changed |= self.prune_meta(&mut notices);
+        if changed {
+            self.generation += 1;
+        }
+        notices
+    }
+
+    /// The names in `sub`, sorted, without dot files: at most `MAX_FILES`.
+    fn list_folder(&mut self, sub: &'static str, notices: &mut Vec<String>) -> Vec<OsString> {
+        let mut names = Vec::new();
+        let note = match fs::read_dir(self.root.join(sub)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => Some(format!("The folder {sub}/ couldn't be read: {e}.")),
+            Ok(entries) => {
+                let mut full = false;
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.as_encoded_bytes().starts_with(b".") {
+                        continue;
+                    }
+                    if names.len() == MAX_FILES {
+                        full = true;
+                        break;
+                    }
+                    names.push(name);
+                }
+                full.then(|| format!("Only the first {MAX_FILES} files in {sub}/ were read."))
+            }
+        };
+        names.sort();
+        match note {
+            Some(note) => {
+                if self.cache.folder_notes.get(sub) != Some(&note) {
+                    notices.push(note.clone());
+                    self.cache.folder_notes.insert(sub, note);
+                }
+            }
+            None => {
+                self.cache.folder_notes.remove(sub);
+            }
+        }
+        names
+    }
+
+    /// The lists from the cache: files in sorted path order, each id once.
+    fn rebuild(&mut self) {
+        let (mut keys, mut certs, mut requests, mut crls) = (vec![], vec![], vec![], vec![]);
+        let mut templates = vec![];
+        let mut seen = HashSet::new();
+        for (path, scanned) in &self.cache.files {
+            let entries = match &scanned.content {
+                Content::Nothing => continue,
+                Content::Template(template) => {
+                    templates.push(WsTemplate {
+                        path: path.clone(),
+                        template: (**template).clone(),
+                    });
+                    continue;
+                }
+                Content::Items(entries) => entries,
+            };
+            let file = |index| WsFile {
+                path: path.clone(),
+                index,
+                objects_in_file: entries.len(),
+                modified: scanned.stamp.modified.map(DateTime::<Utc>::from),
+            };
+            for (index, entry) in entries.iter().enumerate() {
+                let Some(id) = entry.id() else { continue };
+                if !seen.insert(id) {
+                    continue;
+                }
+                let key = |state, spki, format, kind_label| WsKey {
+                    id,
+                    file: file(index),
+                    state,
+                    format,
+                    spki,
+                    kind_label,
+                    mode: scanned.stamp.mode,
+                    pem: scanned.pem,
+                };
+                match entry {
+                    Entry::Key {
+                        key: k,
+                        spki,
+                        format,
+                        ..
+                    } => keys.push(key(
+                        KeyState::Ready(k.clone()),
+                        spki.clone(),
+                        *format,
+                        k.describe(),
+                    )),
+                    Entry::Locked {
+                        format, unlocked, ..
+                    } => {
+                        let (state, spki) = match unlocked {
+                            Some((k, spki)) => (KeyState::Ready(k.clone()), spki.clone()),
+                            None => (KeyState::Locked, None),
+                        };
+                        keys.push(key(state, spki, *format, "Encrypted key".into()));
+                    }
+                    Entry::Cert(_, cert) => certs.push(WsCert {
+                        id,
+                        file: file(index),
+                        cert: cert.clone(),
+                        key: None,
+                    }),
+                    Entry::Csr(_, csr) => requests.push(WsCsr {
+                        id,
+                        file: file(index),
+                        csr: csr.clone(),
+                        key: None,
+                    }),
+                    Entry::Crl(_, crl) => crls.push(WsCrl {
+                        id,
+                        file: file(index),
+                        crl: crl.clone(),
+                        issuer: None,
+                    }),
+                    Entry::Pfx => {}
+                }
+            }
+        }
+        self.keys = keys;
+        self.certs = certs;
+        self.requests = requests;
+        self.crls = crls;
+        self.templates = templates;
+        self.link();
+    }
+
+    /// Recomputes the id index and every link: certificates and requests
+    /// to the key with their public key, CRLs to the certificate that
+    /// signed them.
+    pub(super) fn link(&mut self) {
+        let mut index = HashMap::new();
+        index.extend(
+            self.keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.id, Slot::Key(i))),
+        );
+        index.extend(
+            self.certs
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.id, Slot::Cert(i))),
+        );
+        index.extend(
+            self.requests
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.id, Slot::Csr(i))),
+        );
+        index.extend(
+            self.crls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.id, Slot::Crl(i))),
+        );
+        self.index = index;
+
+        // The first key with each public key, unless a later one is ready.
+        let mut by_spki: HashMap<&[u8], &WsKey> = HashMap::new();
+        for k in &self.keys {
+            let Some(spki) = &k.spki else { continue };
+            let slot = by_spki.entry(&spki.der).or_insert(k);
+            if matches!(slot.state, KeyState::Locked) && matches!(k.state, KeyState::Ready(_)) {
+                *slot = k;
+            }
+        }
+        let key_of = |spki: &Spki| by_spki.get(spki.der.as_slice()).map(|k| k.id);
+        let cert_keys: Vec<_> = self.certs.iter().map(|c| key_of(&c.cert.spki)).collect();
+        let csr_keys: Vec<_> = self.requests.iter().map(|r| key_of(&r.csr.spki)).collect();
+
+        let mut checks = std::mem::take(&mut self.cache.crl_signers);
+        let live: HashSet<ItemId> = self.crls.iter().map(|c| c.id).collect();
+        checks.retain(|(crl, _), _| live.contains(crl));
+        let crl_issuers: Vec<_> = self
+            .crls
+            .iter()
+            .map(|w| {
+                let signed = SignedData::of_crl(&w.crl);
+                self.find_issuers(&w.crl.issuer, |c| {
+                    *checks
+                        .entry((w.id, c.id))
+                        .or_insert_with(|| signed.verified_by(&c.cert.spki))
+                })
+                .first()
+                .copied()
+            })
+            .collect();
+        self.cache.crl_signers = checks;
+
+        for (c, key) in self.certs.iter_mut().zip(cert_keys) {
+            c.key = key;
+        }
+        for (r, key) in self.requests.iter_mut().zip(csr_keys) {
+            r.key = key;
+        }
+        for (c, issuer) in self.crls.iter_mut().zip(crl_issuers) {
+            c.issuer = issuer;
+        }
+    }
+
+    /// Removes metadata whose item is gone, from memory only. Returns
+    /// whether anything was removed.
+    fn prune_meta(&mut self, notices: &mut Vec<String>) -> bool {
+        let live: HashSet<String> = self.index.keys().map(ItemId::hex).collect();
+        let mut gone = BTreeSet::new();
+        let mut keep = |id: &String| live.contains(id) || !gone.insert(id.clone());
+        self.meta.items.retain(|id, _| keep(id));
+        self.meta.trusted.retain(|id| keep(id));
+        match gone.len() {
+            0 => {}
+            1 => {
+                notices.push("Names and comments of 1 item whose file is gone were removed.".into())
+            }
+            n => notices.push(format!(
+                "Names and comments of {n} items whose files are gone were removed."
+            )),
+        }
+        let cas: HashSet<String> = self.certs.iter().map(|c| ca_id(&c.cert)).collect();
+        let before = self.meta.cas.len();
+        self.meta.cas.retain(|id, _| cas.contains(id));
+        let cas_gone = before - self.meta.cas.len();
+        match cas_gone {
+            0 => {}
+            1 => notices
+                .push("Revocation records of 1 CA whose certificate is gone were removed.".into()),
+            n => notices.push(format!(
+                "Revocation records of {n} CAs whose certificates are gone were removed."
+            )),
+        }
+        !gone.is_empty() || cas_gone > 0
+    }
+}
+
+/// Reads and classifies one file. `shown` names it in notices.
+fn read_file(
+    path: &Path,
+    sub: &str,
+    shown: &str,
+    stamp: Stamp,
+    notices: &mut Vec<String>,
+) -> Scanned {
+    let mut scanned = Scanned {
+        stamp,
+        pem: false,
+        content: Content::Nothing,
+    };
+    let too_large = || format!("{shown} is larger than 16 MiB and was skipped.");
+    if stamp.len > MAX_INPUT_BYTES as u64 {
+        notices.push(too_large());
+        return scanned;
+    }
+    let raw = match read_capped(path, stamp.len) {
+        Ok(Some(raw)) => raw,
+        // It grew since it was measured.
+        Ok(None) => {
+            notices.push(too_large());
+            return scanned;
+        }
+        Err(e) => {
+            notices.push(format!("{shown} couldn't be read: {e}."));
+            return scanned;
+        }
+    };
+    scanned.pem = pem::is_pem(&raw);
+    let json = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    if sub == "templates" && json {
+        match Template::from_json(&raw) {
+            Ok(template) => scanned.content = Content::Template(Box::new(template)),
+            Err(e) => notices.push(format!("{shown}: {e}")),
+        }
+        return scanned;
+    }
+    let classified = match import::classify(&raw) {
+        Ok(classified) => classified,
+        Err(e) => {
+            notices.push(format!("{shown}: {e}"));
+            return scanned;
+        }
+    };
+    let entries: Vec<Entry> = classified
+        .items
+        .into_iter()
+        .enumerate()
+        .map(|(index, found)| match found {
+            Found::Key(parsed) => {
+                let spki = parsed.key.spki();
+                Entry::Key {
+                    id: spki
+                        .as_ref()
+                        .map_or_else(|| file_id(&raw, index), |s| ItemId(s.sha256())),
+                    key: Arc::new(parsed.key),
+                    spki,
+                    format: parsed.format,
+                }
+            }
+            // What the file shows without a password: its bytes.
+            Found::EncryptedKey { format, block } => Entry::Locked {
+                id: file_id(&raw, index),
+                format,
+                block,
+                unlocked: None,
+            },
+            Found::Object(PkiObject::Certificate(c)) => {
+                Entry::Cert(ItemId(c.fingerprint_sha256()), c)
+            }
+            Found::Object(PkiObject::Csr(c)) => {
+                Entry::Csr(ItemId(Sha256::digest(&c.der).into()), c)
+            }
+            Found::Object(PkiObject::Crl(c)) => Entry::Crl(ItemId(c.fingerprint_sha256()), c),
+            Found::Pfx(_) => {
+                notices.push(format!(
+                    "{shown} is a PKCS#12 file, which needs its password. Import it to add \
+                     what it holds to the workspace."
+                ));
+                Entry::Pfx
+            }
+        })
+        .collect();
+    notices.extend(classified.problems.iter().map(|p| format!("{shown}: {p}")));
+    if entries.is_empty() {
+        notices.push(format!("{shown}: nothing Rusty ASN.1 can read was found."));
+    }
+    if entries.iter().any(Entry::is_key) && stamp.mode.is_some_and(|m| m & 0o044 != 0) {
+        notices.push(format!(
+            "{shown} can be read by other users. Rusty ASN.1 keeps key files owner-only (0600)."
+        ));
+    }
+    scanned.content = Content::Items(entries);
+    scanned
+}
+
+/// The id of a key whose public key the file doesn't show: SHA-256 of the
+/// file's bytes (and its position, for any key after the first).
+fn file_id(raw: &[u8], index: usize) -> ItemId {
+    let mut h = Sha256::new();
+    h.update(raw);
+    if index > 0 {
+        h.update((index as u64).to_be_bytes());
+    }
+    ItemId(h.finalize().into())
+}
+
+/// The file's bytes, or `None` when it holds more than 16 MiB. Key files
+/// are read into a buffer that is wiped when dropped.
+fn read_capped(path: &Path, len: u64) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let file = fs::File::open(path)?;
+    // Room for the whole file, so the buffer isn't reallocated (which would
+    // leave unwiped copies).
+    let mut raw = Zeroizing::new(Vec::with_capacity(
+        len.min(MAX_INPUT_BYTES as u64) as usize + 1,
+    ));
+    file.take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut raw)?;
+    Ok((raw.len() <= MAX_INPUT_BYTES).then_some(raw))
+}

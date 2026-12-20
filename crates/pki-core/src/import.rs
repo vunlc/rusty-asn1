@@ -107,12 +107,7 @@ pub(crate) enum Found {
     /// An encrypted private key, not decrypted. `block` opens it with
     /// `PrivateKey::from_pem_block_with_password`; a DER
     /// EncryptedPrivateKeyInfo is given the label `ENCRYPTED PRIVATE KEY`.
-    EncryptedKey {
-        // Read by the workspace scan, which lists the key as locked.
-        #[allow(dead_code)]
-        format: KeyFormat,
-        block: PemBlock,
-    },
+    EncryptedKey { format: KeyFormat, block: PemBlock },
     /// A certificate, CSR or CRL, including those of a PKCS#7 bundle.
     Object(PkiObject),
     /// A PKCS#12 file as DER, for `pkcs12::read_pfx` with a password. It

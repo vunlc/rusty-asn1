@@ -44,6 +44,29 @@ impl RevocationReason {
         }
     }
 
+    /// The RFC 5280 name, as stored in `workspace.json` ("keyCompromise").
+    pub fn rfc_name(self) -> &'static str {
+        match self {
+            RevocationReason::Unspecified => "unspecified",
+            RevocationReason::KeyCompromise => "keyCompromise",
+            RevocationReason::CaCompromise => "cACompromise",
+            RevocationReason::AffiliationChanged => "affiliationChanged",
+            RevocationReason::Superseded => "superseded",
+            RevocationReason::CessationOfOperation => "cessationOfOperation",
+            RevocationReason::CertificateHold => "certificateHold",
+            RevocationReason::RemoveFromCrl => "removeFromCRL",
+            RevocationReason::PrivilegeWithdrawn => "privilegeWithdrawn",
+            RevocationReason::AaCompromise => "aACompromise",
+        }
+    }
+
+    /// The reason an RFC 5280 name stands for; `None` for any other text.
+    pub fn from_rfc_name(name: &str) -> Option<RevocationReason> {
+        (0..=10)
+            .filter_map(RevocationReason::from_code)
+            .find(|r| r.rfc_name() == name)
+    }
+
     pub(crate) fn from_code(code: u8) -> Option<RevocationReason> {
         Some(match code {
             0 => RevocationReason::Unspecified,
@@ -371,6 +394,25 @@ fn bytes_to_decimal(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::test_util::{fixture, sample};
+
+    #[test]
+    fn revocation_reason_rfc_names_round_trip() {
+        let all: Vec<RevocationReason> = (0..=10).filter_map(RevocationReason::from_code).collect();
+        assert_eq!(all.len(), 10);
+        for reason in all {
+            assert_eq!(
+                RevocationReason::from_rfc_name(reason.rfc_name()),
+                Some(reason)
+            );
+        }
+        assert_eq!(RevocationReason::KeyCompromise.rfc_name(), "keyCompromise");
+        assert_eq!(RevocationReason::CaCompromise.rfc_name(), "cACompromise");
+        assert_eq!(RevocationReason::RemoveFromCrl.rfc_name(), "removeFromCRL");
+        assert_eq!(RevocationReason::AaCompromise.rfc_name(), "aACompromise");
+        assert_eq!(RevocationReason::from_rfc_name("key compromise"), None);
+        assert_eq!(RevocationReason::from_rfc_name("KeyCompromise"), None);
+        assert_eq!(RevocationReason::from_rfc_name(""), None);
+    }
 
     #[test]
     fn crl_entries_and_reason() {
