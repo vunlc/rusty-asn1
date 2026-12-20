@@ -230,6 +230,7 @@ sign nested-s3.pem 'Rusty Nested X2 CA' nested-s3.key crlsigner_ext 0x11 root.pe
 LAST=20250601000000Z
 
 # crl NAME CA.pem CAKEY NEXTUPDATE EXT_SECTION INDEX_FILE
+# LAST_UPDATE overrides the lastUpdate (thisUpdate) date.
 crl() {
     name=$1; ca=$2; cakey=$3; next=$4; sect=$5; idx=$6
     printf '01\n' > crlnumber
@@ -267,7 +268,7 @@ fullname = URI:http://crl.example.test/int.crl
 onlysomereasons = keyCompromise
 EOF
     "$O" ca -gencrl -config "ca-$name.cnf" -cert "$ca" -keyfile "$cakey" \
-        -crl_lastupdate "$LAST" -crl_nextupdate "$next" -out "$OUT/$name.crl"
+        -crl_lastupdate "${LAST_UPDATE:-$LAST}" -crl_nextupdate "$next" -out "$OUT/$name.crl"
 }
 
 : > empty.txt
@@ -287,6 +288,11 @@ crl signer-sub signer-sub.pem signer-sub.key $NA crl_plain "$W/empty.txt"
 crl int-by-nested-s1 nested-s1.pem nested-s1.key $NA crl_plain "$W/revoked.txt"
 crl nested-x1-by-s2 nested-s2.pem nested-s2.key $NA crl_plain "$W/empty.txt"
 crl nested-x2-by-s3 nested-s3.pem nested-s3.key $NA crl_plain "$W/empty.txt"
+# An older, empty CRL from the Issuing CA (issued before int-by-signer.crl,
+# which revokes leaf-revoked), and a root CRL that covers only CA
+# certificates, so not the CA:FALSE CRL signer.
+crl root-idp-ca-only root.pem root.key $NA idp_ca "$W/empty.txt"
+LAST_UPDATE=20250101000000Z crl int-empty-old int.pem int.key $NA crl_plain "$W/empty.txt"
 
 # ---- bundles, CSR -----------------------------------------------------------------
 

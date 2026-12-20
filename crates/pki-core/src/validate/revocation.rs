@@ -29,7 +29,8 @@ use crate::time;
 
 use super::path::validate_path_at;
 use super::{
-    Check, CheckKind, PolicyInput, Purpose, RevocationMode, Status, ValidationInput, Verdict,
+    Check, CheckKind, PolicyInput, Purpose, RevocationMode, Status, ValidationInput,
+    ValidationResult, Verdict,
 };
 
 /// Key usage bit for cRLSign.
@@ -50,6 +51,12 @@ const MAX_SIGNER_DEPTH: u8 = 2;
 /// validates only as Unsupported.
 const SIGNER_PATH_UNSUPPORTED: &str =
     "is signed by a separate CRL signing certificate whose path uses features";
+
+/// Completes "The CRL from {issuer} …" when the CRL's separate signer is
+/// genuine (its key verifies the CRL) but its own revocation status can't be
+/// established.
+const SIGNER_STATUS_UNKNOWN: &str =
+    "relies on a separate CRL signing certificate that may itself be revoked";
 
 /// Work caps for one validation (all its paths and CRL signer validations).
 /// Hitting one fails closed: the CRLs left unchecked make the result
@@ -630,6 +637,12 @@ enum SignerSearch {
     Found,
     /// No valid signer, but one whose path is Unsupported.
     PathUnsupported,
+    /// No valid signer, but one whose key verifies the CRL and whose path
+    /// fails only because its own revocation status (or that of a CA above
+    /// it) couldn't be established: a genuine signer of unknown status.
+    /// Like `PathUnsupported` it blocks a pass; it is never cached and never
+    /// read as `NotFound` (ruling F-e).
+    StatusUnknown,
     /// Every eligible candidate was tried and none validates.
     NotFound,
     /// The search stopped at a limit. Never cached.
@@ -717,8 +730,11 @@ fn usability(crl: &Crl, signer: &SigningContext) -> Result<(), Problem> {
         SignerSearch::Found => Ok(()),
         SignerSearch::Capped(limit) => Err(Problem::Capped(limit)),
         SignerSearch::PathUnsupported => Err(Problem::Unsupported(SIGNER_PATH_UNSUPPORTED)),
+        SignerSearch::StatusUnknown => Err(Problem::Unsupported(SIGNER_STATUS_UNKNOWN)),
+        // Either no key verified it, or every signer whose key did is itself
+        // invalid (expired, revoked, badly signed, …).
         SignerSearch::NotFound => Err(Problem::Unusable(format!(
-            "its signature doesn't verify with {}'s key or any CRL signing certificate that chains to the same trust anchor",
+            "it isn't signed by {} or by a valid CRL signing certificate that chains to the same trust anchor",
             signer.label
         ))),
     }
@@ -826,8 +842,9 @@ fn separate_signer(crl: &Crl, s: &SigningContext) -> SignerSearch {
         return v;
     }
     let found = find_separate_signer(crl, s, anchor);
-    // A search cut short says nothing about the candidates it skipped.
-    if !matches!(found, SignerSearch::Capped(_)) {
+    // A search cut short says nothing about the candidates it skipped, and a
+    // signer of unknown status is never remembered (ruling F-e).
+    if !matches!(found, SignerSearch::Capped(_) | SignerSearch::StatusUnknown) {
         s.cache.separate_signer.borrow_mut().insert(key, found);
     }
     found
@@ -877,16 +894,30 @@ fn signer_candidates(crl: &Crl, s: &SigningContext) -> Vec<Arc<Certificate>> {
     candidates
 }
 
+/// Whether a signer's path failed only on revocation checks that found no
+/// revocation: its status couldn't be established. Outside input (a forged
+/// CRL, an incomplete CRL set) can cause that, so it must never make a
+/// genuine signer count as "not found" (ruling F-e). Anything else that
+/// fails, an actual revocation included, can't be induced by adding inputs.
+fn fails_only_for_unknown_status(result: &ValidationResult) -> bool {
+    let mut fails = result
+        .certs
+        .iter()
+        .flat_map(|r| &r.checks)
+        .filter(|c| c.status == Status::Fail)
+        .peekable();
+    fails.peek().is_some() && fails.all(|c| c.kind == CheckKind::Revocation && !c.revoked)
+}
+
+/// Invariant: adding certificates or CRLs can turn a pass into a failure or
+/// "can't be checked", never a failure into a pass. So a candidate whose key
+/// verifies the CRL is `NotFound` only when its path fails for a reason no
+/// added input can cause.
 fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>) -> SignerSearch {
     let input = s.input;
     let mut unsupported = false;
-    let not_found = |unsupported| {
-        if unsupported {
-            SignerSearch::PathUnsupported
-        } else {
-            SignerSearch::NotFound
-        }
-    };
+    // A genuine signer whose own revocation status is unknown.
+    let mut status_unknown = false;
     let candidates = signer_candidates(crl, s);
     let truncated = candidates.len() > MAX_SIGNERS;
     // The first limit a signer's path build hit.
@@ -926,14 +957,17 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
         );
         for path in built.paths.iter().filter(|p| p.anchor.is_some()) {
             let drops = s.cache.depth_drops.get();
-            let verdict = validate_path_at(path, &signer_input, s.depth + 1, s.cache).verdict;
-            if verdict != Verdict::Valid && s.cache.depth_drops.get() != drops {
+            let result = validate_path_at(path, &signer_input, s.depth + 1, s.cache);
+            if result.verdict != Verdict::Valid && s.cache.depth_drops.get() != drops {
                 // A CRL dropped at the depth cap may be why it failed.
                 depth_cut = true;
             }
-            match verdict {
+            match result.verdict {
                 Verdict::Valid => return SignerSearch::Found,
                 Verdict::Unsupported => unsupported = true,
+                Verdict::Invalid if fails_only_for_unknown_status(&result) => {
+                    status_unknown = true;
+                }
                 Verdict::Invalid => {}
             }
         }
@@ -950,7 +984,13 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
     if let Some(limit) = paths_cut {
         return SignerSearch::Capped(Limit::SignerPaths(limit));
     }
-    not_found(unsupported)
+    if status_unknown {
+        SignerSearch::StatusUnknown
+    } else if unsupported {
+        SignerSearch::PathUnsupported
+    } else {
+        SignerSearch::NotFound
+    }
 }
 
 #[cfg(test)]
@@ -1161,7 +1201,7 @@ mod tests {
     }
 
     const INT_URL: &str = "http://crl.example.test/int.crl";
-    const UNUSABLE_SIG: &str = "The CRL from Rusty Test Issuing CA can't be used: its signature doesn't verify with Rusty Test Issuing CA's key or any CRL signing certificate that chains to the same trust anchor.";
+    const UNUSABLE_SIG: &str = "The CRL from Rusty Test Issuing CA can't be used: it isn't signed by Rusty Test Issuing CA or by a valid CRL signing certificate that chains to the same trust anchor.";
 
     // ----- the brief's tests -----
 
@@ -2216,14 +2256,16 @@ mod tests {
         assert_eq!(expl(&r, 0, CheckKind::Revocation), UNUSABLE_SIG);
 
         // Under Require its own revocation must be checked too: without the
-        // root's CRL it doesn't validate, so its CRL can't be used.
+        // root's CRL its status is unknown, so its CRL can't be relied on,
+        // and that is never a pass (ruling F-e).
         let r = signer_run(
             "leaf.pem",
             vec![cert("int.pem"), cert("int-crlsigner.pem")],
             &["int-by-signer.crl"],
             RevocationMode::Require,
         );
-        assert_eq!(expl(&r, 0, CheckKind::Revocation), UNUSABLE_SIG);
+        assert_eq!(expl(&r, 0, CheckKind::Revocation), SIGNER_STATUS);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
         let r = signer_run(
             "leaf.pem",
             vec![cert("int.pem"), cert("int-crlsigner.pem")],
@@ -2727,7 +2769,7 @@ mod tests {
         assert_eq!(missing.status, Status::Fail);
         assert_eq!(
             missing.explanation,
-            "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US can't be used: its signature doesn't verify with CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US's key or any CRL signing certificate that chains to the same trust anchor."
+            "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US can't be used: it isn't signed by CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US or by a valid CRL signing certificate that chains to the same trust anchor."
         );
     }
 
@@ -3080,6 +3122,78 @@ mod tests {
                     "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it follows CRL signing certificates at most 2 levels deep, and this CRL needed another."
                 );
             }
+        }
+    }
+
+    // ----- a signer whose own status is unknown never lets a pass through (ruling F-e) -----
+
+    /// leaf-revoked at 2026-06-01, with int and the separate CRL signer
+    /// int-crlsigner (CA:FALSE, under the root) on offer. int-by-signer.crl
+    /// revokes the leaf; int-empty-old.crl is an older, genuine, empty CRL
+    /// from int itself.
+    fn signer_status_run(extra: Vec<Crl>, mode: RevocationMode) -> ValidationResult {
+        let mut crls = vec![crl("int-by-signer.crl"), crl("int-empty-old.crl")];
+        crls.extend(extra);
+        run_with(
+            cert("leaf-revoked.pem"),
+            vec![cert("int.pem"), cert("int-crlsigner.pem")],
+            crls,
+            Vec::new(),
+            mode,
+            "2026-06-01",
+        )
+    }
+
+    const SIGNER_STATUS: &str = "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US relies on a separate CRL signing certificate that may itself be revoked, which Rusty ASN.1 can't check.";
+
+    #[test]
+    fn a_forged_crl_against_the_signer_never_hides_a_revocation() {
+        // Final review C1, reproduction 1 (BestEffort, attacker-built): one
+        // unsigned CRL "from the root", limited to end-entity certificates,
+        // covers the CA:FALSE signer but not int. It makes the signer's own
+        // revocation check fail, which once dropped the revoking CRL, so the
+        // replayed older CRL passed the leaf.
+        let junk = reencode(&with_crl_ext(
+            crl("root.crl"),
+            oids::ISSUING_DISTRIBUTION_POINT,
+            true,
+            &[0x30, 0x03, 0x81, 0x01, 0xff],
+        ));
+        let r = signer_status_run(Vec::new(), RevocationMode::BestEffort);
+        assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
+        let r = signer_status_run(vec![junk], RevocationMode::BestEffort);
+        let e = expl(&r, 0, CheckKind::Revocation);
+        assert_ne!(r.verdict, Verdict::Valid, "{e}");
+        assert_eq!(
+            status(&r, 0, CheckKind::Revocation),
+            Status::Unsupported,
+            "{e}"
+        );
+        assert_eq!(e, SIGNER_STATUS);
+    }
+
+    #[test]
+    fn a_signer_whose_revocation_cant_be_shown_blocks_a_pass() {
+        // Final review C1, reproduction 2 (Require, no attacker): the root's
+        // genuine CRL covers only CA certificates, so the signer's own
+        // revocation can't be shown under Require.
+        for extra in [vec![crl("root-idp-ca-only.crl")], Vec::new()] {
+            let with_old = signer_status_run(extra.clone(), RevocationMode::Require);
+            let e = expl(&with_old, 0, CheckKind::Revocation);
+            assert_ne!(with_old.verdict, Verdict::Valid, "{e}");
+            assert_eq!(e, SIGNER_STATUS);
+            // Without the older CRL: the signer's key did verify the CRL, so
+            // the text never says its signature doesn't.
+            let alone = run_with(
+                cert("leaf-revoked.pem"),
+                vec![cert("int.pem"), cert("int-crlsigner.pem")],
+                [vec![crl("int-by-signer.crl")], extra].concat(),
+                Vec::new(),
+                RevocationMode::Require,
+                "2026-06-01",
+            );
+            assert_ne!(alone.verdict, Verdict::Valid);
+            assert_eq!(expl(&alone, 0, CheckKind::Revocation), SIGNER_STATUS);
         }
     }
 }
