@@ -142,7 +142,40 @@ fn classify(tlv: &Tlv, out: &mut Extracted) {
         read_signed_data(&content, out);
     } else if is_pfx(tlv) {
         out.pkcs12 = true;
+    } else if let Some(error) = signed_object_error(tlv) {
+        out.problems
+            .push(format!("{error} (at offset {})", tlv.offset));
     }
+}
+
+/// Why `tlv` can't be read, when it has the shape of a signed object
+/// (`SEQUENCE { SEQUENCE, SEQUENCE, BIT STRING }`) but no parser accepted it:
+/// the error of the parser whose to-be-signed part it looks like. Other
+/// SEQUENCEs aren't PKI objects and are ignored.
+fn signed_object_error(tlv: &Tlv) -> Option<crate::ParseError> {
+    let mut r = DerReader::sub(tlv);
+    let tbs = r.read_tag(0x30).ok()?;
+    r.read_tag(0x30).ok()?;
+    r.read_tag(0x03).ok()?;
+    if !r.is_empty() {
+        return None;
+    }
+    // At most a handful of elements are looked at.
+    let mut t = DerReader::sub(&tbs);
+    let tags: Vec<u8> = std::iter::from_fn(|| t.read().ok().map(|e| e.tag))
+        .take(8)
+        .collect();
+    Some(
+        if tags.iter().take(4).any(|&tag| matches!(tag, 0x17 | 0x18)) {
+            // A CRL's thisUpdate follows its issuer.
+            Crl::from_der(tlv.raw).err()?
+        } else if tags.len() == 4 && tags[0] == 0x02 && tags[3] == 0xa0 {
+            // version, subject, subjectPKInfo, [0] attributes.
+            Csr::from_der(tlv.raw).err()?
+        } else {
+            Certificate::from_der(tlv.raw).err()?
+        },
+    )
 }
 
 fn push(out: &mut Extracted, object: PkiObject, tlv: &Tlv, in_pkcs7: bool) {
@@ -414,5 +447,43 @@ mod tests {
         let mut padded = a.clone();
         padded.extend([0u8; 8]);
         assert!(extract(&padded).problems.is_empty());
+    }
+
+    #[test]
+    fn unreadable_signed_objects_are_problems() {
+        for (file, what) in [
+            ("leaf.pem", "certificate"),
+            ("root.crl", "CRL"),
+            ("req.csr", "certificate request"),
+        ] {
+            let mut der = fixture(file);
+            // An unused-bits count over 7 makes the signature unreadable.
+            let i = {
+                let mut r = DerReader::new(&der);
+                let outer = r.read_tag(0x30).unwrap();
+                let mut o = DerReader::sub(&outer);
+                o.read().unwrap();
+                o.read().unwrap();
+                let sig = o.read().unwrap();
+                sig.offset + sig.header_len
+            };
+            der[i] = 8;
+            let x = extract(&der);
+            assert!(x.items.is_empty(), "{file}");
+            assert_eq!(
+                x.problems,
+                vec![format!(
+                    "This {what} can't be read: a BIT STRING has an invalid unused-bits count. (at offset 0)"
+                )],
+                "{file}"
+            );
+        }
+        // A SEQUENCE that isn't a signed object is still ignored.
+        assert!(extract(&[0x30, 0x03, 0x02, 0x01, 0x05]).problems.is_empty());
+        assert!(
+            extract(&sample("PKCS8_RSA_PRIVATE.pem"))
+                .problems
+                .is_empty()
+        );
     }
 }
