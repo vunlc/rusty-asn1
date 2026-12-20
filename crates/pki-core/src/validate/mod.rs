@@ -441,15 +441,19 @@ impl ValidationResult {
 /// the first valid path, else the first unsupported one, else the first
 /// anchored path whose signatures all verify, else the first anchored path,
 /// else the partial path.
+///
+/// A build cut short by its limits needs no special handling here: only a
+/// path that was built can be Valid, so a missing path can only leave the
+/// result non-Valid.
 pub fn validate(input: &ValidationInput) -> ValidationResult {
-    let paths = build_paths(
+    let built = build_paths(
         &input.target,
         input.anchors,
         &input.sources,
         input.time,
         &BuildOptions::default(),
     );
-    validate_paths(paths, input, &revocation::RevocationCache::default())
+    validate_paths(built.paths, input, &revocation::RevocationCache::default())
 }
 
 /// [`validate`] with a revocation cache the caller can inspect.
@@ -464,7 +468,8 @@ pub(crate) fn validate_with(
         &input.sources,
         input.time,
         &BuildOptions::default(),
-    );
+    )
+    .paths;
     validate_paths(paths, input, cache)
 }
 
@@ -1073,7 +1078,8 @@ mod tests {
                 &input.sources,
                 input.time,
                 &BuildOptions::default(),
-            );
+            )
+            .paths;
             let verdicts: Vec<Verdict> = paths
                 .iter()
                 .map(|p| validate_path(p, &input).verdict)
