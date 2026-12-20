@@ -496,6 +496,7 @@ impl RustyApp {
             || self.palette.is_some()
             || self.ws.transfer.modal_open()
             || self.ws.keys.modal_open()
+            || self.ws.templates.modal_open()
     }
 
     /// Open decoded-or-not bytes as a new tab and activate it.

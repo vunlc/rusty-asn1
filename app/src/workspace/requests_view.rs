@@ -1,8 +1,24 @@
-//! The Requests screen. Task 14 fills in the list and the detail.
+//! The Requests screen: the table of certificate requests, and the detail of the selected one (M2's
+//! request view, with Sign…, Export… and Delete…).
+//!
+//! Item names are raw data and escaped once when shown; subjects come escaped from pki-core.
 
+use super::new_item::{self, NewItemMode};
+use super::transfer;
 use crate::app::RustyApp;
-use egui::Ui;
-use pki_core::workspace::ItemId;
+use crate::icons;
+use crate::pki::detail::{
+    DetailAction, DetailCtx, icon, icon_button, primary_button, show_item, weak,
+};
+use egui::{Align, Label, Layout, Sense, TextEdit, Ui};
+use egui_extras::{Column, TableBuilder};
+use pki_core::escape_text;
+use pki_core::source::{Item, PkiObject};
+use pki_core::workspace::{ItemId, Workspace, WsCsr};
+
+const DETAIL_WIDTH: f32 = 480.0;
+const ROW_HEIGHT: f32 = 30.0;
+const NONE: &str = "–";
 
 #[derive(Default)]
 pub struct RequestsState {
@@ -11,10 +27,248 @@ pub struct RequestsState {
     pub selected: Option<ItemId>,
 }
 
+/// What the user chose this frame; applied after drawing, when nothing is borrowed.
+enum Action {
+    Select(ItemId),
+    NewRequest,
+    Import,
+    Sign(ItemId),
+    Export(ItemId),
+    Delete(ItemId),
+    Detail(ItemId, DetailAction),
+}
+
+/// One table row, read out of the workspace before drawing.
+struct RowData {
+    id: ItemId,
+    name: String,
+    subject: String,
+    has_key: bool,
+    signed: bool,
+}
+
+/// A workspace certificate has the request's key and subject.
+fn is_signed(ws: &Workspace, w: &WsCsr) -> bool {
+    ws.certs
+        .iter()
+        .any(|c| c.cert.spki.der == w.csr.spki.der && c.cert.subject.matches(&w.csr.subject))
+}
+
+fn rows(ws: &Workspace, filter: &str) -> Vec<RowData> {
+    let query = filter.trim().to_lowercase();
+    let mut rows: Vec<RowData> = ws
+        .requests
+        .iter()
+        .map(|w| RowData {
+            id: w.id,
+            name: escape_text(&ws.display_name(&w.id)),
+            subject: w.csr.subject.display(),
+            has_key: w.key.is_some(),
+            signed: is_signed(ws, w),
+        })
+        .filter(|r| {
+            query.is_empty()
+                || r.name.to_lowercase().contains(&query)
+                || r.subject.to_lowercase().contains(&query)
+        })
+        .collect();
+    rows.sort_by_cached_key(|r| r.name.to_lowercase());
+    rows
+}
+
+/// The request as an item of M2's detail view.
+fn item_of(w: &WsCsr) -> Item {
+    Item {
+        object: PkiObject::Csr(w.csr.clone()),
+        offset: 0,
+        len: w.csr.der.len(),
+        in_pkcs7: false,
+    }
+}
+
 pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     if app.ws.open.is_none() {
         super::empty_state(ui, app);
         return;
     }
-    super::heading(ui, "Requests");
+    if let Some(ws) = app.ws.open.as_ref()
+        && app
+            .ws
+            .requests
+            .selected
+            .is_some_and(|id| ws.csr(&id).is_none())
+    {
+        app.ws.requests.selected = None;
+    }
+    let mut actions = Vec::new();
+    // The New request panel is drawn over the screen's right edge, in place of the detail.
+    if app.ws.requests.selected.is_some() && app.ws.new_item.is_none() {
+        egui::Panel::right("requests_detail")
+            .exact_size(DETAIL_WIDTH)
+            .resizable(false)
+            .show(ui, |ui| detail(ui, app, &mut actions));
+    }
+    egui::CentralPanel::default().show(ui, |ui| list(ui, app, &mut actions));
+    apply(app, actions);
+}
+
+fn apply(app: &mut RustyApp, actions: Vec<Action>) {
+    for action in actions {
+        match action {
+            Action::Select(id) => app.ws.requests.selected = Some(id),
+            Action::NewRequest => new_item::open(app, NewItemMode::Request),
+            Action::Import => transfer::import_dialog(app),
+            Action::Sign(id) => new_item::open_from_request(app, id),
+            Action::Export(id) => transfer::open_export(app, id, None),
+            Action::Delete(id) => transfer::confirm_delete(app, id),
+            Action::Detail(id, DetailAction::OpenInWorkbench { .. }) => {
+                let found = app
+                    .ws
+                    .open
+                    .as_ref()
+                    .and_then(|ws| ws.csr(&id))
+                    .map(|w| (w.file.path.clone(), w.csr.der.clone()));
+                if let Some((path, der)) = found {
+                    super::open_in_workbench(app, &path, &der);
+                }
+            }
+            Action::Detail(..) => {}
+        }
+    }
+}
+
+fn list(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
+    let Some(ws) = app.ws.open.as_ref() else {
+        return;
+    };
+    let total = ws.requests.len();
+    let subtitle = format!("{total} in {}", escape_text(&ws.name()));
+    super::screen_header(ui, "Requests", &subtitle, |ui| {
+        if ui
+            .add(primary_button("generate-key", "New request"))
+            .clicked()
+        {
+            actions.push(Action::NewRequest);
+        }
+        if ui.add(icon_button(ui, "import", "Import")).clicked() {
+            actions.push(Action::Import);
+        }
+    });
+    ui.add_space(8.0);
+    if total == 0 {
+        super::empty_list(
+            ui,
+            "No requests yet",
+            "Create a request from a key, or import one.",
+            2,
+            |ui| {
+                let size = super::EMPTY_BUTTON;
+                if ui
+                    .add(primary_button("generate-key", "New request").min_size(size))
+                    .clicked()
+                {
+                    actions.push(Action::NewRequest);
+                }
+                if ui
+                    .add(icon_button(ui, "import", "Import…").min_size(size))
+                    .clicked()
+                {
+                    actions.push(Action::Import);
+                }
+            },
+        );
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.add(icon(icons::ui(ui.ctx(), "filter"), 16.0));
+        ui.add(
+            TextEdit::singleline(&mut app.ws.requests.filter)
+                .hint_text("Filter requests")
+                .desired_width(300.0),
+        )
+        .accessible_name("Filter requests");
+    });
+    ui.add_space(6.0);
+    let Some(ws) = app.ws.open.as_ref() else {
+        return;
+    };
+    let shown = rows(ws, &app.ws.requests.filter);
+    table(ui, &shown, app.ws.requests.selected, actions);
+}
+
+fn table(ui: &mut Ui, shown: &[RowData], selected: Option<ItemId>, actions: &mut Vec<Action>) {
+    super::tint_selection(ui);
+    TableBuilder::new(ui)
+        .striped(false)
+        .sense(Sense::click())
+        .column(Column::exact(180.0).clip(true))
+        .column(Column::remainder().at_least(120.0).clip(true))
+        .column(Column::exact(50.0))
+        .column(Column::exact(60.0))
+        .header(24.0, |mut header| {
+            for title in ["Name", "Subject", "Key", "Signed"] {
+                header.col(|ui| {
+                    ui.label(weak(ui, title));
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(ROW_HEIGHT, shown.len(), |mut row| {
+                let data = &shown[row.index()];
+                row.set_selected(selected == Some(data.id));
+                row.col(|ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(icon(icons::entity(ui.ctx(), "csr"), 18.0));
+                        ui.add(Label::new(&data.name).truncate());
+                    });
+                });
+                row.col(|ui| {
+                    ui.add(Label::new(&data.subject).truncate());
+                });
+                for yes in [data.has_key, data.signed] {
+                    row.col(|ui| {
+                        if yes {
+                            ui.label("yes");
+                        } else {
+                            ui.label(weak(ui, NONE));
+                        }
+                    });
+                }
+                if row.response().clicked() {
+                    actions.push(Action::Select(data.id));
+                }
+            });
+        });
+}
+
+fn detail(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
+    let Some(id) = app.ws.requests.selected else {
+        return;
+    };
+    let Some(ws) = app.ws.open.as_ref() else {
+        return;
+    };
+    let Some(w) = ws.csr(&id) else {
+        return;
+    };
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.add(primary_button("sign", "Sign…")).clicked() {
+            actions.push(Action::Sign(id));
+        }
+        if ui.add(icon_button(ui, "export", "Export…")).clicked() {
+            actions.push(Action::Export(id));
+        }
+        if ui.add(super::delete_button("Delete…")).clicked() {
+            actions.push(Action::Delete(id));
+        }
+    });
+    ui.add_space(4.0);
+    let item = item_of(w);
+    let mut ctx = DetailCtx::new(app.now(), &app.oids);
+    ctx.workspace = Some(ws);
+    ctx.workspace_item = Some(id);
+    for action in show_item(ui, &item, 0, &ctx) {
+        actions.push(Action::Detail(id, action));
+    }
 }

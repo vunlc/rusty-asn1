@@ -377,6 +377,76 @@ pub fn heading(ui: &mut Ui, title: &str) {
     crate::shell::heading(ui, title);
 }
 
+/// The top of a list screen: the title and the subtitle, with `add_buttons` at the right edge (the first
+/// button added is the rightmost).
+pub fn screen_header(ui: &mut Ui, title: &str, subtitle: &str, add_buttons: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            heading(ui, title);
+            ui.label(crate::pki::detail::weak(ui, subtitle));
+        });
+        ui.with_layout(egui::Layout::right_to_left(Align::Min), add_buttons);
+    });
+}
+
+/// What a list screen shows when it holds nothing: a title, a sentence and `buttons` buttons, each
+/// `EMPTY_BUTTON` wide, that `add_buttons` adds.
+pub fn empty_list(
+    ui: &mut Ui,
+    title: &str,
+    text: &str,
+    buttons: usize,
+    add_buttons: impl FnOnce(&mut Ui),
+) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.5 - 100.0).max(0.0));
+        ui.label(crate::pki::detail::semibold(title, 20.0));
+        ui.add_space(4.0);
+        ui.label(text);
+        ui.add_space(12.0);
+        let width = buttons as f32 * (EMPTY_BUTTON.x + ui.spacing().item_spacing.x);
+        ui.allocate_ui_with_layout(
+            vec2(width, EMPTY_BUTTON.y),
+            egui::Layout::left_to_right(Align::Center),
+            add_buttons,
+        );
+    });
+}
+
+/// The size of the buttons of an empty list.
+pub const EMPTY_BUTTON: egui::Vec2 = vec2(110.0, 30.0);
+
+/// A light steel tint marks the selected row of a table, with the text unchanged. Labels in the table
+/// aren't selectable, so a click anywhere on a row selects it.
+pub fn tint_selection(ui: &mut Ui) {
+    ui.style_mut().interaction.selectable_labels = false;
+    let text = ui.visuals().text_color();
+    let visuals = ui.visuals_mut();
+    visuals.selection.bg_fill = crate::theme::Palette::PATINA.steel.gamma_multiply(0.18);
+    visuals.selection.stroke.color = text;
+}
+
+/// Error text.
+pub fn crimson(text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).color(crate::theme::Palette::PATINA.crimson)
+}
+
+/// A delete button: crimson text and outline, to the right of the others.
+pub fn delete_button<'a>(label: &str) -> Button<'a> {
+    let crimson = crate::theme::Palette::PATINA.crimson;
+    Button::image_and_text(
+        crate::pki::detail::icon(icons::ui_colored("delete", crimson), 16.0),
+        RichText::new(label.to_owned()).color(crimson),
+    )
+    .fill(egui::Color32::TRANSPARENT)
+    .stroke(egui::Stroke::new(1.0, crimson))
+}
+
+/// Open the DER of a workspace item in the ASN.1 workbench as a new tab.
+pub fn open_in_workbench(app: &mut RustyApp, file: &Path, der: &[u8]) {
+    app.open_bytes(folder_name(file), der.to_vec(), None);
+}
+
 /// What the workspace screens show while no workspace is open.
 pub fn empty_state(ui: &mut Ui, app: &mut RustyApp) {
     let ctx = ui.ctx().clone();

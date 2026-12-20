@@ -27,6 +27,12 @@ const KEY_USAGES: [KeyUsageBit; 9] = [
     KeyUsageBit::DecipherOnly,
 ];
 
+/// A key usage bit as the key usage list words it ("Non-repudiation").
+pub fn key_usage_label(bit: KeyUsageBit) -> &'static str {
+    let index = KEY_USAGES.iter().position(|b| *b == bit).unwrap_or(0);
+    KeyUsage(1 << index).labels()[0]
+}
+
 /// The key purposes offered as check boxes: (name in the spec, label).
 const NAMED_EKUS: [(&str, &str); 6] = [
     ("serverAuth", "TLS server (serverAuth)"),
