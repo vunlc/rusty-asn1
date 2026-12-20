@@ -45,7 +45,7 @@ const CMD_SHIFT: Modifiers = Modifiers {
     ..Modifiers::NONE
 };
 
-static COMMANDS: [Command; 23] = [
+static COMMANDS: [Command; 26] = [
     cmd("open", "Open file", "open", key(CMD, Key::O)),
     cmd("save", "Save", "save", key(CMD, Key::S)),
     cmd("save-as", "Save as", "save-as", key(CMD_SHIFT, Key::S)),
@@ -71,6 +71,9 @@ static COMMANDS: [Command; 23] = [
     cmd("tool-compare", "Compare", "compare", None),
     cmd("settings", "Settings", "settings", None),
     cmd("about", "About", "info", None),
+    cmd("certificates", "Certificates", "nav-certificates", None),
+    cmd("validate", "Validate", "nav-validate", None),
+    cmd("export-report", "Export validation report", "export", None),
     // The window's own close request, so the quit prompt for unsaved private keys runs (lib.rs turns off
     // the macOS default menu, whose Quit would end the app without one).
     cmd("quit", "Quit", "close", key(CMD, Key::Q)),
@@ -168,6 +171,7 @@ pub fn enabled(app: &RustyApp, id: &str) -> bool {
         "undo" => doc.is_some_and(|d| d.can_undo()),
         "redo" => doc.is_some_and(|d| d.can_redo()),
         "find" | "collapse-all" => doc.is_some(),
+        "export-report" => crate::pki::validate_view::has_result(app),
         "expand-all" => doc.is_some_and(|d| d.tree().count() <= EXPAND_ALL_LIMIT),
         _ => all().iter().any(|c| c.id == id),
     }
@@ -229,6 +233,9 @@ pub fn run(app: &mut RustyApp, id: &str) {
         "tool-compare" => app.screen = Screen::Tool(ToolKind::Compare),
         "settings" => app.screen = Screen::Settings,
         "about" => app.screen = Screen::About,
+        "certificates" => app.screen = Screen::Certificates,
+        "validate" => app.screen = Screen::Validate,
+        "export-report" => crate::pki::validate_view::export_dialog(app),
         "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         "minimise" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
         "hide" => app.hider.hide(),

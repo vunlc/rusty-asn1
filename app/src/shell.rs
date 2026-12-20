@@ -24,6 +24,8 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
             None => empty_state(app, ui),
             Some(i) => document(app, ui, i),
         },
+        Screen::Certificates => crate::pki::cert_list::show(ui, app),
+        Screen::Validate => crate::pki::validate_view::show(ui, app),
         Screen::Tool(kind) => crate::tools::show_tool(ui, app, kind),
         Screen::Settings => crate::settings_view::show(app, ui),
         Screen::About => crate::about::show(ui),
@@ -98,6 +100,8 @@ fn sidebar(app: &mut RustyApp, ui: &mut Ui) {
 
             let items = [
                 ("nav-workbench", "Workbench", Screen::Workbench),
+                ("nav-certificates", "Certificates", Screen::Certificates),
+                ("nav-validate", "Validate", Screen::Validate),
                 ("nav-tools", "Tools", Screen::Tool(ToolKind::Dump)),
                 ("settings", "Settings", Screen::Settings),
             ];
@@ -203,7 +207,7 @@ fn status_bar(app: &mut RustyApp, ui: &mut Ui) {
         Some(tab) if app.screen == Screen::Workbench && tab.doc.is_some() => {
             Some(hex_view::status_text(tab))
         }
-        _ => None,
+        _ => crate::pki::status_text(app),
     };
     match text {
         Some(text) => {
@@ -247,13 +251,21 @@ fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
 /// The active document: its tree, or the input view with the decode error.
 fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
     let modal_open = app.modal_open();
+    let extracted = crate::pki::extracted(app, index);
+    let pki_label = extracted.as_ref().and_then(|e| e.segment_label());
+    let now = app.now();
     let Some(tab) = app.tabs.get_mut(index) else {
         return;
     };
     let mut session_changed = false;
     egui::Panel::top("view_switch").show(ui, |ui| {
-        session_changed |= input_panel::view_switch(ui, tab, &app.schemas);
+        session_changed |= input_panel::view_switch(ui, tab, &app.schemas, pki_label);
     });
+    // A tab that no longer holds anything to show falls back to its structure.
+    if tab.view == TabView::Pki && pki_label.is_none() {
+        tab.view = TabView::Tree;
+    }
+    let mut pki_actions = Vec::new();
     match tab.view {
         TabView::Tree => {
             let ctx = ViewCtx {
@@ -307,6 +319,15 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
                 ctx.request_repaint();
             }
         }
+        TabView::Pki => {
+            let uid = tab.uid;
+            if let Some(extracted) = &extracted {
+                pki_actions = crate::pki::show_document(ui, tab, extracted, now, &app.oids)
+                    .into_iter()
+                    .map(|a| (uid, a))
+                    .collect();
+            }
+        }
         TabView::Input => {
             let now = ui.input(|i| i.time);
             egui::CentralPanel::default().show(ui, |ui| {
@@ -320,5 +341,8 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
     }
     if session_changed {
         app.mark_session_changed();
+    }
+    for (uid, action) in pki_actions {
+        crate::pki::handle_action(app, uid, action);
     }
 }

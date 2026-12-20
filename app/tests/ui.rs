@@ -366,7 +366,8 @@ fn opens_sample_and_shows_certificate() {
     h.run();
     open_sample(&mut h, "X509.cer");
     assert!(h.query_all_by_label("SEQUENCE").next().is_some());
-    h.get_by_label("Certificate");
+    // The tree's root label and the new "Certificate" view segment.
+    assert_eq!(h.query_all_by_label("Certificate").count(), 2);
 }
 
 #[test]
@@ -481,7 +482,8 @@ fn opens_a_sample_from_the_menu() {
     h.run();
     assert_eq!(h.state().tabs.len(), 1);
     assert_eq!(h.state().tabs[0].name, "X509.cer");
-    h.get_by_label("Certificate");
+    // The tree's root label and the new "Certificate" view segment.
+    assert_eq!(h.query_all_by_label("Certificate").count(), 2);
 }
 
 #[test]

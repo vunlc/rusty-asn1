@@ -11,6 +11,8 @@ use std::path::PathBuf;
 pub enum TabView {
     Tree,
     Input,
+    /// Certificates, requests and CRLs found in the document.
+    Pki,
 }
 
 pub struct DocTab {
@@ -20,6 +22,8 @@ pub struct DocTab {
     pub path: Option<PathBuf>,
     pub doc: Option<Document>,
     pub view: TabView,
+    /// The item shown in the Certificate view, when the document holds several.
+    pub pki_selected: usize,
     pub selected: Option<NodePath>,
     /// The expanded elements, by path hash (see `tree_view::path_hashes`): changed only through the methods
     /// below, which keep the visible rows in step.
@@ -161,6 +165,7 @@ impl DocTab {
             hex_pending_scroll: None,
             search_for: String::new(),
             doc_generation: 0,
+            pki_selected: 0,
             expansion_generation: 0,
             editor: None,
             add_form: None,

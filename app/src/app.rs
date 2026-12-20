@@ -29,6 +29,8 @@ pub struct Toast {
 pub enum Screen {
     Workbench,
     Tool(ToolKind),
+    Certificates,
+    Validate,
     Settings,
     About,
 }
@@ -81,6 +83,10 @@ pub struct RustyApp {
     pub tool_input_seq: u64,
     /// What the tools remember between frames.
     pub tools: crate::tools::ToolsState,
+    /// Certificates, trust and validation.
+    pub pki: crate::pki::PkiState,
+    /// The time validation and the certificate views use; `None` means now. Tests set it.
+    pub clock: Option<chrono::DateTime<chrono::Utc>>,
     /// The open command palette.
     pub palette: Option<crate::commands::PaletteState>,
     /// The egui context, for commands that need it (theme).
@@ -112,7 +118,7 @@ fn lost_on_quit(tab: &DocTab) -> bool {
         && (tab.is_dirty() || (tab.path.is_none() && tab.doc.is_some()))
 }
 
-enum ReadFailure {
+pub(crate) enum ReadFailure {
     /// Over the input cap; the size in bytes, as far as it is known.
     TooLarge(usize),
     Io(std::io::Error),
@@ -128,7 +134,7 @@ impl std::fmt::Display for ReadFailure {
 }
 
 /// Read a file, never more than `MAX_INPUT_BYTES` (also safe for files that report a length of 0).
-fn read_capped(path: &Path) -> Result<Vec<u8>, ReadFailure> {
+pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, ReadFailure> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(ReadFailure::Io)?;
     // The size the file reports, when it does; what was read otherwise.
@@ -192,6 +198,9 @@ impl RustyApp {
         let mut app = Self::new_for_test(&cc.egui_ctx, config_dir);
         app.text_clipboard = crate::workbench::actions::TextClipboard::System;
         app.hider = crate::commands::AppHider::System;
+        app.pki.roots = std::sync::Arc::new(pki_core::trust::OsRoots);
+        app.pki.fetcher = std::sync::Arc::new(pki_core::fetch::HttpFetcher::default());
+        app.pki.jobs = crate::pki::JobRunner::Threaded;
         app.pending_files = args.files;
         for path in std::mem::take(&mut app.pending_files) {
             app.open_path(&path);
@@ -223,6 +232,12 @@ impl RustyApp {
             tool_input: None,
             tool_input_seq: 0,
             tools: Default::default(),
+            pki: crate::pki::PkiState::new(
+                std::sync::Arc::new(pki_core::trust::FixedRoots(Vec::new())),
+                std::sync::Arc::new(pki_core::fetch::OfflineFetcher),
+                crate::pki::JobRunner::Inline,
+            ),
+            clock: None,
             palette: None,
             ctx: ctx.clone(),
             save_dialog: None,
@@ -338,6 +353,11 @@ impl RustyApp {
             ),
             Err(_) => DocTab::from_bytes(st.name.clone(), bytes, st.path.clone(), &self.schemas),
         }
+    }
+
+    /// The current time for certificate checks: the test clock, else the real one.
+    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.clock.unwrap_or_else(chrono::Utc::now)
     }
 
     /// Hand element bytes to the tools (View hashes).
