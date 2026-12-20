@@ -197,8 +197,10 @@ pub fn enabled(app: &RustyApp, id: &str) -> bool {
         | "new-certificate"
         | "new-request"
         | "generate-crl" => app.ws.open.is_some(),
-        // Task 15 refines it to a tab that holds one certificate, CRL or request.
-        "resign" => app.ws.open.is_some() && tab.is_some(),
+        // The active tab holds one certificate, CRL or request, and a workspace key can sign it.
+        "resign" => app
+            .active
+            .is_some_and(|i| crate::pki::can_resign_tab(app, i)),
         "expand-all" => doc.is_some_and(|d| d.tree().count() <= EXPAND_ALL_LIMIT),
         _ => all().iter().any(|c| c.id == id),
     }
@@ -275,8 +277,16 @@ pub fn run(app: &mut RustyApp, id: &str) {
         "new-certificate" => workspace::new_item::open(app, NewItemMode::Certificate),
         "new-request" => workspace::new_item::open(app, NewItemMode::Request),
         "generate-crl" => workspace::crls_view::open_generate(app),
-        // Task 15: the Re-sign with workspace key popup.
-        "resign" => {}
+        // The popup of the tab's Certificate view, which is shown with it.
+        "resign" => {
+            app.screen = Screen::Workbench;
+            if let Some(tab) = app.tabs.get_mut(index) {
+                tab.view = TabView::Pki;
+                let uid = tab.uid;
+                crate::pki::open_resign(app, uid);
+                app.mark_session_changed();
+            }
+        }
         "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         "minimise" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
         "hide" => app.hider.hide(),

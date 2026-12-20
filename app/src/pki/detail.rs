@@ -34,6 +34,8 @@ pub enum DetailAction {
     },
     /// Import the tab's PKCS#12 file into the open workspace.
     ImportIntoWorkspace,
+    /// Choose a workspace key to sign the tab's certificate, CRL or request again with.
+    Resign,
     /// Something done to a workspace certificate from its detail (Task 13).
     Workspace {
         id: ItemId,
@@ -87,7 +89,8 @@ pub struct DetailCtx<'a> {
     pub workspace: Option<&'a pki_core::workspace::Workspace>,
     /// The workspace item shown, for its workspace extras (Task 13).
     pub workspace_item: Option<pki_core::workspace::ItemId>,
-    /// A workspace key can re-sign the item (Task 15).
+    /// The item is the only certificate, CRL or request of a workbench tab, and a workspace key is ready
+    /// to sign it again: the detail offers "Re-sign with workspace key…".
     pub can_resign: bool,
     /// The workspace extras of the certificate shown (Task 13).
     pub workspace_cert: Option<&'a WorkspaceCert>,
@@ -442,10 +445,22 @@ fn extensions_section(
     extension_rows(ui, extensions, key, oids);
 }
 
-fn action_buttons(ui: &mut Ui, offset: usize, validate: Option<usize>) -> Vec<DetailAction> {
+fn action_buttons(
+    ui: &mut Ui,
+    offset: usize,
+    validate: Option<usize>,
+    resign: bool,
+) -> Vec<DetailAction> {
     let mut actions = Vec::new();
     let size = vec2(ui.available_width(), 30.0);
     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        if resign
+            && ui
+                .add(icon_button(ui, "sign", "Re-sign with workspace key…"))
+                .clicked()
+        {
+            actions.push(DetailAction::Resign);
+        }
         if ui
             .add(icon_button(ui, "nav-workbench", "Open in ASN.1 workbench"))
             .clicked()
@@ -463,7 +478,6 @@ fn action_buttons(ui: &mut Ui, offset: usize, validate: Option<usize>) -> Vec<De
 
 /// Show one certificate, request or CRL. `index` is the item's position in its extraction.
 pub fn show_item(ui: &mut Ui, item: &Item, index: usize, ctx: &DetailCtx) -> Vec<DetailAction> {
-    let (now, oids) = (ctx.now, ctx.oids);
     let mut actions = Vec::new();
     // Computed once per frame; a CRL or request is not copied to get its name.
     let name = item.object.display_name();
@@ -474,10 +488,8 @@ pub fn show_item(ui: &mut Ui, item: &Item, index: usize, ctx: &DetailCtx) -> Vec
             PkiObject::Certificate(cert) => {
                 actions = show_certificate(ui, cert, item.offset, index, ctx);
             }
-            PkiObject::Csr(csr) => actions = show_csr(ui, csr, &name, item.offset, index, oids),
-            PkiObject::Crl(crl) => {
-                actions = show_crl(ui, crl, &name, item.offset, index, now, oids)
-            }
+            PkiObject::Csr(csr) => actions = show_csr(ui, csr, &name, item.offset, index, ctx),
+            PkiObject::Crl(crl) => actions = show_crl(ui, crl, &name, item.offset, index, ctx),
         });
     actions
 }
@@ -505,7 +517,7 @@ fn show_certificate(
         workspace_card(ui, w, &mut actions);
     }
     ui.add_space(8.0);
-    actions.extend(action_buttons(ui, offset, Some(index)));
+    actions.extend(action_buttons(ui, offset, Some(index), ctx.can_resign));
     if let Some(w) = extras {
         workspace_buttons(ui, w, &mut actions);
     }
@@ -644,8 +656,9 @@ fn show_csr(
     title: &str,
     offset: usize,
     index: usize,
-    oids: &OidRegistry,
+    ctx: &DetailCtx,
 ) -> Vec<DetailAction> {
+    let oids = ctx.oids;
     let status = match csr.verify_self_signature() {
         SigOutcome::Valid => ("valid", "Signature valid".to_string()),
         SigOutcome::Invalid => ("invalid", "Signature doesn't verify".to_string()),
@@ -653,7 +666,7 @@ fn show_csr(
     };
     header(ui, "csr", title, Some(status), None);
     ui.add_space(8.0);
-    let actions = action_buttons(ui, offset, None);
+    let actions = action_buttons(ui, offset, None, ctx.can_resign);
     ui.add_space(8.0);
     card(ui, |ui| {
         text_row(ui, "Subject", &csr.subject.display());
@@ -739,13 +752,13 @@ fn show_crl(
     issuer: &str,
     offset: usize,
     index: usize,
-    now: DateTime<Utc>,
-    oids: &OidRegistry,
+    ctx: &DetailCtx,
 ) -> Vec<DetailAction> {
+    let (now, oids) = (ctx.now, ctx.oids);
     let status = crl_status_line(crl, now);
     header(ui, "crl", &format!("CRL from {issuer}"), Some(status), None);
     ui.add_space(8.0);
-    let actions = action_buttons(ui, offset, None);
+    let actions = action_buttons(ui, offset, None, ctx.can_resign);
     ui.add_space(8.0);
     card(ui, |ui| {
         text_row(ui, "Issuer", &crl.issuer.display());

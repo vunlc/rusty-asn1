@@ -498,6 +498,7 @@ impl RustyApp {
             || self.ws.keys.modal_open()
             || self.ws.templates.modal_open()
             || self.pki.certs.modal_open()
+            || self.pki.resign.is_some()
     }
 
     /// Open decoded-or-not bytes as a new tab and activate it.

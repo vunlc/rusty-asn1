@@ -20,6 +20,7 @@ use pki_core::validate::{
     CertBadge, CertReport, CheckKind, LinkStatus, PolicyInput, Purpose, RevocationMode, Status,
     ValidationInput, ValidationResult, Verdict, validate,
 };
+use pki_core::workspace::Workspace;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -112,12 +113,16 @@ struct InputsKey {
     tabs: Vec<(u64, u64)>,
     /// Which fetch result `fetched` is: a replaced result is a changed input even if it looks the same.
     fetch_generation: u64,
+    /// The open workspace's folder and generation, and which open of a workspace it is (a reopened
+    /// workspace counts its generations again): its certificates, CRLs and trust are inputs too.
+    workspace: (Option<(std::path::PathBuf, u64)>, u64),
 }
 
 fn inputs_key(
     st: &ValidateState,
     prefs: &crate::state::ValidatePrefs,
     tabs: &[crate::workbench::DocTab],
+    ws: &crate::workspace::WsState,
 ) -> InputsKey {
     InputsKey {
         target: st
@@ -133,7 +138,21 @@ fn inputs_key(
         session_anchors: st.session_anchors.len(),
         tabs: tabs.iter().map(|t| (t.uid, t.doc_generation)).collect(),
         fetch_generation: st.fetch_generation,
+        workspace: (
+            ws.open.as_ref().map(|w| (w.root.clone(), w.generation)),
+            ws.epoch,
+        ),
     }
+}
+
+/// The inputs as they are now.
+fn current_key(app: &RustyApp) -> InputsKey {
+    inputs_key(
+        &app.pki.validate,
+        &app.settings.validate,
+        &app.tabs,
+        &app.ws,
+    )
 }
 
 /// Replace what has been fetched. Every replacement is a new generation, which drops any verdict made before it.
@@ -359,6 +378,9 @@ fn shown(name: &str) -> String {
 }
 
 const NO_ANCHOR_FILE: &str = "Choose an anchor file first.";
+const NO_WORKSPACE: &str = "Open a workspace, or choose other trust anchors.";
+const NO_TRUSTED_CA: &str =
+    "No workspace CA is trusted yet. Tick \"Trust this CA for validation\" on a CA certificate.";
 
 /// The anchors of the chosen anchor file, read afresh each time: the file may have changed since.
 fn anchor_file_certs(app: &mut RustyApp) -> Result<Vec<Arc<Certificate>>, String> {
@@ -387,6 +409,20 @@ fn loaded_os_roots(app: &RustyApp) -> Option<Arc<Vec<Arc<Certificate>>>> {
     }
 }
 
+/// The CAs the open workspace trusts, for every purpose: the user ticked each one.
+fn workspace_cas(app: &RustyApp) -> Result<Vec<Arc<Certificate>>, Missing> {
+    let ws = app
+        .ws
+        .open
+        .as_ref()
+        .ok_or_else(|| Missing::Message(NO_WORKSPACE.to_string()))?;
+    let trusted = ws.trusted_cas();
+    if trusted.is_empty() {
+        return Err(Missing::Message(NO_TRUSTED_CA.to_string()));
+    }
+    Ok(trusted)
+}
+
 /// The trust anchors the preferences ask for, plus the roots trusted for this session.
 fn build_anchors(app: &mut RustyApp) -> Result<TrustAnchors, Missing> {
     let prefs = app.settings.validate.clone();
@@ -394,7 +430,7 @@ fn build_anchors(app: &mut RustyApp) -> Result<TrustAnchors, Missing> {
         .anchor_file
         .as_deref()
         .map_or_else(String::new, file_name);
-    let uses_os = prefs.trust != TrustPref::AnchorFile;
+    let uses_os = matches!(prefs.trust, TrustPref::OsRoots | TrustPref::Both);
     let os = if uses_os {
         Some(loaded_os_roots(app).ok_or(Missing::Roots)?)
     } else {
@@ -419,6 +455,7 @@ fn build_anchors(app: &mut RustyApp) -> Result<TrustAnchors, Missing> {
             os(),
             anchor_file_certs(app).map_err(Missing::Message)?,
         ),
+        TrustPref::Workspace => ("workspace CAs".to_string(), Vec::new(), workspace_cas(app)?),
     };
     if !app.pki.validate.session_anchors.is_empty() {
         chosen.extend(app.pki.validate.session_anchors.iter().cloned());
@@ -469,7 +506,7 @@ enum Prep {
 fn begin(app: &mut RustyApp) {
     // Whatever happens next, the previous verdict is not on screen any more: a failed or running
     // validation must never sit next to an old "Valid".
-    let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
+    let key = current_key(app);
     clear_result(&mut app.pki.validate);
     app.pki.validate.result_key = Some(key);
 }
@@ -525,11 +562,14 @@ fn prepare(app: &mut RustyApp, with_fetched: bool) -> Prep {
         })
         .map(|l| l.cert)
         .collect();
-    let mut pools = vec![
-        CertPool::new(target.name.clone(), own),
-        CertPool::new("open documents", open_docs),
-    ];
+    // The workspace comes first (spec C order: the workspace, the target's file, open documents, fetched).
+    let mut pools: Vec<CertPool> = app.ws.open.iter().map(|ws| ws.cert_pool()).collect();
+    pools.push(CertPool::new(target.name.clone(), own));
+    pools.push(CertPool::new("open documents", open_docs));
     let mut crls: Vec<_> = target.extracted.crls().cloned().collect();
+    if let Some(ws) = &app.ws.open {
+        crls.extend(ws.crl_list());
+    }
     for index in 0..app.tabs.len() {
         if let Some(extracted) = super::extracted(app, index) {
             crls.extend(extracted.crls().cloned());
@@ -627,7 +667,7 @@ fn clear_result(st: &mut ValidateState) {
 
 /// Whether the result (or the running work) was made from the inputs as they are now.
 fn is_current(app: &RustyApp) -> bool {
-    let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
+    let key = current_key(app);
     app.pki.validate.result_key.as_ref() == Some(&key)
 }
 
@@ -672,7 +712,7 @@ pub fn poll(app: &mut RustyApp) {
                 st.result = Some(result);
                 st.validated_at = Some(at);
                 // The result belongs to the new generation of fetched data.
-                let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
+                let key = current_key(app);
                 app.pki.validate.result_key = Some(key);
             }
         },
@@ -764,7 +804,7 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     });
     // A result belongs to the inputs it was made from; once one changes, it is gone (not dimmed).
     if (st.result.is_some() || st.pending.is_some())
-        && st.result_key.as_ref() != Some(&inputs_key(&st, &prefs, &app.tabs))
+        && st.result_key.as_ref() != Some(&inputs_key(&st, &prefs, &app.tabs, &app.ws))
     {
         clear_result(&mut st);
     }
@@ -782,6 +822,7 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
                 Some(_) => None,
             },
         );
+    let workspace_source = app.ws.open.as_ref().map(workspace_pool_label);
     egui::CentralPanel::default().show(ui, |ui| match (&st.target, &st.result) {
         (Some(target), _) if st.pending.is_some() => {
             ui.add_space(12.0);
@@ -830,7 +871,11 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
                     &super::problem_lines(&target.name, &target.extracted.problems),
                 );
             }
-            result_view(ui, result, &st.fetched, &shown(&target.name), &mut actions);
+            let sources = Sources {
+                target: &shown(&target.name),
+                workspace: workspace_source.as_deref(),
+            };
+            result_view(ui, result, &st.fetched, &sources, &mut actions);
         }
     });
     if prefs != app.settings.validate {
@@ -954,6 +999,7 @@ fn top_bar_row(
             TrustPref::OsRoots => "OS roots",
             TrustPref::AnchorFile => "Anchor file",
             TrustPref::Both => "OS roots + anchor file",
+            TrustPref::Workspace => "Workspace CAs",
         };
         combo(
             ui,
@@ -961,7 +1007,12 @@ fn top_bar_row(
             trust_name.id,
             trust_label(prefs.trust),
             |ui| {
-                for t in [TrustPref::OsRoots, TrustPref::AnchorFile, TrustPref::Both] {
+                for t in [
+                    TrustPref::OsRoots,
+                    TrustPref::AnchorFile,
+                    TrustPref::Both,
+                    TrustPref::Workspace,
+                ] {
                     if ui
                         .selectable_label(prefs.trust == t, trust_label(t))
                         .clicked()
@@ -971,7 +1022,7 @@ fn top_bar_row(
                 }
             },
         );
-        if prefs.trust != TrustPref::OsRoots {
+        if matches!(prefs.trust, TrustPref::AnchorFile | TrustPref::Both) {
             let text = prefs.anchor_file.as_deref().map_or_else(
                 || "Choose anchor file…".to_string(),
                 |p| shown(&file_name(p)),
@@ -1062,16 +1113,28 @@ fn border_color(badge: CertBadge) -> Option<egui::Color32> {
     }
 }
 
+/// The label of `Workspace::cert_pool`, without gathering the pool.
+fn workspace_pool_label(ws: &Workspace) -> String {
+    format!("workspace {}", ws.name())
+}
+
+/// The names of the pools a chain can be built from, as the result labels them: the target's file (shown
+/// escaped) and the open workspace (raw).
+struct Sources<'a> {
+    target: &'a str,
+    workspace: Option<&'a str>,
+}
+
 fn result_view(
     ui: &mut Ui,
     result: &ValidationResult,
     fetched: &Fetched,
-    target_name: &str,
+    sources: &Sources,
     actions: &mut Vec<Action>,
 ) {
     ui.add_space(8.0);
     ui.columns(2, |cols| {
-        chain_column(&mut cols[0], result, fetched, target_name, actions);
+        chain_column(&mut cols[0], result, fetched, sources, actions);
         checks_column(&mut cols[1], result);
     });
 }
@@ -1080,11 +1143,16 @@ fn chain_column(
     ui: &mut Ui,
     result: &ValidationResult,
     fetched: &Fetched,
-    target_name: &str,
+    sources: &Sources,
     actions: &mut Vec<Action>,
 ) {
     let weak = ui.visuals().weak_text_color();
-    let mut built = format!("built from {target_name}");
+    let mut built = format!("built from {}", sources.target);
+    if let Some(ws) = sources.workspace
+        && result.certs.iter().any(|r| r.source == ws)
+    {
+        built.push_str(&format!(" and {}", shown(ws)));
+    }
     if result.certs.iter().any(|r| r.source == "open documents") {
         built.push_str(" and open documents");
     }
@@ -1473,7 +1541,7 @@ mod tests {
             let app = h.state_mut();
             app.screen = crate::app::Screen::Validate;
             // A job that never finishes, started as `run` does: the old result goes first.
-            let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
+            let key = current_key(app);
             clear_result(&mut app.pki.validate);
             app.pki.validate.result_key = Some(key);
             let ctx = app.ctx.clone();
@@ -1586,7 +1654,7 @@ mod tests {
 
     /// `app` as `run` leaves it while `pending` works in the background: no verdict, the key noted.
     fn start_pending(app: &mut RustyApp, pending: Pending) {
-        let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
+        let key = current_key(app);
         clear_result(&mut app.pki.validate);
         app.pki.validate.result_key = Some(key);
         app.pki.validate.pending = Some(pending);

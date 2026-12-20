@@ -82,6 +82,8 @@ pub enum TrustPref {
     OsRoots,
     AnchorFile,
     Both,
+    /// The CAs the open workspace trusts.
+    Workspace,
 }
 
 /// The Validate screen's choices, kept between runs.

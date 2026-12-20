@@ -49,6 +49,7 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
     }
     workspace::new_item::show(&ctx, app);
     workspace::transfer::show_dialogs(&ctx, app);
+    crate::pki::show_resign(&ctx, app);
     actions::show_dialogs(app, &ctx);
     crate::commands::show_palette(app, &ctx);
     toasts(app, &ctx);
@@ -351,6 +352,7 @@ fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
             if let Some(extracted) = &extracted {
                 let ctx = crate::pki::detail::DetailCtx {
                     workspace: app.ws.open.as_ref(),
+                    can_resign: crate::pki::can_resign(app.ws.open.as_ref(), extracted),
                     ..crate::pki::detail::DetailCtx::new(now, &app.oids)
                 };
                 pki_actions = crate::pki::show_document(ui, tab, extracted, &ctx)
