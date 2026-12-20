@@ -26,12 +26,14 @@ const ALLOWED_DISAGREEMENTS: &[(&str, &str)] = &[(
 )];
 
 fn openssl() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(p) = std::env::var("OPENSSL") {
-        candidates.push(PathBuf::from(p));
-    }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/openssl"));
-    candidates.push(PathBuf::from("openssl"));
+    // An explicit $OPENSSL is used as given, with no fallback.
+    let candidates = match std::env::var("OPENSSL") {
+        Ok(p) => vec![PathBuf::from(p)],
+        Err(_) => vec![
+            PathBuf::from("/opt/homebrew/bin/openssl"),
+            PathBuf::from("openssl"),
+        ],
+    };
     candidates.into_iter().find(|c| {
         let Ok(out) = Command::new(c).arg("version").stdin(Stdio::null()).output() else {
             return false;
