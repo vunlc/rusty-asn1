@@ -385,6 +385,7 @@ impl Name {
     }
 }
 
+#[cfg(test)]
 fn tlv_bytes(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     let n = content.len();
@@ -401,8 +402,8 @@ fn tlv_bytes(tag: u8, content: &[u8]) -> Vec<u8> {
 }
 
 /// Builds a Name's DER from `(dotted OID, string tag, value)` triples, for tests.
-#[doc(hidden)]
-pub fn encode_for_test(rdns: &[&[(&str, u8, &str)]]) -> Vec<u8> {
+#[cfg(test)]
+pub(crate) fn encode_for_test(rdns: &[&[(&str, u8, &str)]]) -> Vec<u8> {
     let mut seq = Vec::new();
     for rdn in rdns {
         let mut set = Vec::new();

@@ -85,8 +85,9 @@ fn serial_tlv(cert: &Certificate) -> Vec<u8> {
     out
 }
 
-/// The OCSP request for `cert`, or `None` when its serial number is too long
-/// for the request types (more than 21 bytes).
+/// An unsigned OCSP request without a nonce for `cert`, issued by `issuer`,
+/// with a SHA-1 CertID, or `None` when its serial number is too long for the
+/// request types (more than 21 bytes).
 pub(crate) fn try_build_request(cert: &Certificate, issuer: &Certificate) -> Option<Vec<u8>> {
     let serial_number = SerialNumber::<Rfc5280>::from_der(&serial_tlv(cert)).ok()?;
     let req_cert = CertId {
@@ -111,12 +112,6 @@ pub(crate) fn try_build_request(cert: &Certificate, issuer: &Certificate) -> Opt
         optional_signature: None,
     };
     request.to_der().ok()
-}
-
-/// An unsigned OCSP request without a nonce for `cert`, issued by `issuer`,
-/// with a SHA-1 CertID. Empty if the serial number is too long to encode.
-pub fn build_request(cert: &Certificate, issuer: &Certificate) -> Vec<u8> {
-    try_build_request(cert, issuer).unwrap_or_default()
 }
 
 fn status_name(status: OcspResponseStatus) -> &'static str {
@@ -361,7 +356,7 @@ mod tests {
     #[test]
     fn ocsp_request_matches_openssl() {
         assert_eq!(
-            build_request(&cert("leaf.pem"), &cert("int.pem")),
+            try_build_request(&cert("leaf.pem"), &cert("int.pem")).unwrap(),
             raw("ocsp-req.der")
         );
     }

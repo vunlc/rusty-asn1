@@ -93,11 +93,12 @@ pub(crate) enum Scope {
 /// The CRL's issuing distribution point extension can't be decoded.
 struct UnreadableIdp;
 
-/// Whether `crl` covers `cert`. A CRL whose issuing distribution point can't
-/// be read is reported as unsupported here; [`check`] goes through
-/// `scope_of` instead, which keeps that case apart as an unusable CRL.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn crl_scope(crl: &Crl, cert: &Certificate) -> Scope {
+/// Whether `crl` covers `cert`, for tests. A CRL whose issuing distribution
+/// point can't be read is reported as unsupported here; [`check`] goes
+/// through `scope_of` instead, which keeps that case apart as an unusable
+/// CRL.
+#[cfg(test)]
+fn crl_scope(crl: &Crl, cert: &Certificate) -> Scope {
     scope_of(crl, &distribution_point_names(cert), is_ca(cert)).unwrap_or(Scope::Unsupported(
         "has an issuing distribution point extension that can't be read",
     ))

@@ -531,8 +531,9 @@ fn validate_paths(
     results.swap_remove(index)
 }
 
-/// Validates one candidate path (RFC 5280 §6.1).
-pub fn validate_path(path: &CandidatePath, input: &ValidationInput) -> ValidationResult {
+/// Validates one candidate path (RFC 5280 §6.1), for tests.
+#[cfg(test)]
+fn validate_path(path: &CandidatePath, input: &ValidationInput) -> ValidationResult {
     path::validate_path_at(path, input, 0, &revocation::ValidationCache::default())
 }
 
