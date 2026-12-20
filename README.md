@@ -130,7 +130,7 @@ The validator fails closed: a case that should fail must fail or be reported as 
 - Certificates export as PEM, DER, PEM with chain, PKCS#7 (`.p7b`), or PKCS#12 (`.p12`) with the key and chain. The PKCS#12 export uses AES-256 and 600,000 PBKDF2 rounds; "PKCS#12, compatible with older systems" uses 3DES and SHA-1 for software that reads nothing newer.
 
 **Validation with the workspace**
-- On the Validate screen, Workspace CAs uses the CAs you trust in the open workspace as trust anchors. Whatever the trust choice, the workspace's certificates are offered first when the chain is built, and its CRLs are used as revocation evidence. For each workspace CA, validation uses the newest CRL this workspace generated; imported CRLs always count. A change to the workspace clears the result, as any other changed input does.
+- On the Validate screen, Workspace CAs uses the CAs you trust in the open workspace as trust anchors. Whatever the trust choice, the workspace's certificates are offered first when the chain is built, and its CRLs are used as revocation evidence. For each workspace CA, validation uses the newest CRL that CA generated in this workspace; imported CRLs always count. A change to the workspace clears the result, as any other changed input does.
 
 **Re-sign with workspace key**
 - When a workspace with a key that can sign is open, a workbench tab whose document holds one certificate, CRL or request gets Re-sign with workspace key…, in the button row under the detail header, next to Open in ASN.1 workbench and Validate. It lists the workspace's signing keys, likely signers first, and signs the edited content again with the key you choose. It never happens by itself, and it can be undone.
@@ -143,6 +143,7 @@ The validator fails closed: a case that should fail must fail or be reported as 
 - New certificates get a random 16-byte serial number unless you type one. There are no per-CA serial counters.
 - Deleting a workspace item is permanent: it deletes the file, and there is no undo.
 - A revocation that comes from an imported CRL can't be undone with Unrevoke; delete that CRL instead.
+- A revocation is checked only after a CRL that lists it is generated.
 - PKCS#12 files encrypted with RC4, or protected with PBMAC1, can't be read.
 - The compatible PKCS#12 export uses 3DES and SHA-1, which are weak; use it only for software that can't read the default format.
 - DSA, brainpool, Ed448, X25519 and X448 keys are verify-only: they can't sign certificates, requests or CRLs.

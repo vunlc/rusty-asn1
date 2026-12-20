@@ -405,23 +405,21 @@ impl Workspace {
         self.crls.iter().map(|c| c.crl.clone()).collect()
     }
 
-    /// The CRLs validation should use: of the CRLs this workspace generated, only each CA's newest
-    /// verified one, so a later generated CRL supersedes an earlier one. Every other CRL counts.
+    /// The CRLs validation should use: of the CRLs this workspace generated, only the newest of each
+    /// CA that generated them, so a later generated CRL supersedes an earlier one. Every other CRL
+    /// counts.
     ///
-    /// A generated CRL (listed in `Meta::generated_crls`) belongs to a CA when the CA's subject matches
-    /// its issuer and the CA's key verifies it (`WsCrl::issuer`); CAs are told apart by `ca_id`, so a
-    /// renewal with the same key is the same CA. Among one CA's generated CRLs, `newest_crls` decides.
-    /// Imported CRLs, CRLs no workspace CA verifies, and generated CRLs whose CA is gone are all kept:
-    /// they can only add revocations. Without `generated_crls` (a lost `workspace.json`) every CRL is
-    /// kept, so nothing can be hidden. The result is in workspace order.
+    /// CRLs are grouped by the CA that generated them (`generated_by`), never by the scan's link alone:
+    /// a CA certificate whose subject only matches another's (other case, other string type) with the
+    /// same key is another CA, with its own revocation records. Among one CA's generated CRLs,
+    /// `newest_crls` decides. Imported CRLs, CRLs no workspace CA verifies, and generated CRLs whose CA
+    /// can't be told are all kept: they can only add revocations. Without `generated_crls` (a lost
+    /// `workspace.json`) every CRL is kept, so nothing can be hidden. The result is in workspace order.
     pub fn current_crls(&self) -> Vec<Arc<Crl>> {
         let mut by_ca: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, c) in self.crls.iter().enumerate() {
-            if !self.meta.generated_crls.contains(&c.id.hex()) {
-                continue;
-            }
-            if let Some(ca) = c.issuer.and_then(|id| self.cert(&id)) {
-                by_ca.entry(ca_id(&ca.cert)).or_default().push(i);
+            if let Some(ca) = self.generated_by(c) {
+                by_ca.entry(ca).or_default().push(i);
             }
         }
         let mut superseded = std::collections::HashSet::new();
@@ -442,6 +440,21 @@ impl Workspace {
             .filter(|(i, _)| !superseded.contains(i))
             .map(|(_, c)| c.crl.clone())
             .collect()
+    }
+
+    /// The `ca_id` of the CA that generated `crl`, when this workspace generated it and that CA can be
+    /// told: SHA-256 of the CRL's issuer DER (which `create_crl` copies from the CA's subject) and the
+    /// public key of the certificate it is linked to (whose key verified it). When `generated_crls`
+    /// names the CA certificate and it is here, it must be that CA; otherwise the CRL is no CA's.
+    pub(crate) fn generated_by(&self, crl: &WsCrl) -> Option<String> {
+        let recorded = self.meta.generated_crls.get(&crl.id.hex())?;
+        let signer = self.cert(&crl.issuer?)?;
+        let ca = meta::ca_id_of(&crl.crl.issuer.der, &signer.cert.spki.der);
+        let named = ItemId::from_hex(recorded).and_then(|id| self.cert(&id));
+        match named {
+            Some(generator) if ca_id(&generator.cert) != ca => None,
+            _ => Some(ca),
+        }
     }
 
     /// Certificates the user trusts as anchors.

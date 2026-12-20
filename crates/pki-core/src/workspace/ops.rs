@@ -702,11 +702,14 @@ impl Workspace {
     }
 
     /// A CRL from `ca` listing its revocations, valid from `now` for
-    /// `next_update_days`. It lists the revocations in `workspace.json` and
-    /// every revocation in the CA's CRLs this workspace didn't generate
-    /// (imported ones), each serial once with its earliest date. Its number is
-    /// one above both the CA's counter and every CRL number of the CA's CRLs
-    /// here, so it never ties with or falls below one of them.
+    /// `next_update_days`. The CA's CRLs here are every CRL its key signed
+    /// under a matching issuer name, whichever certificate the scan linked
+    /// it to. The new CRL lists the revocations in `workspace.json` and every
+    /// revocation in those CRLs this CA didn't generate (imported ones, and
+    /// those of another CA certificate with the same key), each serial once
+    /// with its earliest date. Its number is one above both the CA's counter
+    /// and every CRL number of those CRLs, so it never ties with or falls
+    /// below one of them.
     pub fn generate_crl(
         &mut self,
         ca: &ItemId,
@@ -728,10 +731,10 @@ impl Workspace {
             .iter()
             .map(revoked_entry)
             .collect::<Result<Vec<_>, _>>()?;
-        let linked = self.crls_of_ca(&ca_key);
+        let linked = self.crls_signed_by(&ca_cert);
         let imported = linked
             .iter()
-            .filter(|c| !self.meta.generated_crls.contains(&c.id.hex()))
+            .filter(|c| self.generated_by(c).as_ref() != Some(&ca_key))
             .flat_map(|c| c.crl.entries.iter())
             // removeFromCRL (delta CRLs) takes a revocation back: it isn't one.
             .filter(|e| e.reason() != Some(RevocationReason::RemoveFromCrl))
@@ -768,6 +771,7 @@ impl Workspace {
         )?;
         let number = state.crl_number;
         let ca_name = self.display_name(ca);
+        let ca_hex = ca.hex();
         let id = ItemId(crl.fingerprint_sha256());
         let pem = pem::encode("X509 CRL", &crl.der);
         self.add_file(
@@ -779,20 +783,23 @@ impl Workspace {
             now,
             |meta| {
                 meta.cas.insert(ca_key, state);
-                meta.generated_crls.insert(id.hex());
+                meta.generated_crls.insert(id.hex(), ca_hex);
             },
         )
     }
 
-    /// The workspace CRLs a CA (by `ca_id`) signed: linked to one of its
-    /// certificates by subject and a verified signature.
-    fn crls_of_ca(&self, ca_key: &str) -> Vec<&super::WsCrl> {
+    /// The workspace CRLs `ca`'s key signed with an issuer name that
+    /// matches its subject (as RFC 5280 compares names), whichever
+    /// certificate the scan linked them to.
+    fn crls_signed_by(&self, ca: &Certificate) -> Vec<&super::WsCrl> {
         self.crls
             .iter()
+            .filter(|c| ca.subject.matches(&c.crl.issuer))
             .filter(|c| {
-                c.issuer
-                    .and_then(|id| self.cert(&id))
-                    .is_some_and(|w| ca_id(&w.cert) == ca_key)
+                // The linked certificate's key verified it already.
+                let linked = c.issuer.and_then(|id| self.cert(&id));
+                linked.is_some_and(|w| w.cert.spki.der == ca.spki.der)
+                    || SignedData::of_crl(&c.crl).verified_by(&ca.spki)
             })
             .collect()
     }
@@ -1602,7 +1609,8 @@ mod tests {
         let crl2 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
         assert_eq!(p.ws.crl_list().len(), 2, "both CRLs stay in the workspace");
         let generated = &p.ws.meta.generated_crls;
-        assert!(generated.contains(&crl1.hex()) && generated.contains(&crl2.hex()));
+        assert_eq!(generated.get(&crl1.hex()), Some(&p.root.hex()));
+        assert_eq!(generated.get(&crl2.hex()), Some(&p.root.hex()));
         assert_eq!(numbers(&p.ws.current_crls()), [Some("2".to_string())]);
         assert_ne!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
         // On disk too.
@@ -1769,7 +1777,7 @@ mod tests {
         for c in [&earlier, &later] {
             p.ws.meta
                 .generated_crls
-                .insert(ItemId(c.fingerprint_sha256()).hex());
+                .insert(ItemId(c.fingerprint_sha256()).hex(), p.root.hex());
         }
         assert_eq!(ders(&p.ws.current_crls()), std::slice::from_ref(&later.der));
     }
@@ -1804,6 +1812,115 @@ mod tests {
         assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
     }
 
+    /// FW-5, the round-2 reviewer's probe: "test root" has Test Root's key and a subject that matches
+    /// it under RFC 5280 but differs in DER, so the scan links both CAs' CRLs to Test Root. The twin's
+    /// CRLs are numbered above Test Root's and never supersede them.
+    #[test]
+    fn a_same_key_twin_ca_cant_hide_a_revocation() {
+        let mut p = pki();
+        let twin =
+            p.ws.issue(
+                &issue_input(
+                    "twin",
+                    IssueSubjectKey::Key(p.root_key),
+                    "test root",
+                    "CA",
+                    None,
+                ),
+                t(),
+            )
+            .unwrap();
+        assert_ne!(ca_id(&p.cert(&twin)), ca_id(&p.cert(&p.root)));
+        let serial = p.cert(&p.leaf).serial.clone();
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        let first = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert!(p.ws.crl(&first).unwrap().crl.find(&serial).is_some());
+        let later = t() + Duration::hours(1);
+        let twin1 = p.ws.generate_crl(&twin, 30, None, later).unwrap();
+        let twin2 = p.ws.generate_crl(&twin, 30, None, later).unwrap();
+        assert!(
+            p.ws.crls.iter().all(|c| c.issuer == Some(p.root)),
+            "the scan links all three to Test Root"
+        );
+        assert_eq!(p.ws.meta.generated_crls[&twin1.hex()], twin.hex());
+        let number = |id: &ItemId| p.ws.crl(id).unwrap().crl.crl_number();
+        assert_eq!(number(&first).as_deref(), Some("1"));
+        assert_eq!(number(&twin1).as_deref(), Some("2"), "above Test Root's");
+        assert_eq!(number(&twin2).as_deref(), Some("3"));
+        // Test Root's revocation is carried into the twin's CRLs: it isn't the twin's to lift.
+        assert!(p.ws.crl(&twin2).unwrap().crl.find(&serial).is_some());
+        assert_eq!(
+            numbers(&p.ws.current_crls()),
+            [Some("1".to_string()), Some("3".to_string())],
+            "each CA's newest"
+        );
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+    }
+
+    /// With one CA (and its renewal, the same CA), Unrevoke and a new CRL still make the leaf valid.
+    #[test]
+    fn unrevoke_with_one_ca_ends_valid() {
+        let mut p = pki();
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+        p.ws.unrevoke(&p.leaf).unwrap();
+        p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Valid);
+        // A renewal is the same CA: its CRL supersedes the old certificate's.
+        let renewed =
+            p.ws.renew(&p.root, &template("CA").validity, t(), t())
+                .unwrap();
+        p.ws.revoke(&p.leaf, RevocationReason::Superseded, t())
+            .unwrap();
+        p.ws.generate_crl(&renewed, 30, None, t()).unwrap();
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+        p.ws.unrevoke(&p.leaf).unwrap();
+        let last = p.ws.generate_crl(&renewed, 30, None, t()).unwrap();
+        assert_eq!(
+            ders(&p.ws.current_crls()),
+            [p.ws.crl(&last).unwrap().crl.der.clone()]
+        );
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Valid);
+    }
+
+    /// A workspace.json written by 638fb7a lists generated CRLs without their CA: each counts as
+    /// generated by the CA it is linked to. A value that can't be read counts as none.
+    #[test]
+    fn generated_crls_as_a_list_still_load() {
+        let mut p = pki();
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        let crl1 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        p.ws.unrevoke(&p.leaf).unwrap();
+        let crl2 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        let path = p.dir.path().join("workspace.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        json["generated_crls"] = serde_json::json!([crl1.hex(), crl2.hex()]);
+        fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        let (ws, notices) = Workspace::open(p.dir.path()).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(ws.meta.generated_crls.len(), 2);
+        assert_eq!(ws.meta.generated_crls[&crl1.hex()], "");
+        p.ws = ws;
+        assert_eq!(numbers(&p.ws.current_crls()), [Some("2".to_string())]);
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Valid);
+        // Generating again records the CA, and numbers on.
+        let crl3 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(p.ws.meta.generated_crls[&crl3.hex()], p.root.hex());
+        assert_eq!(numbers(&p.ws.current_crls()), [Some("3".to_string())]);
+
+        // Unreadable: nothing is known generated, so every CRL counts.
+        json["generated_crls"] = serde_json::json!(5);
+        fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        let (ws, _) = Workspace::open(p.dir.path()).unwrap();
+        assert!(ws.meta.generated_crls.is_empty());
+        assert_eq!(ws.current_crls().len(), 3);
+    }
+
     #[test]
     fn a_deleted_generated_crl_is_forgotten() {
         let mut p = pki();
@@ -1811,7 +1928,7 @@ mod tests {
         let crl2 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
         // Deleted in the app.
         p.ws.delete(&crl1).unwrap();
-        assert!(!p.ws.meta.generated_crls.contains(&crl1.hex()));
+        assert!(!p.ws.meta.generated_crls.contains_key(&crl1.hex()));
         // Deleted outside the app: pruned at the next complete scan.
         let file = p.ws.abs_path(&p.ws.crl(&crl2).unwrap().file);
         fs::remove_file(file).unwrap();

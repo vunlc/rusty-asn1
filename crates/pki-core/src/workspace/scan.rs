@@ -520,7 +520,7 @@ impl Workspace {
         // imported CRL, which validation always uses.
         let generated_before = self.meta.generated_crls.len();
         let index = &self.index;
-        self.meta.generated_crls.retain(|id| {
+        self.meta.generated_crls.retain(|id, _| {
             ItemId::from_hex(id).is_some_and(|id| matches!(index.get(&id), Some(Slot::Crl(_))))
         });
         let pruned_generated = self.meta.generated_crls.len() != generated_before;

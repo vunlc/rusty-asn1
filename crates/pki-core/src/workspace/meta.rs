@@ -38,9 +38,32 @@ pub struct Meta {
     pub trusted: BTreeSet<String>,
     /// Revocation records, by `ca_id` of the CA certificate.
     pub cas: BTreeMap<String, CaState>,
-    /// The CRLs this workspace generated, by `ItemId::hex`. Of these, validation uses only each CA's
-    /// newest; every other CRL always counts. Missing in files from before it was added.
-    pub generated_crls: BTreeSet<String>,
+    /// The CRLs this workspace generated, by `ItemId::hex`, each with the `ItemId::hex` of the CA
+    /// certificate that generated it. Of these, validation uses only each CA's newest; every other CRL
+    /// always counts. An empty CA means the CA the CRL is linked to: files from before the CA was
+    /// recorded list the CRLs only. Missing in files from before it was added; a value that can't be
+    /// read counts as missing, so every CRL counts.
+    #[serde(deserialize_with = "generated_crls")]
+    pub generated_crls: BTreeMap<String, String>,
+}
+
+/// `generated_crls` as a map, or as the list of CRL ids written before the CA was recorded. Anything
+/// else is read as empty, and entries that aren't text are skipped: a CRL not listed always counts.
+fn generated_crls<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    use serde_json::Value;
+    Ok(match Value::deserialize(d)? {
+        Value::Object(map) => map
+            .into_iter()
+            .filter_map(|(crl, ca)| Some((crl, ca.as_str()?.to_string())))
+            .collect(),
+        Value::Array(ids) => ids
+            .into_iter()
+            .filter_map(|crl| Some((crl.as_str()?.to_string(), String::new())))
+            .collect(),
+        _ => BTreeMap::new(),
+    })
 }
 
 impl Default for Meta {
@@ -50,7 +73,7 @@ impl Default for Meta {
             items: BTreeMap::new(),
             trusted: BTreeSet::new(),
             cas: BTreeMap::new(),
-            generated_crls: BTreeSet::new(),
+            generated_crls: BTreeMap::new(),
         }
     }
 }
@@ -84,9 +107,14 @@ pub struct Revocation {
 /// Identifies a CA across renewals of its certificate: hex SHA-256 of the
 /// subject DER followed by the SubjectPublicKeyInfo DER.
 pub fn ca_id(cert: &Certificate) -> String {
+    ca_id_of(&cert.subject.der, &cert.spki.der)
+}
+
+/// `ca_id` from a subject's DER and a SubjectPublicKeyInfo's DER.
+pub(super) fn ca_id_of(subject: &[u8], spki: &[u8]) -> String {
     let mut h = Sha256::new();
-    h.update(&cert.subject.der);
-    h.update(&cert.spki.der);
+    h.update(subject);
+    h.update(spki);
     hex::encode(h.finalize())
 }
 
