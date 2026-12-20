@@ -634,17 +634,26 @@ impl<'a> Session<'a> {
         self.out.log.push(FetchLogEntry {
             url: sanitize_text(url),
             outcome: match &outcome {
-                Ok(OcspStatus::Good) => Ok("OCSP: good".to_string()),
-                Ok(OcspStatus::Revoked { .. }) => Ok("OCSP: revoked".to_string()),
-                Ok(OcspStatus::Unknown) => Ok("OCSP: unknown".to_string()),
+                Ok(a) => Ok(match a.status {
+                    OcspStatus::Good => "OCSP: good",
+                    OcspStatus::Revoked { .. } => "OCSP: revoked",
+                    OcspStatus::Unknown => "OCSP: unknown",
+                }
+                .to_string()),
                 Err(e) => Err(e.clone()),
             },
         });
+        let (this_update, next_update) = match &outcome {
+            Ok(a) => (Some(a.this_update), a.next_update),
+            Err(_) => (None, None),
+        };
         self.out.ocsp.push(OcspEvidence {
             url: url.to_string(),
             cert_sha256,
             issuer_spki_sha256,
-            outcome,
+            outcome: outcome.map(|a| a.status),
+            this_update,
+            next_update,
         });
     }
 

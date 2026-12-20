@@ -38,8 +38,33 @@ pub enum OcspStatus {
     Unknown,
 }
 
+/// A checked answer and the period it is current for.
+#[derive(Debug, Clone)]
+pub struct OcspAnswer {
+    pub status: OcspStatus,
+    pub this_update: DateTime<Utc>,
+    pub next_update: Option<DateTime<Utc>>,
+}
+
 /// How far thisUpdate and nextUpdate may be off the validation time.
 const CLOCK_SKEW: Duration = Duration::minutes(5);
+
+/// How long an answer without nextUpdate stays current after its
+/// thisUpdate. Requests carry no nonce and travel over plain HTTP, so an
+/// answer that never expires could be replayed for ever (final review I1).
+const NO_NEXT_UPDATE_LIFETIME: Duration = Duration::hours(24);
+
+/// Whether an answer issued at `this_update`, to be replaced by
+/// `next_update`, is current at `time`, give or take [`CLOCK_SKEW`]. Without
+/// a nextUpdate it is current for [`NO_NEXT_UPDATE_LIFETIME`].
+pub(crate) fn is_current(
+    this_update: DateTime<Utc>,
+    next_update: Option<DateTime<Utc>>,
+    time: DateTime<Utc>,
+) -> bool {
+    let until = next_update.unwrap_or(this_update + NO_NEXT_UPDATE_LIFETIME);
+    this_update <= time + CLOCK_SKEW && time - CLOCK_SKEW <= until
+}
 
 /// At most this many certificates in a response are tried as the responder.
 const MAX_RESPONDER_CERTS: usize = 8;
@@ -225,7 +250,7 @@ pub fn check_response(
     cert: &Certificate,
     issuer: &Certificate,
     time: DateTime<Utc>,
-) -> Result<OcspStatus, String> {
+) -> Result<OcspAnswer, String> {
     let response = OcspResponse::from_der(der).map_err(|_| unreadable())?;
     if response.response_status != OcspResponseStatus::Successful {
         return Err(format!(
@@ -271,10 +296,10 @@ pub fn check_response(
     }
     let this_update = to_chrono(&single.this_update)?;
     let next_update = single.next_update.as_ref().map(to_chrono).transpose()?;
-    if this_update > time + CLOCK_SKEW || next_update.is_some_and(|n| n < time - CLOCK_SKEW) {
+    if !is_current(this_update, next_update, time) {
         return Err("The OCSP response is out of date.".into());
     }
-    Ok(match &single.cert_status {
+    let status = match &single.cert_status {
         CertStatus::Good(_) => OcspStatus::Good,
         CertStatus::Unknown(_) => OcspStatus::Unknown,
         CertStatus::Revoked(info) => OcspStatus::Revoked {
@@ -283,6 +308,11 @@ pub fn check_response(
                 .revocation_reason
                 .and_then(|r| RevocationReason::from_code(r as u8)),
         },
+    };
+    Ok(OcspAnswer {
+        status,
+        this_update,
+        next_update,
     })
 }
 
@@ -297,6 +327,16 @@ mod tests {
 
     fn raw(name: &str) -> Vec<u8> {
         std::fs::read(fixture_path(name)).unwrap()
+    }
+
+    /// [`check_response`]'s status alone.
+    fn check_status(
+        der: &[u8],
+        cert: &Certificate,
+        issuer: &Certificate,
+        time: DateTime<Utc>,
+    ) -> Result<OcspStatus, String> {
+        check_response(der, cert, issuer, time).map(|a| a.status)
     }
 
     fn t(day: &str) -> DateTime<Utc> {
@@ -315,7 +355,7 @@ mod tests {
     fn ocsp_responses() {
         let t = t("2040-01-01");
         assert!(matches!(
-            check_response(
+            check_status(
                 &raw("ocsp-good.der"),
                 &cert("leaf.pem"),
                 &cert("int.pem"),
@@ -324,7 +364,7 @@ mod tests {
             Ok(OcspStatus::Good)
         ));
         assert!(matches!(
-            check_response(
+            check_status(
                 &raw("ocsp-revoked.der"),
                 &cert("leaf-revoked.pem"),
                 &cert("int.pem"),
@@ -333,7 +373,7 @@ mod tests {
             Ok(OcspStatus::Revoked { .. })
         ));
         assert!(matches!(
-            check_response(
+            check_status(
                 &raw("ocsp-delegated.der"),
                 &cert("leaf.pem"),
                 &cert("int.pem"),
@@ -342,7 +382,7 @@ mod tests {
             Ok(OcspStatus::Good)
         ));
         assert!(
-            check_response(
+            check_status(
                 &raw("ocsp-good.der"),
                 &cert("leaf-revoked.pem"),
                 &cert("int.pem"),
@@ -355,7 +395,7 @@ mod tests {
     #[test]
     fn ocsp_responses_that_dont_count() {
         let (leaf, int) = (cert("leaf.pem"), cert("int.pem"));
-        let check = |der: &[u8], time| check_response(der, &leaf, &int, time);
+        let check = |der: &[u8], time| check_status(der, &leaf, &int, time);
         // Before thisUpdate (2026-12-19, from the clock when generated).
         assert_eq!(
             check(&raw("ocsp-good.der"), t("2026-06-01")).unwrap_err(),
@@ -373,7 +413,7 @@ mod tests {
         ));
         // Checked against another issuer.
         assert!(
-            check_response(
+            check_status(
                 &raw("ocsp-good.der"),
                 &leaf,
                 &cert("root.pem"),
@@ -415,7 +455,7 @@ mod tests {
 
     #[test]
     fn revoked_details() {
-        let r = check_response(
+        let r = check_status(
             &raw("ocsp-revoked.der"),
             &cert("leaf-revoked.pem"),
             &cert("int.pem"),
@@ -440,7 +480,7 @@ mod tests {
             ("ocsp-responder-othername.der", "issued under another name"),
         ] {
             assert_eq!(
-                check_response(
+                check_status(
                     &raw(fixture),
                     &cert("leaf.pem"),
                     &cert("int.pem"),
@@ -451,5 +491,41 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    #[test]
+    fn an_answer_without_next_update_is_current_for_a_day() {
+        // thisUpdate comes from the clock when the fixture was made
+        // (2026-12-20), and there is no nextUpdate: years later it can't
+        // show the certificate is good (final review I1).
+        let (leaf, int) = (cert("leaf.pem"), cert("int.pem"));
+        let der = raw("ocsp-good-no-next.der");
+        assert_eq!(
+            check_status(&der, &leaf, &int, t("2040-01-01")).unwrap_err(),
+            "The OCSP response is out of date."
+        );
+        let answer = check_response(&der, &leaf, &int, t("2026-12-21")).unwrap();
+        assert!(answer.next_update.is_none());
+        let day_later = answer.this_update + Duration::hours(24);
+        assert!(matches!(
+            check_status(&der, &leaf, &int, day_later),
+            Ok(OcspStatus::Good)
+        ));
+        assert!(check_status(&der, &leaf, &int, day_later + Duration::minutes(6)).is_err());
+    }
+
+    #[test]
+    fn currency_rules() {
+        let at = t("2026-06-01");
+        let h = Duration::hours;
+        // Within [thisUpdate, nextUpdate], with five minutes' skew each way.
+        assert!(is_current(at - h(1), Some(at + h(1)), at));
+        assert!(is_current(at + Duration::minutes(5), Some(at + h(1)), at));
+        assert!(!is_current(at + Duration::minutes(6), Some(at + h(1)), at));
+        assert!(is_current(at - h(2), Some(at - Duration::minutes(5)), at));
+        assert!(!is_current(at - h(2), Some(at - Duration::minutes(6)), at));
+        // No nextUpdate: a day from thisUpdate.
+        assert!(is_current(at - h(24), None, at));
+        assert!(!is_current(at - h(25), None, at));
     }
 }

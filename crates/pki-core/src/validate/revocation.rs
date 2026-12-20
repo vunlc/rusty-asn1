@@ -230,7 +230,9 @@ pub(crate) fn check(
     // Step 2: OCSP answers for this certificate, checked against this
     // issuer's key; answers checked against any other key don't count. A
     // revocation from any responder settles it. A good answer still lets a
-    // usable CRL that lists the certificate overrule it (step 5).
+    // usable CRL that lists the certificate overrule it (step 5), and counts
+    // only while it is current at the validation time (ruling F-f): it was
+    // judged when fetched, perhaps for another time.
     let mut ocsp_note = None;
     let mut ocsp_good = None;
     if !input.ocsp.is_empty() {
@@ -249,6 +251,11 @@ pub(crate) fn check(
                         time::display(*at),
                         reason_text(*reason)
                     ));
+                }
+                Ok(_) if !e.is_current_at(input.time) => {
+                    ocsp_note.get_or_insert_with(|| {
+                        "its answer is out of date at the validation time".to_string()
+                    });
                 }
                 Ok(OcspStatus::Good) => {
                     ocsp_good.get_or_insert(url);
@@ -1529,12 +1536,16 @@ mod tests {
     // ----- OCSP evidence -----
 
     /// OCSP evidence for `c`, checked against the Issuing CA's key.
+    /// An answer about `c` from int, current from 2025 to 2045.
     fn ocsp_for(c: &Certificate, url: &str, outcome: Result<OcspStatus, String>) -> OcspEvidence {
+        let answered = outcome.is_ok();
         OcspEvidence {
             url: url.to_string(),
             cert_sha256: c.fingerprint_sha256(),
             issuer_spki_sha256: cert("int.pem").spki.sha256(),
             outcome,
+            this_update: answered.then(|| t("2025-01-01")),
+            next_update: answered.then(|| t("2045-01-01")),
         }
     }
 
@@ -3194,6 +3205,101 @@ mod tests {
             );
             assert_ne!(alone.verdict, Verdict::Valid);
             assert_eq!(expl(&alone, 0, CheckKind::Revocation), SIGNER_STATUS);
+        }
+    }
+
+    // ----- an OCSP answer counts only while it is current (ruling F-f) -----
+
+    /// A good answer about `c` from int, current from `this_update` to
+    /// `next_update`.
+    fn ocsp_between(
+        c: &Certificate,
+        this_update: DateTime<Utc>,
+        next_update: Option<DateTime<Utc>>,
+    ) -> OcspEvidence {
+        let mut e = ocsp_for(c, "http://ocsp.example.test", Ok(OcspStatus::Good));
+        e.this_update = Some(this_update);
+        e.next_update = next_update;
+        e
+    }
+
+    const OCSP_OUT_OF_DATE: &str = "Not checked: no CRL from Rusty Test Issuing CA was found. The OCSP responder couldn't confirm it either: its answer is out of date at the validation time.";
+
+    #[test]
+    fn a_good_ocsp_answer_counts_only_while_current() {
+        // Final review C2: judged good at T1 (2026-05-01, next update a
+        // week later), then reused at T2 = 2026-06-01. The CRL from int has
+        // gone stale too, so only the old answer could make it pass.
+        let leaf = cert("leaf.pem");
+        let at = |ocsp: OcspEvidence, crls: &[&str], mode| {
+            run_with(
+                leaf.clone(),
+                vec![cert("int.pem")],
+                crls.iter().map(|f| crl(f)).collect(),
+                vec![ocsp],
+                mode,
+                "2026-06-01",
+            )
+        };
+        let old = ocsp_between(&leaf, t("2026-05-01"), Some(t("2026-05-08")));
+        for mode in [RevocationMode::Require, RevocationMode::BestEffort] {
+            let r = at(old.clone(), &["int-stale.crl", "root.crl"], mode);
+            assert_ne!(r.verdict, Verdict::Valid, "{mode:?}");
+            assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Fail);
+        }
+        let r = at(old.clone(), &["root.crl"], RevocationMode::BestEffort);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::NotChecked);
+        assert_eq!(expl(&r, 0, CheckKind::Revocation), OCSP_OUT_OF_DATE);
+        // An answer from after the validation time doesn't count either.
+        let later = ocsp_between(&leaf, t("2026-06-02"), Some(t("2026-06-09")));
+        let r = at(later, &["root.crl"], RevocationMode::BestEffort);
+        assert_eq!(expl(&r, 0, CheckKind::Revocation), OCSP_OUT_OF_DATE);
+        // One current at the validation time still passes.
+        let current = ocsp_between(&leaf, t("2026-05-30"), Some(t("2026-06-06")));
+        let r = at(current, &["root.crl"], RevocationMode::Require);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Pass);
+        // A revocation stands whatever its answer's age: ignoring it could
+        // only turn a failure into a pass.
+        let mut revoked = old;
+        revoked.outcome = Ok(OcspStatus::Revoked {
+            time: t("2026-05-01"),
+            reason: None,
+        });
+        let r = at(revoked, &["root.crl"], RevocationMode::BestEffort);
+        assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
+    }
+
+    #[test]
+    fn an_ocsp_answer_without_next_update_counts_for_a_day() {
+        // Final review I1, in both modes.
+        let leaf = cert("leaf.pem");
+        let at = |this_update: &str, mode| {
+            let ocsp = ocsp_between(&leaf, this_update.parse().unwrap(), None);
+            run_with(
+                leaf.clone(),
+                vec![cert("int.pem")],
+                vec![crl("root.crl")],
+                vec![ocsp],
+                mode,
+                "2026-06-01",
+            )
+        };
+        for mode in [RevocationMode::Require, RevocationMode::BestEffort] {
+            let day_old = at("2026-05-31T00:00:00Z", mode);
+            assert_eq!(status(&day_old, 0, CheckKind::Revocation), Status::Pass);
+            // Never a pass: Not checked under BestEffort, a failure under
+            // Require.
+            let older = at("2026-05-30T23:00:00Z", mode);
+            let expected = match mode {
+                RevocationMode::Require => Status::Fail,
+                _ => Status::NotChecked,
+            };
+            assert_eq!(status(&older, 0, CheckKind::Revocation), expected);
+            assert!(
+                expl(&older, 0, CheckKind::Revocation)
+                    .ends_with("its answer is out of date at the validation time."),
+                "{mode:?}"
+            );
         }
     }
 }

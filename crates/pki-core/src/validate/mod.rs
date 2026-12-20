@@ -102,6 +102,21 @@ pub struct OcspEvidence {
     /// An `Err` text is shown as it is (control characters aside), so any
     /// URL or name in it must already be escaped, as `FetchError` does.
     pub outcome: Result<crate::ocsp::OcspStatus, String>,
+    /// The answer's thisUpdate; `None` when there is no answer (an `Err`
+    /// outcome).
+    pub this_update: Option<DateTime<Utc>>,
+    /// The answer's nextUpdate, if it has one.
+    pub next_update: Option<DateTime<Utc>>,
+}
+
+impl OcspEvidence {
+    /// Whether the answer is current at `time` (with the same clock skew as
+    /// when it was checked). An answer without nextUpdate is current for a
+    /// day after its thisUpdate; no answer is never current.
+    pub fn is_current_at(&self, time: DateTime<Utc>) -> bool {
+        self.this_update
+            .is_some_and(|t| crate::ocsp::is_current(t, self.next_update, time))
+    }
 }
 
 /// Everything one validation needs. The time is always explicit.

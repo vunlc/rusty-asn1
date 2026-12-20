@@ -319,6 +319,9 @@ printf 'R\t%s\t%s,keyCompromise\t1001\tunknown\t%s\n' \
     -reqin ocsp-req-revoked.der -respout ocsp-revoked.der -ndays 36500 >/dev/null 2>&1
 "$O" ocsp -index ocsp-index.txt -rsigner ocsp-responder.pem -rkey ocsp.key -CA int.pem \
     -reqin ocsp-req.der -respout ocsp-delegated.der -ndays 36500 >/dev/null 2>&1
+# A good answer without nextUpdate (no -ndays): current for a day only.
+"$O" ocsp -index ocsp-index.txt -rsigner int.pem -rkey int.key -CA int.pem \
+    -reqin ocsp-req.der -respout ocsp-good-no-next.der >/dev/null 2>&1
 
 # ---- old dates, one self-signed certificate per signature algorithm ----------------------------
 
@@ -371,7 +374,8 @@ for f in root int leaf leaf-revoked leaf-critical-unknown int2 leaf2 int-policym
     cp "$f.pem" "$OUT/$f.pem"
 done
 for f in root.key int.key leaf.sha256 leaf.sha1 bundle.pem chain.p7b req.csr \
-    ocsp-req.der ocsp-good.der ocsp-revoked.der ocsp-delegated.der sig-p256-tampered.der; do
+    ocsp-req.der ocsp-good.der ocsp-good-no-next.der ocsp-revoked.der ocsp-delegated.der \
+    sig-p256-tampered.der; do
     cp "$f" "$OUT/$f"
 done
 # Responses from delegated responders that must be refused.
