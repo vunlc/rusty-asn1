@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
+use const_oid::ObjectIdentifier;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -26,14 +27,16 @@ use crate::cert::{Certificate, colon_hex};
 use crate::create::{self, CertParams, CreateError, RevokedEntry, Signer};
 use crate::crl::RevocationReason;
 use crate::escape_text;
+use crate::ext::ext_name;
 use crate::import::Imported;
 use crate::key::Spki;
+use crate::oids;
 use crate::pbe::PBES2_ITERATIONS;
 use crate::pem;
 use crate::pkcs7;
 use crate::pkcs12;
 use crate::privkey::{PrivateKey, secret_pem};
-use crate::spec::extensions::{ExtContext, ExtensionSpec, encode_extensions};
+use crate::spec::extensions::{BasicConstraintsSpec, ExtContext, ExtensionSpec, encode_extensions};
 use crate::spec::subject::{SubjectInput, common_name};
 use crate::spec::template::{TEMPLATE_FORMAT, Template, ValiditySpec};
 
@@ -214,6 +217,38 @@ fn key_id(key: &PrivateKey, file: &[u8]) -> ItemId {
     )
 }
 
+/// What a certificate issued from a request may take from the request: its
+/// names, and its key purposes when the form sets none. Anything else (being
+/// a CA, key usage, name constraints, unknown critical extensions …) is the
+/// issuer's choice, made in the form.
+fn copied_from_request(oid: &ObjectIdentifier) -> bool {
+    *oid == oids::SUBJECT_ALT_NAME || *oid == oids::EXT_KEY_USAGE
+}
+
+/// "basic constraints, key usage and 1.2.3": extension names in a sentence.
+fn extension_list(list: &[ObjectIdentifier]) -> String {
+    let names: Vec<String> = list
+        .iter()
+        .map(|oid| match ext_name(oid) {
+            // "Key usage" → "key usage"; "CRL distribution points" stays.
+            Some(name) if name.chars().nth(1).is_some_and(|c| c.is_lowercase()) => {
+                let mut chars = name.chars();
+                chars
+                    .next()
+                    .map(|c| c.to_lowercase().chain(chars).collect())
+                    .unwrap_or_default()
+            }
+            Some(name) => name.to_string(),
+            None => oid.to_string(),
+        })
+        .collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 fn self_signed(cert: &Certificate) -> bool {
     cert.is_self_issued() && SignedData::of_cert(cert).verified_by(&cert.spki)
 }
@@ -307,9 +342,12 @@ impl Workspace {
         // public key is needed.
         key.signature_algorithm(input.hash)
             .map_err(|e| CreateError::Refused(e.to_string()))?;
-        let spki = key
-            .spki()
-            .ok_or(CreateError::SelfCheck("certificate request"))?;
+        let spki = key.spki().ok_or_else(|| {
+            refused(format!(
+                "{} doesn't show its public key, so it can't sign a request.",
+                self.shown(&input.key)
+            ))
+        })?;
         // A request has no issuer yet, so it can't name the issuer's key.
         let mut spec = input.extensions.clone();
         spec.authority_key_id = false;
@@ -373,7 +411,8 @@ impl Workspace {
                     .and_then(|k| self.ready_key(&k))
                     .filter(|k| k.can_sign())
                     .ok_or_else(|| refused(SELF_SIGNED_NEEDS_KEY))?;
-                (key, None, escape_text(name))
+                // Typed by the user: shown as typed.
+                (key, None, name.to_string())
             }
             Some(ca) => {
                 let w = self.cert(&ca).ok_or_else(not_here)?;
@@ -381,8 +420,18 @@ impl Workspace {
                 (key, Some(w.cert.clone()), self.shown(&ca))
             }
         };
+        let mut spec = input.extensions.clone();
+        if matches!(input.from, IssueSubjectKey::Request { .. })
+            && spec.basic_constraints == BasicConstraintsSpec::Omit
+        {
+            // Someone else's key never becomes a CA by omission. Critical,
+            // as the built-in templates write it (the CA/B Forum baseline
+            // allows either for subscriber certificates).
+            spec.basic_constraints = BasicConstraintsSpec::NotCa;
+            spec.basic_constraints_critical = true;
+        }
         let mut extensions = encode_extensions(
-            &input.extensions,
+            &spec,
             &ExtContext {
                 subject_cn: common_name(&input.subject),
                 subject_spki: &spki,
@@ -390,9 +439,15 @@ impl Workspace {
             },
         )
         .map_err(CreateError::from)?;
-        // The form wins; each extension appears once.
+        // Only names and key purposes come from the request, and the form
+        // wins; each extension appears once.
+        let mut left_out = Vec::new();
         for e in request_extensions {
-            if !extensions.iter().any(|x| x.oid == e.oid) {
+            if !copied_from_request(&e.oid) {
+                if !left_out.contains(&e.oid) {
+                    left_out.push(e.oid);
+                }
+            } else if !extensions.iter().any(|x| x.oid == e.oid) {
                 extensions.push(e);
             }
         }
@@ -417,10 +472,20 @@ impl Workspace {
             },
         };
         let cert = create::create_certificate(&params, signer)?;
-        self.check_serial_unused(&cert, &ca_name)?;
+        self.check_serial_unused(&cert, ca.as_deref().unwrap_or(&cert), &ca_name)?;
         let trusted =
             input.signer.is_none() && matches!(cert.basic_constraints(), Ok(Some(bc)) if bc.ca);
-        self.add_cert(&cert, name, now, trusted)
+        let id = self.add_cert(&cert, name, now, trusted)?;
+        if !left_out.is_empty() {
+            let were = if left_out.len() == 1 { "was" } else { "were" };
+            self.notices.push(format!(
+                "The request for {name} also asked for {}, which {were} left out of the \
+                 certificate. Only subject alternative names and extended key usage are taken \
+                 from a request; set anything else in the form.",
+                extension_list(&left_out)
+            ));
+        }
+        Ok(id)
     }
 
     /// A certificate like `cert` with new dates and a random serial, signed
@@ -447,7 +512,16 @@ impl Workspace {
                 Some(self.cert(&ca).ok_or_else(not_here)?.cert.clone()),
                 ca,
             ),
-            None if old.is_self_issued() => (self.cert_key(cert).ok_or_else(cant)?, None, *cert),
+            None if self_signed(&old) => (self.cert_key(cert).ok_or_else(cant)?, None, *cert),
+            // A key rollover link: signing it with its own key would make
+            // it something else.
+            None if old.is_self_issued() => {
+                return Err(refused(format!(
+                    "{} was signed by another key of its CA. Add that CA's certificate and \
+                     key to this workspace to renew it.",
+                    escape_text(&name)
+                )));
+            }
             None => return Err(cant()),
         };
         let (not_before, not_after) = validity.range(start).map_err(CreateError::from)?;
@@ -463,18 +537,24 @@ impl Workspace {
             },
         };
         let new = create::create_certificate(&params, signer)?;
-        self.check_serial_unused(&new, &self.shown(&issuer))?;
+        self.check_serial_unused(&new, ca.as_deref().unwrap_or(&new), &self.shown(&issuer))?;
         let trusted = self.is_trusted(cert) && self_signed(&new);
         self.add_cert(&new, &format!("{name} (renewed)"), now, trusted)
     }
 
     /// The workspace certificate that issued `cert`: its subject matches
-    /// and its key verifies the signature. Never `cert` itself.
+    /// and its key verifies the signature. Never `cert` itself, nor a twin
+    /// with the same subject and public key (a same-key renewal), so a
+    /// self-signed certificate has no issuer.
     pub fn issuer_of(&self, cert: &ItemId) -> Option<ItemId> {
         let c = &self.cert(cert)?.cert;
         self.issuer_candidates(&c.issuer, SignedData::of_cert(c))
             .into_iter()
-            .find(|id| id != cert)
+            .find(|id| {
+                self.cert(id).is_some_and(|w| {
+                    !(w.cert.subject.matches(&c.subject) && w.cert.spki.der == c.spki.der)
+                })
+            })
     }
 
     /// The revocation recorded for `cert` by its issuer.
@@ -878,7 +958,7 @@ impl Workspace {
             self.meta = meta;
         }
         self.generation += 1;
-        self.rescan();
+        self.rescan_noting();
         saved
     }
 
@@ -912,14 +992,14 @@ impl Workspace {
             Some(old) => {
                 let path = write_new(&self.root, "templates", name, ".json", &json, false)?;
                 if let Err(e) = delete_file(&self.root, old) {
-                    self.rescan();
+                    self.rescan_noting();
                     return Err(e);
                 }
                 path
             }
             None => write_new(&self.root, "templates", name, ".json", &json, false)?,
         };
-        self.rescan();
+        self.rescan_noting();
         Ok(path)
     }
 
@@ -928,7 +1008,7 @@ impl Workspace {
             return Err(refused(TEMPLATE_GONE));
         }
         delete_file(&self.root, path)?;
-        self.rescan();
+        self.rescan_noting();
         Ok(())
     }
 
@@ -986,13 +1066,26 @@ impl Workspace {
         Ok((ca_id(issuer), c.cert.serial.clone()))
     }
 
-    /// Refuses a certificate whose issuer already issued its serial.
-    fn check_serial_unused(&self, new: &Certificate, ca_name: &str) -> Result<(), WorkspaceError> {
+    /// Refuses a certificate whose issuer already issued its serial: one in
+    /// the workspace, or one on the CA's revocation records (its
+    /// certificate may be gone). `ca` is the signing CA's certificate (the
+    /// new certificate itself when self-signed).
+    fn check_serial_unused(
+        &self,
+        new: &Certificate,
+        ca: &Certificate,
+        ca_name: &str,
+    ) -> Result<(), WorkspaceError> {
         let serial = strip_zeros(&new.serial);
-        let taken = self
-            .certs
-            .iter()
-            .any(|c| c.cert.issuer.matches(&new.issuer) && strip_zeros(&c.cert.serial) == serial);
+        let revoked = self
+            .meta
+            .cas
+            .get(&ca_id(ca))
+            .is_some_and(|state| state.revoked.iter().any(|r| same_serial(&r.serial, serial)));
+        let taken = revoked
+            || self.certs.iter().any(|c| {
+                c.cert.issuer.matches(&new.issuer) && strip_zeros(&c.cert.serial) == serial
+            });
         if taken {
             return Err(refused(format!(
                 "{ca_name} already issued serial {}. Choose another serial number.",
@@ -1039,7 +1132,8 @@ impl Workspace {
 
     /// Writes a new object as `sub/{slug(stem)}.pem` (0600 in `keys/`),
     /// names it in `workspace.json` with `also` applied to the metadata, and
-    /// rescans. When the metadata can't be saved the file is removed again.
+    /// rescans. When the metadata can't be saved the file is removed again,
+    /// except a key's, which is kept (unnamed).
     #[allow(clippy::too_many_arguments)]
     fn add_file(
         &mut self,
@@ -1066,12 +1160,20 @@ impl Workspace {
         );
         also(&mut meta);
         if let Err(e) = save_meta(&self.root, &meta) {
+            if sub == "keys" {
+                // Never lose a key over its name: the file is the truth.
+                self.rescan_noting();
+                return Err(WorkspaceError::Io(format!(
+                    "The key was saved as {}, but its name wasn't, because {e}",
+                    rel.display()
+                )));
+            }
             let _ = delete_file(&self.root, &rel);
             return Err(e);
         }
         self.meta = meta;
         self.generation += 1;
-        self.rescan();
+        self.rescan_noting();
         if self.slot(&id).is_none() {
             return Err(WorkspaceError::Io(format!(
                 "{} was written, but the workspace didn't find it when reading it back.",
@@ -1079,6 +1181,12 @@ impl Workspace {
             )));
         }
         Ok(id)
+    }
+
+    /// Rescans after a change, keeping the notices for `take_notices`.
+    fn rescan_noting(&mut self) {
+        let notices = self.rescan();
+        self.notices.extend(notices);
     }
 
     /// Saves `meta` and makes it current.
@@ -1093,13 +1201,14 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cert::Certificate;
+    use crate::cert::{Certificate, Extension};
     use crate::ext::GeneralName;
     use crate::import::{ImportOutcome, import_bytes};
     use crate::oids;
     use crate::pem::parse_blocks;
     use crate::pkcs12::read_pfx;
     use crate::privkey::KeyAlgorithm;
+    use crate::spec::extensions::{BasicConstraintsSpec, KeyUsageBit};
     use crate::spec::subject::SubjectRow;
     use crate::spec::template::{TEMPLATE_FORMAT, ValidityUnit, builtin_templates};
     use crate::test_util::{fixture, raw_fixture};
@@ -1346,7 +1455,10 @@ mod tests {
             "Self-signed certificates need the private key. Choose a key from this workspace."
         );
         self_signed.from = IssueSubjectKey::Key(ItemId([7; 32]));
-        assert!(p.ws.issue(&self_signed, t()).is_err());
+        assert_eq!(
+            refusal(p.ws.issue(&self_signed, t())),
+            "This item isn't in the workspace any more."
+        );
         assert_eq!(files_in(root, "certs"), 3);
         // The same key twice is refused.
         assert_eq!(
@@ -1423,6 +1535,8 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), total);
         assert_eq!(p.ws.issuer_of(&id), Some(p.root));
+        // The request asks only for a SAN: nothing was left out.
+        assert!(p.ws.take_notices().is_empty());
 
         // Without the request's extensions there is no SAN.
         input.name = "req 2".into();
@@ -1467,6 +1581,127 @@ mod tests {
         );
         other.serial = Some(vec![0x10, 0x01]);
         p.ws.issue(&other, t()).unwrap();
+        // A self-signed certificate's issuer is itself, named as typed.
+        other.name = r"Other\Root".into();
+        assert_eq!(
+            refusal(p.ws.issue(&other, t())),
+            r"Other\Root already issued serial 10:01. Choose another serial number."
+        );
+
+        // A revoked serial stays taken after its certificate is deleted.
+        p.ws.revoke(&one, RevocationReason::Superseded, t())
+            .unwrap();
+        p.ws.delete(&one).unwrap();
+        input.name = "three".into();
+        input.subject = cn("three.example.test");
+        assert_eq!(
+            refusal(p.ws.issue(&input, t())),
+            "Test Root already issued serial 10:01. Choose another serial number."
+        );
+    }
+
+    #[test]
+    fn issue_from_request_copies_only_names_and_purposes() {
+        let mut p = pki();
+        let key = PrivateKey::generate(KeyAlgorithm::P256).unwrap();
+        let spki = key.spki().unwrap();
+        // A request asking to be a name-constrained CA.
+        let asked = ExtensionSpec {
+            basic_constraints: BasicConstraintsSpec::Ca { path_len: None },
+            basic_constraints_critical: true,
+            key_usage: vec![KeyUsageBit::KeyCertSign, KeyUsageBit::CrlSign],
+            extended_key_usage: vec!["clientAuth".into()],
+            subject_alt_names: vec!["DNS:evil.example.test".into()],
+            permitted_subtrees: vec!["DNS:example.test".into()],
+            ..ExtensionSpec::default()
+        };
+        let mut extensions = encode_extensions(
+            &asked,
+            &ExtContext {
+                subject_cn: None,
+                subject_spki: &spki,
+                issuer: None,
+            },
+        )
+        .unwrap();
+        let unknown = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.55555.1");
+        extensions.push(Extension {
+            oid: unknown,
+            critical: true,
+            value: vec![0x05, 0x00],
+            range: 0..0,
+        });
+        let csr = create::create_csr(&cn("evil.example.test"), &key, &extensions, None).unwrap();
+        let imported = Imported {
+            csrs: vec![Arc::new(csr.clone())],
+            ..Imported::default()
+        };
+        p.ws.import(imported, t()).unwrap();
+        let csr_id = p.ws.requests[0].id;
+        p.ws.take_notices();
+
+        // A form that leaves basic constraints out.
+        let mut input = IssueInput {
+            name: "evil".into(),
+            from: IssueSubjectKey::Request {
+                csr: csr_id,
+                use_request_extensions: true,
+            },
+            subject: SubjectInput::Der(csr.subject.der.clone()),
+            extensions: ExtensionSpec::default(),
+            validity: ValiditySpec::default(),
+            start: t(),
+            signer: Some(p.root),
+            hash: None,
+            serial: None,
+        };
+        let id = p.ws.issue(&input, t()).unwrap();
+        let cert = p.cert(&id);
+        assert!(matches!(cert.basic_constraints(), Ok(Some(bc)) if !bc.ca));
+        assert!(cert.extension(&oids::BASIC_CONSTRAINTS).unwrap().critical);
+        assert_eq!(cert.key_usage().unwrap(), None);
+        assert!(cert.extension(&oids::NAME_CONSTRAINTS).is_none());
+        assert!(cert.extension(&unknown).is_none());
+        assert_eq!(
+            cert.subject_alt_names().unwrap(),
+            Some(vec![GeneralName::Dns("evil.example.test".into())])
+        );
+        assert_eq!(
+            cert.ext_key_usage().unwrap(),
+            Some(vec![oids::EKU_CLIENT_AUTH])
+        );
+        let mut present: Vec<_> = cert.extensions.iter().map(|e| e.oid).collect();
+        present.sort();
+        let mut expected = vec![
+            oids::BASIC_CONSTRAINTS,
+            oids::EXT_KEY_USAGE,
+            oids::SUBJECT_ALT_NAME,
+        ];
+        expected.sort();
+        assert_eq!(present, expected);
+        assert_eq!(
+            p.ws.take_notices(),
+            vec![
+                "The request for evil also asked for basic constraints, key usage, name \
+                 constraints and 1.3.6.1.4.1.55555.1, which were left out of the certificate. \
+                 Only subject alternative names and extended key usage are taken from a \
+                 request; set anything else in the form."
+                    .to_string()
+            ]
+        );
+        assert!(p.ws.take_notices().is_empty());
+
+        // The form's own choices win over the request's.
+        input.name = "evil 2".into();
+        input.extensions.extended_key_usage = vec!["serverAuth".into()];
+        input.extensions.basic_constraints = BasicConstraintsSpec::NotCa;
+        let id = p.ws.issue(&input, t()).unwrap();
+        let cert = p.cert(&id);
+        assert_eq!(
+            cert.ext_key_usage().unwrap(),
+            Some(vec![oids::EKU_SERVER_AUTH])
+        );
+        assert!(!cert.extension(&oids::BASIC_CONSTRAINTS).unwrap().critical);
     }
 
     #[test]
@@ -1573,6 +1808,14 @@ mod tests {
         assert_eq!(p.ws.display_name(&new_root), "Test Root (renewed)");
         assert!(p.ws.is_trusted(&new_root));
         assert!(p.cert(&new_root).is_self_issued());
+        // A twin with the same name and key isn't the other's issuer.
+        assert_eq!(p.ws.issuer_of(&p.root), None);
+        assert_eq!(p.ws.issuer_of(&new_root), None);
+        assert_eq!(p.ws.chain_of(&p.root).len(), 1);
+        assert_eq!(
+            refusal(p.ws.revoke(&p.root, RevocationReason::KeyCompromise, t())),
+            "The CA that issued Test Root isn't in this workspace."
+        );
 
         // Without the issuer and its key, nothing is renewed.
         fs::write(p.dir.path().join("certs/x.pem"), raw_fixture("leaf.pem")).unwrap();
@@ -1585,6 +1828,82 @@ mod tests {
                 p.ws.display_name(&leaf)
             )
         );
+    }
+
+    #[test]
+    fn renewing_a_key_rollover_link_needs_its_issuer() {
+        let mut p = pki();
+        // Self-issued (issuer and subject "Test Root"), but signed by the
+        // root's key, not its own.
+        let link =
+            p.ws.issue(
+                &issue_input(
+                    "Link",
+                    IssueSubjectKey::Key(p.leaf_key),
+                    "Test Root",
+                    "CA",
+                    Some(p.root),
+                ),
+                t(),
+            )
+            .unwrap();
+        assert!(p.cert(&link).is_self_issued());
+        assert_eq!(p.ws.issuer_of(&link), Some(p.root));
+        let validity = ValiditySpec::default();
+        let renewed = p.ws.renew(&link, &validity, t(), t()).unwrap();
+        assert_eq!(p.ws.issuer_of(&renewed), Some(p.root));
+        // Without the root, renewal doesn't re-sign it with its own key.
+        p.ws.delete(&p.root).unwrap();
+        assert_eq!(
+            refusal(p.ws.renew(&link, &validity, t(), t())),
+            "Link was signed by another key of its CA. Add that CA's certificate and key to \
+             this workspace to renew it."
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_is_kept_when_its_name_cant_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut ws, _) = Workspace::open(root).unwrap();
+        let mode = |m| fs::set_permissions(root, fs::Permissions::from_mode(m)).unwrap();
+        // workspace.json is replaced through a new file in the root folder.
+        mode(0o555);
+        if fs::File::create(root.join("probe")).is_ok() {
+            // Root ignores permissions.
+            mode(0o755);
+            return;
+        }
+        let key = ws.add_key(
+            "kept",
+            PrivateKey::generate(KeyAlgorithm::P256).unwrap(),
+            t(),
+        );
+        let key_id = ws.keys.first().map(|k| k.id);
+        let cert = key_id.map(|k| {
+            ws.issue(
+                &issue_input("Blocked", IssueSubjectKey::Key(k), "Blocked", "CA", None),
+                t(),
+            )
+        });
+        mode(0o755);
+        let err = key.unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "The key was saved as keys/kept.pem, but its name wasn't, because \
+                 workspace.json couldn't be saved: "
+            ),
+            "{err}"
+        );
+        assert!(root.join("keys/kept.pem").exists());
+        assert_eq!(ws.keys.len(), 1);
+        assert_eq!(ws.display_name(&ws.keys[0].id), "kept");
+        // Anything else is removed again: nothing is left half done.
+        assert!(cert.unwrap().is_err());
+        assert_eq!(files_in(root, "certs"), 0);
+        assert!(ws.certs.is_empty());
     }
 
     #[test]
@@ -1830,7 +2149,10 @@ mod tests {
         // Trust can be taken back, and only certificates are trusted.
         p.ws.set_trusted(&p.root, false).unwrap();
         assert!(!p.ws.is_trusted(&p.root));
-        assert!(p.ws.set_trusted(&p.root_key, true).is_err());
+        assert_eq!(
+            refusal(p.ws.set_trusted(&p.root_key, true)),
+            "Only certificates can be trusted."
+        );
     }
 
     #[test]
@@ -1879,7 +2201,11 @@ mod tests {
         assert!(!dir.path().join(&moved).exists());
         assert_eq!(ws.templates.len(), 1);
         assert_eq!(ws.templates[0].path, blank_path);
-        assert!(ws.delete_template(Path::new("certs/x.json")).is_err());
-        assert!(ws.delete_template(&moved).is_err());
+        for gone in [Path::new("certs/x.json"), &moved] {
+            assert_eq!(
+                refusal(ws.delete_template(gone)),
+                "This template isn't in the workspace any more."
+            );
+        }
     }
 }

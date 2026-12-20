@@ -142,6 +142,8 @@ pub struct Workspace {
     cache: scan::Cache,
     /// Where each id sits in the lists, rebuilt with the links.
     index: HashMap<ItemId, Slot>,
+    /// Notices from operations, kept for `take_notices`.
+    notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +237,7 @@ impl Workspace {
             generation: 0,
             cache: scan::Cache::default(),
             index: HashMap::new(),
+            notices: Vec::new(),
         };
         let notices = ws.scan();
         Ok((ws, notices))
@@ -245,6 +248,15 @@ impl Workspace {
     /// is gone. `generation` increases when anything changed.
     pub fn rescan(&mut self) -> Vec<String> {
         self.scan()
+    }
+
+    /// Notices from the operations that return only an id or nothing
+    /// (`issue`, `renew`, `add_key`, `create_request`, `generate_crl`,
+    /// `delete`, `save_template`, `delete_template`): extensions of a request
+    /// that `issue` left out, and what the rescan after the change reported.
+    /// The app shows them after each operation; taking them clears them.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
     }
 
     /// The folder's name.
