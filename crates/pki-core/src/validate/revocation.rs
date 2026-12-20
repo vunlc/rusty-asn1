@@ -1313,7 +1313,7 @@ mod tests {
         assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
         assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Fail);
         assert!(
-            expl(&r, 0, CheckKind::Revocation).starts_with(REVOKED_PREFIX),
+            find(&r, 0, CheckKind::Revocation).revoked,
             "{}",
             expl(&r, 0, CheckKind::Revocation)
         );
