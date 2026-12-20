@@ -911,15 +911,17 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(paths.len(), 1);
         assert!(paths[0].anchor.is_none());
-        // The longest partial path: int-crlsigner-sub.pem is named like the
-        // Issuing CA and issued by Rusty Signer Sub CA, one level more.
+        // The longest partial path: nested-s1.pem is named like the Issuing
+        // CA and issued by Rusty Nested X1 CA, and nested-s2.pem is named
+        // like X1 and issued by Rusty Nested X2 CA, two levels more.
         assert_eq!(
             names(&paths[0].certs),
             [
                 "deep.example.test",
                 "Rusty Test Sub CA",
                 "Rusty Test Issuing CA",
-                "Rusty Signer Sub CA",
+                "Rusty Nested X1 CA",
+                "Rusty Nested X2 CA",
                 "Rusty Test Root CA"
             ]
         );

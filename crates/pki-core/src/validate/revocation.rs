@@ -659,6 +659,9 @@ pub(crate) struct RevocationCache {
     signature_checks: Cell<usize>,
     /// Separate signer candidates tried.
     signer_attempts: Cell<usize>,
+    /// CRLs dropped at the signer depth cap while a signer was on offer
+    /// (see [`at_depth_cap`]).
+    depth_drops: Cell<usize>,
 }
 
 impl RevocationCache {
@@ -835,12 +838,21 @@ fn separate_signer(crl: &Crl, s: &SigningContext) -> SignerSearch {
 /// hides no revocation and it is simply not usable (the self-issued key
 /// rollovers of PKITS 4.5.3 to 4.5.7 reach this). One that lists it, with
 /// a signer on offer, is a limit (ruling T10-k).
+///
+/// That reasoning holds only for the certificate being checked. At the cap
+/// it is always a separate signer's (or its CA's) certificate, and a pass
+/// lost there can fail that signer's path, which would drop a revoking CRL
+/// further up. So each such drop is counted, and a signer search whose
+/// nested path fails after one is cut short (ruling T10-m).
 fn at_depth_cap(crl: &Crl, s: &SigningContext) -> SignerSearch {
-    if crl.find(&s.cert.serial).is_some() && !signer_candidates(crl, s).is_empty() {
-        SignerSearch::Capped(Limit::SignerDepth)
-    } else {
-        SignerSearch::NotFound
+    if signer_candidates(crl, s).is_empty() {
+        return SignerSearch::NotFound;
     }
+    if crl.find(&s.cert.serial).is_some() {
+        return SignerSearch::Capped(Limit::SignerDepth);
+    }
+    s.cache.depth_drops.set(s.cache.depth_drops.get() + 1);
+    SignerSearch::NotFound
 }
 
 /// The certificates rule (b) may try for `crl`, other than the issuer, AKI
@@ -879,6 +891,8 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
     let truncated = candidates.len() > MAX_SIGNERS;
     // The first limit a signer's path build hit.
     let mut paths_cut = None;
+    // Whether a signer path failed after a CRL was dropped at the depth cap.
+    let mut depth_cut = false;
     let anchors = TrustAnchors::new(input.anchors.label(), vec![anchor.clone()]);
     for candidate in candidates.into_iter().take(MAX_SIGNERS) {
         let attempts = s.cache.signer_attempts.get();
@@ -911,7 +925,13 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
             &BuildOptions::default(),
         );
         for path in built.paths.iter().filter(|p| p.anchor.is_some()) {
-            match validate_path_at(path, &signer_input, s.depth + 1, s.cache).verdict {
+            let drops = s.cache.depth_drops.get();
+            let verdict = validate_path_at(path, &signer_input, s.depth + 1, s.cache).verdict;
+            if verdict != Verdict::Valid && s.cache.depth_drops.get() != drops {
+                // A CRL dropped at the depth cap may be why it failed.
+                depth_cut = true;
+            }
+            match verdict {
                 Verdict::Valid => return SignerSearch::Found,
                 Verdict::Unsupported => unsupported = true,
                 Verdict::Invalid => {}
@@ -923,6 +943,9 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
     }
     if truncated {
         return SignerSearch::Capped(Limit::SignersPerCrl);
+    }
+    if depth_cut {
+        return SignerSearch::Capped(Limit::SignerDepth);
     }
     if let Some(limit) = paths_cut {
         return SignerSearch::Capped(Limit::SignerPaths(limit));
@@ -3004,6 +3027,59 @@ mod tests {
                 expl(&r, 0, CheckKind::Revocation),
                 "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it builds at most 64 paths for a CRL signing certificate, and more were possible."
             );
+        }
+    }
+
+    // ----- a CRL dropped at the signer depth cap never passes (ruling T10-m) -----
+
+    #[test]
+    fn a_crl_dropped_at_the_depth_cap_blocks_a_pass() {
+        // Re-review (round 4): three nested separate CRL signers. The
+        // Issuing CA's revoking CRL is signed by nested-s1 (under Nested X1),
+        // X1's CRL by nested-s2 (under Nested X2), X2's CRL by nested-s3
+        // (under the root). X2's CRL is judged at the depth cap, where its
+        // signer can't be followed; that once failed nested-s2's path, then
+        // nested-s1's, so the revoking CRL was dropped and int-stale.crl
+        // passed.
+        let pool = || {
+            [
+                "int.pem",
+                "nested-x1.pem",
+                "nested-x2.pem",
+                "nested-s1.pem",
+                "nested-s2.pem",
+                "nested-s3.pem",
+            ]
+            .map(cert)
+            .to_vec()
+        };
+        for mode in [RevocationMode::Require, RevocationMode::BestEffort] {
+            for older_first in [true, false] {
+                let mut crls = vec![crl("int-stale.crl"), crl("int-by-nested-s1.crl")];
+                if !older_first {
+                    crls.reverse();
+                }
+                crls.extend(["nested-x1-by-s2.crl", "nested-x2-by-s3.crl", "root.crl"].map(crl));
+                let r = run_with(
+                    cert("leaf-revoked.pem"),
+                    pool(),
+                    crls,
+                    Vec::new(),
+                    mode,
+                    "2025-07-01",
+                );
+                let e = expl(&r, 0, CheckKind::Revocation);
+                assert_ne!(r.verdict, Verdict::Valid, "{mode:?} {older_first}: {e}");
+                assert_eq!(
+                    status(&r, 0, CheckKind::Revocation),
+                    Status::Unsupported,
+                    "{mode:?} {older_first}: {e}"
+                );
+                assert_eq!(
+                    e,
+                    "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it follows CRL signing certificates at most 2 levels deep, and this CRL needed another."
+                );
+            }
         }
     }
 }
