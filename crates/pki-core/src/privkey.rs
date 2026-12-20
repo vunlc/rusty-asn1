@@ -1364,12 +1364,21 @@ mod tests {
     fn key_parse_never_panics() {
         let der = raw("p256.der");
         for n in 0..der.len() {
-            let _ = PrivateKey::from_der(&der[..n]);
+            assert!(
+                PrivateKey::from_der(&der[..n]).is_err(),
+                "a {n}-byte prefix was read as a key"
+            );
         }
         for i in 0..der.len() {
             let mut d = der.clone();
             d[i] ^= 0xFF;
-            let _ = PrivateKey::from_der(&d);
+            // Whatever a damaged key reads as must survive export and re-import.
+            if let Ok(parsed) = PrivateKey::from_der(&d) {
+                let exported = parsed.key.to_pkcs8_der().unwrap();
+                let back = PrivateKey::from_der(&exported)
+                    .unwrap_or_else(|e| panic!("byte {i}: re-import failed: {e}"));
+                assert_eq!(back.key.spki(), parsed.key.spki(), "byte {i}");
+            }
         }
     }
 
