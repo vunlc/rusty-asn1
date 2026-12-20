@@ -443,6 +443,9 @@ pub(crate) fn check(
             ),
         );
     }
+    // A CRL fetched for the certificate could settle it, unless every CRL
+    // on hand was issued after it expired.
+    let missing_evidence = issued_late.is_empty();
     let missing = if !issued_late.is_empty() {
         format!(
             "every CRL from {issuer_label} was issued after this certificate expired, so it may no longer list it"
@@ -461,7 +464,10 @@ pub(crate) fn check(
             " The OCSP responder couldn't confirm it either: {note}."
         ));
     }
-    result(status, text)
+    Check {
+        missing_evidence,
+        ..result(status, text)
+    }
 }
 
 fn capitalise(s: &str) -> String {

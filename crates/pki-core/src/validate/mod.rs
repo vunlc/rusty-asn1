@@ -188,6 +188,10 @@ pub struct Check {
     /// Set only on a failed revocation check where a CRL or OCSP responder
     /// says the certificate is revoked; it drives the Revoked badge.
     pub revoked: bool,
+    /// Set only on a revocation check that more or fresher evidence could
+    /// settle: no CRL was found or covers the certificate (Not checked, or a
+    /// failure under `Require`). "Fetch online…" looks for evidence then.
+    pub missing_evidence: bool,
 }
 
 impl Check {
@@ -197,6 +201,7 @@ impl Check {
             status,
             explanation: explanation.into(),
             revoked: false,
+            missing_evidence: false,
         }
     }
 

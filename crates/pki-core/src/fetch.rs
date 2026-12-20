@@ -722,12 +722,12 @@ fn crl_urls(cert: &Certificate) -> Vec<String> {
         .collect()
 }
 
-/// Whether the revocation check wasn't done, or failed only for want of a CRL.
+/// Whether the revocation check wasn't done, or failed only for want of a
+/// CRL ([`crate::validate::Check::missing_evidence`]).
 fn lacks_revocation_evidence(report: &CertReport) -> bool {
     report.checks.iter().any(|c| {
         c.kind == CheckKind::Revocation
-            && (c.status == Status::NotChecked
-                || (c.status == Status::Fail && c.explanation.starts_with("No CRL")))
+            && (c.status == Status::NotChecked || (c.status == Status::Fail && c.missing_evidence))
     })
 }
 
@@ -780,7 +780,9 @@ mod tests {
     use super::*;
     use crate::store::{CertPool, TrustAnchors};
     use crate::test_util::{fixture, fixture_path};
-    use crate::validate::{CertBadge, CheckKind, PolicyInput, Purpose, RevocationMode, Verdict};
+    use crate::validate::{
+        CertBadge, Check, CheckKind, PolicyInput, Purpose, RevocationMode, Verdict,
+    };
 
     fn cert(name: &str) -> Arc<Certificate> {
         Arc::new(Certificate::from_der(&fixture(name)).unwrap())
@@ -1121,6 +1123,43 @@ mod tests {
             c = with_ext(&c, crate::oids::CRL_DISTRIBUTION_POINTS, crldp(url));
         }
         Arc::new(c)
+    }
+
+    #[test]
+    fn crl_fetching_follows_the_typed_marker_not_the_wording() {
+        // Final review M8: whether a failed revocation check wants a CRL is
+        // carried by the check itself, not read from its explanation.
+        let report = |status, text: &str, missing| CertReport {
+            cert: cert("leaf.pem"),
+            source: "target".into(),
+            is_anchor: false,
+            checks: vec![Check {
+                missing_evidence: missing,
+                ..Check::new(CheckKind::Revocation, status, text)
+            }],
+            link: None,
+            validity: crate::validate::ValidityState::Current,
+        };
+        assert!(!lacks_revocation_evidence(&report(
+            Status::Fail,
+            "No CRL from Rusty Test Issuing CA was found.",
+            false
+        )));
+        assert!(lacks_revocation_evidence(&report(
+            Status::Fail,
+            "Reworded: nothing from Rusty Test Issuing CA.",
+            true
+        )));
+        assert!(lacks_revocation_evidence(&report(
+            Status::NotChecked,
+            "Not checked: no CRL from Rusty Test Issuing CA was found.",
+            false
+        )));
+        assert!(!lacks_revocation_evidence(&report(
+            Status::Pass,
+            "Not revoked according to the CRL from Rusty Test Issuing CA issued 2025-06-01.",
+            false
+        )));
     }
 
     #[test]
