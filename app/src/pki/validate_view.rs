@@ -45,10 +45,10 @@ pub struct Target {
     pub tab_generation: u64,
 }
 
-/// A validation, when it was made and whether the time asked for was "now".
-pub type Finished = (ValidationResult, DateTime<Utc>, bool);
-/// A validation after fetching, and everything fetched so far.
-pub type OnlineFinished = (ValidationResult, Fetched, DateTime<Utc>, bool);
+/// A validation and when it was made.
+pub type Finished = (ValidationResult, DateTime<Utc>);
+/// A validation after fetching, everything fetched so far, and when it was made.
+pub type OnlineFinished = (ValidationResult, Fetched, DateTime<Utc>);
 
 pub struct ValidateState {
     pub target: Option<Target>,
@@ -70,8 +70,6 @@ pub struct ValidateState {
     pub target_error: Option<String>,
     /// Counts every replacement of `fetched`, so a new fetch result always makes old results stale.
     fetch_generation: u64,
-    /// Whether `result` was made for the current time (not a chosen date).
-    result_at_now: bool,
     /// The inputs `result` (or the running job) was made from; the result is dropped when they change.
     result_key: Option<InputsKey>,
 }
@@ -94,7 +92,6 @@ impl Default for ValidateState {
             roots_error: None,
             target_error: None,
             fetch_generation: 0,
-            result_at_now: true,
             result_key: None,
         }
     }
@@ -438,7 +435,6 @@ struct Prepared {
     purpose: Purpose,
     hostname: Option<String>,
     validated_at: DateTime<Utc>,
-    at_now: bool,
 }
 
 impl Prepared {
@@ -554,7 +550,6 @@ fn prepare(app: &mut RustyApp, with_fetched: bool) -> Prep {
         purpose,
         hostname,
         validated_at: app.now(),
-        at_now,
     }))
 }
 
@@ -583,7 +578,7 @@ pub fn run(app: &mut RustyApp) {
             let ctx = app.ctx.clone();
             app.pki.validate.pending =
                 Some(Pending::Validation(spawn(&app.pki.jobs, &ctx, move || {
-                    (validate(&p.input()), p.validated_at, p.at_now)
+                    (validate(&p.input()), p.validated_at)
                 })));
             poll(app);
         }
@@ -610,7 +605,7 @@ pub fn fetch_online(app: &mut RustyApp) {
     let ctx = app.ctx.clone();
     app.pki.validate.pending = Some(Pending::Online(spawn(&app.pki.jobs, &ctx, move || {
         let (result, fetched) = validate_online(&p.input(), fetcher.as_ref(), &already);
-        (result, fetched, p.validated_at, p.at_now)
+        (result, fetched, p.validated_at)
     })));
     poll(app);
 }
@@ -657,21 +652,19 @@ pub fn poll(app: &mut RustyApp) {
         },
         Pending::Validation(job) => match job.poll() {
             None => app.pki.validate.pending = Some(pending),
-            Some((result, at, at_now)) => {
+            Some((result, at)) => {
                 let st = &mut app.pki.validate;
                 st.result = Some(result);
                 st.validated_at = Some(at);
-                st.result_at_now = at_now;
             }
         },
         Pending::Online(job) => match job.poll() {
             None => app.pki.validate.pending = Some(pending),
-            Some((result, fetched, at, at_now)) => {
+            Some((result, fetched, at)) => {
                 let st = &mut app.pki.validate;
                 set_fetched(st, fetched);
                 st.result = Some(result);
                 st.validated_at = Some(at);
-                st.result_at_now = at_now;
                 // The result belongs to the new generation of fetched data.
                 let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
                 app.pki.validate.result_key = Some(key);
@@ -823,14 +816,7 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
                     &super::problem_lines(&target.name, &target.extracted.problems),
                 );
             }
-            result_view(
-                ui,
-                result,
-                &st.fetched,
-                &shown(&target.name),
-                st.result_at_now,
-                &mut actions,
-            );
+            result_view(ui, result, &st.fetched, &shown(&target.name), &mut actions);
         }
     });
     if prefs != app.settings.validate {
@@ -1061,13 +1047,12 @@ fn result_view(
     result: &ValidationResult,
     fetched: &Fetched,
     target_name: &str,
-    at_now: bool,
     actions: &mut Vec<Action>,
 ) {
     ui.add_space(8.0);
     ui.columns(2, |cols| {
         chain_column(&mut cols[0], result, fetched, target_name, actions);
-        checks_column(&mut cols[1], result, at_now);
+        checks_column(&mut cols[1], result);
     });
 }
 
@@ -1157,7 +1142,13 @@ fn cert_card(
                         .strong(),
                 );
                 ui.add(Image::new(icons::status(badge.icon())).fit_to_exact_size(vec2(18.0, 18.0)));
+                // A root whose own signature fails is not offered for trust: it is damaged or forged.
+                let self_signature_fails = report
+                    .checks
+                    .iter()
+                    .any(|c| c.kind == CheckKind::Signature && c.status == Status::Fail);
                 if badge == CertBadge::Untrusted
+                    && !self_signature_fails
                     && ui
                         .add(icon_button(ui, "trust-anchor", "Trust this root"))
                         .clicked()
@@ -1229,13 +1220,10 @@ fn network_log(ui: &mut Ui, fetched: &Fetched) {
     });
 }
 
-fn checks_column(ui: &mut Ui, result: &ValidationResult, at_now: bool) {
+fn checks_column(ui: &mut Ui, result: &ValidationResult) {
     let weak = ui.visuals().weak_text_color();
-    let when = if at_now {
-        "now".to_string()
-    } else {
-        result.time.format("%Y-%m-%d").to_string()
-    };
+    // The time the checks used, never "now": the result can stay on screen for hours.
+    let when = result.time.format("%Y-%m-%d %H:%M UTC");
     ui.horizontal(|ui| {
         ui.label(semibold("Checks", 16.0));
         ui.label(RichText::new(format!("for {}, at {when}", result.purpose.label())).color(weak));
@@ -1560,12 +1548,7 @@ mod tests {
         let generation = app.pki.validate.fetch_generation;
         // Finished already (inline), but only collected after the CRL tab is opened.
         let job = spawn(&JobRunner::Inline, &ctx, move || -> OnlineFinished {
-            (
-                valid,
-                Fetched::default(),
-                parse_at("2026-06-01").unwrap(),
-                true,
-            )
+            (valid, Fetched::default(), parse_at("2026-06-01").unwrap())
         });
         start_pending(&mut app, Pending::Online(job));
         app.open_bytes("int.crl".into(), fixture_bytes("int.crl"), None);

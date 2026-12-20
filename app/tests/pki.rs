@@ -107,13 +107,12 @@ fn inline_job_runs_at_once() {
 fn threaded_job_delivers() {
     let ctx = egui::Context::default();
     let mut job = rusty_asn1::pki::spawn(&rusty_asn1::pki::JobRunner::Threaded, &ctx, || 9);
-    let start = std::time::Instant::now();
+    // No wall-clock bound: a loaded machine may be slow, and a hang is caught by the harness.
     loop {
         if let Some(v) = job.poll() {
             assert_eq!(v, 9);
             break;
         }
-        assert!(start.elapsed().as_secs() < 5, "the job never finished");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
@@ -597,8 +596,9 @@ fn fetch_online_finds_missing_issuer() {
         &h,
         "Not revoked according to the OCSP responder at http://ocsp.example.test."
     ));
+    // Ruling P5: the issuer, two CRLs that answer 404 (int.crl, root.crl) and one OCSP POST.
     let n = h.state().pki.validate.fetched.requests();
-    assert!(n >= 2, "{n}");
+    assert_eq!(n, 4);
     assert!(
         h.query_all_by_label_contains(&format!("· {n} network requests"))
             .next()
@@ -865,4 +865,164 @@ fn the_certificate_views_show_unreadable_items() {
     click_sidebar(&mut h, "Certificates");
     assert!(has(&h, "Rusty Test Issuing CA"));
     assert!(shows(&h, UNREADABLE), "Certificates screen");
+}
+
+#[test]
+fn a_dropped_file_name_in_a_toast_is_escaped() {
+    #[derive(Debug)]
+    struct Gone;
+    impl egui::DroppedFile for Gone {
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("no-such-dir/evil\u{202E}txt.pem")
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("it went away".into())
+        }
+    }
+    let mut h = harness();
+    h.state_mut().screen = Screen::Validate;
+    rusty_asn1::workbench::open::handle_dropped_files(h.state_mut(), vec![Arc::new(Gone)]);
+    let text = &h.state().toasts.last().unwrap().text;
+    assert!(text.contains(r"evil\E2\80\AEtxt.pem"), "{text}");
+    assert!(!text.contains('\u{202E}'), "{text}");
+}
+
+#[test]
+fn a_root_whose_own_signature_fails_cant_be_trusted_from_its_card() {
+    let mut root = der_of("root.pem");
+    let last = root.len() - 1;
+    root[last] ^= 0x01;
+    let bundle = [der_of("leaf.pem"), der_of("int.pem"), root].concat();
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap().keep();
+    let anchor = dir.join("other.cer");
+    std::fs::write(&anchor, sample("X509.cer")).unwrap();
+    {
+        let app = h.state_mut();
+        app.settings.validate.trust = TrustPref::AnchorFile;
+        app.settings.validate.anchor_file = Some(anchor);
+        app.settings.validate.purpose = "any".into();
+        app.clock = Some(t("2026-06-01"));
+        validate_view::set_target_from_bytes(app, "bundle.der".into(), &bundle).unwrap();
+    }
+    validate_screen(&mut h);
+    click_validate(&mut h);
+    let result = h.state().pki.validate.result.as_ref().unwrap();
+    let root = result.certs.last().unwrap();
+    assert_eq!(root.badge(), pki_core::validate::CertBadge::Untrusted);
+    assert!(root.checks.iter().any(|c| {
+        c.kind == pki_core::validate::CheckKind::Signature
+            && c.status == pki_core::validate::Status::Fail
+    }));
+    assert!(!has(&h, "Trust this root"));
+}
+
+#[test]
+fn the_checks_say_which_time_was_used() {
+    let h = validated_revoked_leaf();
+    assert!(shows(&h, "for TLS server, at 2026-06-01 00:00 UTC"));
+    assert!(!shows(&h, "at now"));
+}
+
+// ---- Hostile names, end to end ----
+
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        n if n < 128 => out.push(n as u8),
+        n if n < 256 => out.extend([0x81, n as u8]),
+        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend(content);
+    out
+}
+
+/// A name of one CN (UTF8String), or the empty name.
+fn cn_name(cn: Option<&str>) -> Vec<u8> {
+    let rdns = cn.map_or_else(Vec::new, |cn| {
+        let atv = [tlv(6, &[0x55, 0x04, 0x03]), tlv(12, cn.as_bytes())].concat();
+        tlv(0x31, &tlv(0x30, &atv))
+    });
+    tlv(0x30, &rdns)
+}
+
+/// A v3 certificate with the given subject CN and SAN dNSName; its signature is garbage (never
+/// checked here except by validation, which fails it).
+fn hostile_cert(cn: Option<&str>, dns: Option<&[u8]>) -> Vec<u8> {
+    let spki = pki_core::source::extract_input(&fixture("leaf.pem"))
+        .unwrap()
+        .certificates()
+        .next()
+        .unwrap()
+        .spki
+        .der
+        .clone();
+    let alg = tlv(
+        0x30,
+        &tlv(6, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]),
+    );
+    let validity = tlv(
+        0x30,
+        &[tlv(0x17, b"250101000000Z"), tlv(0x17, b"450101000000Z")].concat(),
+    );
+    let mut tbs = [
+        tlv(0xa0, &tlv(2, &[2])),
+        tlv(2, &[0x11]),
+        alg.clone(),
+        cn_name(Some("Hostile Issuer")),
+        validity,
+        cn_name(cn),
+        spki,
+    ]
+    .concat();
+    if let Some(dns) = dns {
+        let san = tlv(0x30, &tlv(0x82, dns));
+        let ext = tlv(0x30, &[tlv(6, &[0x55, 0x1d, 0x11]), tlv(4, &san)].concat());
+        tbs.extend(tlv(0xa3, &tlv(0x30, &ext)));
+    }
+    tlv(
+        0x30,
+        &[tlv(0x30, &tbs), alg, tlv(3, &[0, 0x30, 0x00])].concat(),
+    )
+}
+
+/// Whether any text on screen holds a character that must never be shown as it is.
+fn shows_raw_controls(h: &egui_kittest::Harness<'static, RustyApp>) -> bool {
+    ['\u{202E}', '\u{7}'].iter().any(|c| {
+        h.query_all_by_label_contains(&c.to_string())
+            .next()
+            .is_some()
+    })
+}
+
+#[test]
+fn hostile_names_are_shown_escaped_once() {
+    let by_cn = hostile_cert(Some("evil\u{202E}gpj.exe"), None);
+    let by_san = hostile_cert(None, Some(b"bad\x07host.test"));
+    let mut h = harness();
+    light(&mut h);
+    h.state_mut().clock = Some(t("2026-06-01"));
+    h.state_mut()
+        .open_bytes("by-cn.der".into(), by_cn.clone(), None);
+    h.state_mut().open_bytes("by-san.der".into(), by_san, None);
+    click_sidebar(&mut h, "Certificates");
+    // The CN, then the SAN it falls back to, each escaped by pki-core and by nothing else.
+    assert!(has(&h, r"evil\E2\80\AEgpj.exe"));
+    assert!(has(&h, r"bad\07host.test"));
+    assert!(!shows(&h, r"\\E2"), "escaped twice");
+    assert!(!shows_raw_controls(&h));
+
+    // The Validate screen: the chain card, the checks and a hostile file name.
+    {
+        let app = h.state_mut();
+        app.settings.validate.purpose = "any".into();
+        validate_view::set_target_from_bytes(app, "x\u{202E}y.der".into(), &by_cn).unwrap();
+    }
+    validate_screen(&mut h);
+    assert!(has(&h, r"x\E2\80\AEy.der"));
+    click_validate(&mut h);
+    assert!(h.state().pki.validate.result.is_some());
+    assert!(h.query_all_by_label(r"evil\E2\80\AEgpj.exe").count() >= 2);
+    assert!(!shows(&h, r"\\E2"), "escaped twice");
+    assert!(!shows_raw_controls(&h));
 }

@@ -80,7 +80,10 @@ pub fn handle_dropped_files(app: &mut RustyApp, files: Vec<egui::DroppedFileHand
                         app.toast(e);
                     }
                 }
-                Err(e) => app.toast(format!("Couldn't open {name}: {e}.")),
+                Err(e) => app.toast(format!(
+                    "Couldn't open {}: {e}.",
+                    pki_core::escape_text(&name)
+                )),
             }
             continue;
         }

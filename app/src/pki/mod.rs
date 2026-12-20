@@ -267,16 +267,14 @@ mod tests {
     fn threaded_job_delivers() {
         let ctx = egui::Context::default();
         let mut job = spawn(&JobRunner::Threaded, &ctx, || 42);
-        let start = std::time::Instant::now();
+        // No wall-clock bound: a loaded machine may be slow, and a hang is caught by the harness.
         let got = loop {
             if let Some(v) = job.poll() {
-                break Some(v);
-            }
-            if start.elapsed() > std::time::Duration::from_secs(2) {
-                break None;
+                break v;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
-        assert_eq!(got, Some(42));
+        assert_eq!(got, 42);
+        assert_eq!(job.poll(), None);
     }
 }
