@@ -55,6 +55,46 @@ pub fn extracted(app: &mut RustyApp, tab_index: usize) -> Option<Arc<Extracted>>
     Some(found)
 }
 
+/// The label of a document's certificate view, if it gets one. A document whose only certificate
+/// can't be read gets one too, so the reason is shown.
+pub fn segment_label(extracted: &Extracted) -> Option<&'static str> {
+    extracted
+        .segment_label()
+        .or_else(|| (!extracted.problems.is_empty()).then_some("Certificates"))
+}
+
+/// At most this many problems are listed; the rest are counted.
+const MAX_PROBLEMS_SHOWN: usize = 3;
+
+/// The lines that say which items of `source` couldn't be read, escaped once, at most a few.
+/// `source` is a file or tab name, as the user knows it.
+pub fn problem_lines(source: &str, problems: &[String]) -> Vec<String> {
+    let source = pki_core::escape_text(source);
+    let mut lines: Vec<String> = problems
+        .iter()
+        .take(MAX_PROBLEMS_SHOWN)
+        .map(|p| format!("{source}: {}", pki_core::escape_text(p)))
+        .collect();
+    match problems.len().saturating_sub(MAX_PROBLEMS_SHOWN) {
+        0 => {}
+        1 => lines.push(format!("{source}: 1 more item can't be read.")),
+        n => lines.push(format!("{source}: {n} more items can't be read.")),
+    }
+    lines
+}
+
+/// The problem lines, in crimson.
+pub fn show_problem_lines(ui: &mut egui::Ui, lines: &[String]) {
+    for line in lines {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(line).color(crate::theme::Palette::PATINA.crimson),
+            )
+            .wrap(),
+        );
+    }
+}
+
 /// How background work runs: at once on the calling thread (tests), or on its own thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobRunner {
@@ -117,8 +157,18 @@ pub fn show_document(
     now: chrono::DateTime<chrono::Utc>,
     oids: &asn1_core::oid::OidRegistry,
 ) -> Vec<detail::DetailAction> {
+    if !extracted.problems.is_empty() {
+        let lines = problem_lines(&tab.name, &extracted.problems);
+        egui::Panel::top("pki_problems").show(ui, |ui| {
+            ui.add_space(4.0);
+            show_problem_lines(ui, &lines);
+            ui.add_space(4.0);
+        });
+    }
     if extracted.items.is_empty() {
-        detail::show_pkcs12(ui);
+        if extracted.pkcs12 {
+            detail::show_pkcs12(ui);
+        }
         return Vec::new();
     }
     let selected = tab.pki_selected.min(extracted.items.len() - 1);
@@ -193,6 +243,25 @@ pub fn status_text(app: &mut RustyApp) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn problem_lines_are_escaped_once_and_capped() {
+        let problems: Vec<String> = ["a\\b", "c\u{7}", "3", "4", "5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let lines = problem_lines("x\u{202E}y.der", &problems);
+        assert_eq!(
+            lines,
+            [
+                r"x\E2\80\AEy.der: a\\b",
+                r"x\E2\80\AEy.der: c\07",
+                r"x\E2\80\AEy.der: 3",
+                r"x\E2\80\AEy.der: 2 more items can't be read.",
+            ]
+        );
+        assert!(problem_lines("f", &[]).is_empty());
+    }
 
     #[test]
     fn threaded_job_delivers() {

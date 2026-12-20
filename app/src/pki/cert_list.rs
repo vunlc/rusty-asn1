@@ -25,6 +25,8 @@ pub struct CertListState {
     /// The open documents (uid, generation) the cached list and tree were made from.
     cache: Option<CacheKey>,
     listed: Arc<Vec<ListedCert>>,
+    /// What couldn't be read in the open documents, ready to show (escaped once).
+    problems: Arc<Vec<String>>,
     tree: Option<(CertSort, Arc<Vec<CertNode>>)>,
     /// Bumped each time `listed` is rebuilt.
     version: u64,
@@ -320,6 +322,14 @@ pub(crate) fn cached_listed(app: &mut RustyApp) -> Arc<Vec<ListedCert>> {
     let key: CacheKey = app.tabs.iter().map(|t| (t.uid, t.doc_generation)).collect();
     if app.pki.certs.cache.as_ref() != Some(&key) {
         let listed = Arc::new(collect(app));
+        let mut problems = Vec::new();
+        for tab_index in 0..app.tabs.len() {
+            if let Some(extracted) = super::extracted(app, tab_index) {
+                let name = &app.tabs[tab_index].name;
+                problems.extend(super::problem_lines(name, &extracted.problems));
+            }
+        }
+        app.pki.certs.problems = Arc::new(problems);
         app.pki.certs.listed = listed;
         app.pki.certs.cache = Some(key);
         app.pki.certs.tree = None;
@@ -332,7 +342,8 @@ pub(crate) fn cached_listed(app: &mut RustyApp) -> Arc<Vec<ListedCert>> {
 pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     let listed = cached_listed(app);
     if listed.is_empty() {
-        empty_state(ui, app);
+        let problems = app.pki.certs.problems.clone();
+        empty_state(ui, app, &problems);
         return;
     }
     let now = app.now();
@@ -380,7 +391,7 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     }
 }
 
-fn empty_state(ui: &mut Ui, app: &mut RustyApp) {
+fn empty_state(ui: &mut Ui, app: &mut RustyApp, problems: &[String]) {
     let ctx = ui.ctx().clone();
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.5 - 150.0).max(0.0));
@@ -393,6 +404,7 @@ fn empty_state(ui: &mut Ui, app: &mut RustyApp) {
             RichText::new("No certificates open").font(egui::FontId::new(20.0, fonts::semibold())),
         );
         ui.label("Open a certificate, bundle or PKCS#7 file to see it here.");
+        super::show_problem_lines(ui, problems);
         ui.add_space(12.0);
         if ui
             .add_sized(vec2(110.0, 30.0), Button::new("Open file…"))
@@ -419,6 +431,7 @@ fn list_pane(
         ))
         .color(ui.visuals().weak_text_color()),
     );
+    super::show_problem_lines(ui, &state.problems);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add(Image::new(icons::ui(ui.ctx(), "filter")).fit_to_exact_size(vec2(16.0, 16.0)));

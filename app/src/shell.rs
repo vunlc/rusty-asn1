@@ -253,7 +253,7 @@ fn empty_state(app: &mut RustyApp, ui: &mut Ui) {
 fn document(app: &mut RustyApp, ui: &mut Ui, index: usize) {
     let modal_open = app.modal_open();
     let extracted = crate::pki::extracted(app, index);
-    let pki_label = extracted.as_ref().and_then(|e| e.segment_label());
+    let pki_label = extracted.as_deref().and_then(crate::pki::segment_label);
     let now = app.now();
     let Some(tab) = app.tabs.get_mut(index) else {
         return;

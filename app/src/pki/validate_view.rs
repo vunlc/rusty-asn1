@@ -199,10 +199,7 @@ pub fn set_target_from_bytes(app: &mut RustyApp, name: String, raw: &[u8]) -> Re
     let extracted = extract_input(raw).map_err(|e| e.to_string())?;
     let certs = certificates_of(&extracted);
     if certs.is_empty() {
-        return Err(format!(
-            "\"{}\" has no certificates to validate.",
-            shown(&name)
-        ));
+        return Err(no_certificates(&name, &extracted));
     }
     let only: Vec<Arc<Certificate>> = certs.iter().map(|(_, c)| c.clone()).collect();
     let leaf = certs[choose_leaf(&only)].0;
@@ -217,6 +214,16 @@ pub fn set_target_from_bytes(app: &mut RustyApp, name: String, raw: &[u8]) -> Re
         },
     );
     Ok(())
+}
+
+/// Why `extracted`, read from `name`, gives nothing to validate, with the items that couldn't be read.
+fn no_certificates(name: &str, extracted: &Extracted) -> String {
+    let mut text = format!("\"{}\" has no certificates to validate.", shown(name));
+    for problem in extracted.problems.iter().take(1) {
+        text.push(' ');
+        text.push_str(&pki_core::escape_text(problem));
+    }
+    text
 }
 
 fn set_target(app: &mut RustyApp, target: Target) {
@@ -240,15 +247,14 @@ pub fn set_target_from_tab(app: &mut RustyApp, tab_uid: u64, item: usize) -> Res
         return Err(TAB_GONE.to_string());
     };
     let name = app.tabs[index].name.clone();
-    let no_certificates = || format!("\"{}\" has no certificates to validate.", shown(&name));
     let Some(extracted) = super::extracted(app, index) else {
-        return Err(no_certificates());
+        return Err(no_certificates(&name, &Extracted::default()));
     };
     let certs = certificates_of(&extracted);
     let leaf = if certs.iter().any(|(i, _)| *i == item) {
         item
     } else if certs.is_empty() {
-        return Err(no_certificates());
+        return Err(no_certificates(&name, &extracted));
     } else {
         let only: Vec<Arc<Certificate>> = certs.iter().map(|(_, c)| c.clone()).collect();
         certs[choose_leaf(&only)].0
@@ -756,6 +762,10 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
             ui.add_space(12.0);
             ui.label(semibold(shown(&target.name), 18.0));
             ui.label(target.extracted.items[target.leaf].object.display_name());
+            super::show_problem_lines(
+                ui,
+                &super::problem_lines(&target.name, &target.extracted.problems),
+            );
             if let Some(note) = tab_note {
                 ui.label(RichText::new(note).color(ui.visuals().weak_text_color()));
             }
@@ -773,6 +783,14 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
             }
         }
         (Some(target), Some(result)) => {
+            // Items of the target's file that couldn't be read stay in view next to the verdict.
+            if !target.extracted.problems.is_empty() {
+                ui.add_space(8.0);
+                super::show_problem_lines(
+                    ui,
+                    &super::problem_lines(&target.name, &target.extracted.problems),
+                );
+            }
             result_view(
                 ui,
                 result,

@@ -787,3 +787,75 @@ fn a_validate_click_whose_target_cant_be_set_runs_nothing() {
     assert!(h.state().pki.validate.result.is_none());
     assert!(!h.state().toasts.is_empty());
 }
+
+/// The leaf with a damaged notBefore year: it has the shape of a certificate but can't be read.
+fn damaged_leaf() -> Vec<u8> {
+    let mut bad = der_of("leaf.pem");
+    let pos = bad.windows(2).position(|w| w == [0x17, 0x0d]).unwrap();
+    bad[pos + 2] = b'X';
+    bad
+}
+
+/// A DER bundle of [damaged leaf, intermediate, root].
+fn damaged_bundle() -> Vec<u8> {
+    [damaged_leaf(), der_of("int.pem"), der_of("root.pem")].concat()
+}
+
+const UNREADABLE: &str = "This certificate can't be read";
+
+fn shows(h: &egui_kittest::Harness<'static, RustyApp>, text: &str) -> bool {
+    h.query_all_by_label_contains(text).next().is_some()
+}
+
+#[test]
+fn validate_says_when_the_bundles_first_certificate_cant_be_read() {
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap().keep();
+    let anchor = dir.join("root.pem");
+    std::fs::write(&anchor, fixture("root.pem")).unwrap();
+    {
+        let app = h.state_mut();
+        app.settings.validate.trust = TrustPref::AnchorFile;
+        app.settings.validate.anchor_file = Some(anchor);
+        app.settings.validate.purpose = "any".into();
+        app.clock = Some(t("2026-06-01"));
+        validate_view::set_target_from_bytes(app, "server.der".into(), &damaged_bundle()).unwrap();
+    }
+    validate_screen(&mut h);
+    assert!(shows(&h, UNREADABLE), "before validating");
+    click_validate(&mut h);
+    assert!(h.state().pki.validate.result.is_some());
+    assert!(shows(&h, UNREADABLE), "next to the result");
+}
+
+#[test]
+fn a_file_with_only_an_unreadable_certificate_says_why() {
+    let mut h = harness();
+    let err =
+        validate_view::set_target_from_bytes(h.state_mut(), "bad.der".into(), &damaged_leaf())
+            .unwrap_err();
+    assert!(err.contains(UNREADABLE), "{err}");
+    h.state_mut()
+        .open_bytes("bad.der".into(), damaged_leaf(), None);
+    h.run();
+    // The document gets a certificate view, which shows the problem.
+    click_segment(&mut h, "Certificates");
+    assert!(shows(&h, UNREADABLE));
+    let uid = h.state().tabs[0].uid;
+    let err = validate_view::set_target_from_tab(h.state_mut(), uid, 0).unwrap_err();
+    assert!(err.contains(UNREADABLE), "{err}");
+}
+
+#[test]
+fn the_certificate_views_show_unreadable_items() {
+    let mut h = harness();
+    h.state_mut().clock = Some(t("2026-06-01"));
+    h.state_mut()
+        .open_bytes("server.der".into(), damaged_bundle(), None);
+    h.run();
+    click_segment(&mut h, "Certificates");
+    assert!(shows(&h, UNREADABLE), "workbench certificate view");
+    click_sidebar(&mut h, "Certificates");
+    assert!(has(&h, "Rusty Test Issuing CA"));
+    assert!(shows(&h, UNREADABLE), "Certificates screen");
+}
