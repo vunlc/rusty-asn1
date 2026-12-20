@@ -7,6 +7,10 @@ use crate::{
 };
 use const_oid::ObjectIdentifier;
 
+/// The most attributes one relative distinguished name may hold. Real names
+/// have one or two; the cap bounds comparison and display work.
+pub const MAX_RDN_ATTRIBUTES: usize = 64;
+
 fn err(detail: &str) -> ParseError {
     ParseError {
         what: "name",
@@ -193,25 +197,22 @@ impl Atv {
 pub struct Rdn(pub Vec<Atv>);
 
 impl Rdn {
+    /// The attributes' match keys, sorted: two RDNs match exactly when these
+    /// are equal, since attributes within an RDN are unordered.
+    fn sorted_keys(&self) -> Vec<AtvKey> {
+        let mut keys: Vec<AtvKey> = self.0.iter().map(Atv::match_key).collect();
+        keys.sort();
+        keys
+    }
+
+    /// O(k log k) in the number of attributes, which the parser caps at
+    /// [`MAX_RDN_ATTRIBUTES`].
     fn matches(&self, other: &Rdn) -> bool {
-        if self.0.len() != other.0.len() {
-            return false;
+        match (self.0.as_slice(), other.0.as_slice()) {
+            ([a], [b]) => a.matches(b),
+            (a, b) if a.len() == b.len() => self.sorted_keys() == other.sorted_keys(),
+            _ => false,
         }
-        let mut used = vec![false; other.0.len()];
-        self.0.iter().all(|a| {
-            match other
-                .0
-                .iter()
-                .enumerate()
-                .find(|(i, b)| !used[*i] && a.matches(b))
-            {
-                Some((i, _)) => {
-                    used[i] = true;
-                    true
-                }
-                None => false,
-            }
-        })
     }
 }
 
@@ -264,6 +265,11 @@ impl Name {
             let mut atvs = Vec::new();
             let mut s = DerReader::sub(&set);
             while !s.is_empty() {
+                if atvs.len() == MAX_RDN_ATTRIBUTES {
+                    return Err(err(&format!(
+                        "a relative name has more than {MAX_RDN_ATTRIBUTES} attributes"
+                    )));
+                }
                 let atv = s.read_tag(0x30)?;
                 let mut a = DerReader::sub(&atv);
                 let oid = der_util::oid(&a.read()?)?;
@@ -294,16 +300,7 @@ impl Name {
     /// See [`NameKey`]. Attributes within an RDN are unordered, so each RDN's
     /// keys are sorted.
     pub(crate) fn match_key(&self) -> NameKey {
-        NameKey(
-            self.rdns
-                .iter()
-                .map(|rdn| {
-                    let mut keys: Vec<AtvKey> = rdn.0.iter().map(Atv::match_key).collect();
-                    keys.sort();
-                    keys
-                })
-                .collect(),
-        )
+        NameKey(self.rdns.iter().map(Rdn::sorted_keys).collect())
     }
 
     /// Whether `base`'s RDNs are a prefix of this name's RDNs.
@@ -464,6 +461,40 @@ mod tests {
         assert!(
             n(&[&[(C, 19, "US"), (O, 19, "X")]]).matches(&n(&[&[(O, 19, "X"), (C, 19, "US")]]))
         );
+    }
+
+    #[test]
+    fn rdn_attribute_count_is_capped() {
+        let values: Vec<String> = (0..65).map(|i| format!("v{i}")).collect();
+        let atvs = |k: usize| -> Vec<(&str, u8, &str)> {
+            values[..k].iter().map(|v| (CN, 12, v.as_str())).collect()
+        };
+        let at_cap = atvs(64);
+        assert!(Name::from_der(&encode_for_test(&[&at_cap])).is_ok());
+        let over = atvs(65);
+        let e = Name::from_der(&encode_for_test(&[&over])).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "This name can't be read: a relative name has more than 64 attributes."
+        );
+    }
+
+    #[test]
+    fn rdn_at_the_cap_matches_in_any_order() {
+        let values: Vec<String> = (0..64).map(|i| format!("Value {i}")).collect();
+        let forward: Vec<(&str, u8, &str)> = values.iter().map(|v| (CN, 12, v.as_str())).collect();
+        let upper: Vec<String> = values.iter().rev().map(|v| v.to_uppercase()).collect();
+        let reversed: Vec<(&str, u8, &str)> = upper.iter().map(|v| (CN, 19, v.as_str())).collect();
+        let a = n(&[&[(C, 19, "US")], &forward]);
+        let b = n(&[&[(C, 19, "US")], &reversed]);
+        assert!(a.matches(&b) && b.matches(&a) && a.is_within(&b));
+        let mut changed = reversed.clone();
+        changed[10] = (CN, 19, "other");
+        assert!(!a.matches(&n(&[&[(C, 19, "US")], &changed])));
+        // Same values, but one attribute appears twice and another not at all.
+        let mut dup = forward.clone();
+        dup[1] = dup[0];
+        assert!(!a.matches(&n(&[&[(C, 19, "US")], &dup])));
     }
 
     #[test]

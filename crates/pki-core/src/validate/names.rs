@@ -257,30 +257,33 @@ impl NameConstraintState {
                     "{shown} isn't a valid email address, so it can't satisfy {ca}'s name constraints."
                 ));
             }
-            GeneralName::Uri(u) => match uri_host(u) {
-                None => {
+            GeneralName::Uri(u) => {
+                let problem = match uri_host(u) {
+                    UriHost::Dns(_) => None,
+                    UriHost::None => Some(format!("{shown} has no host")),
+                    UriHost::Ip => Some(format!("{shown}'s host is an IP address")),
+                    UriHost::Malformed => Some(format!("{shown} isn't a well-formed URI")),
+                    UriHost::Invalid => {
+                        Some(format!("{shown} has a host that isn't a valid DNS name"))
+                    }
+                };
+                if let Some(problem) = problem {
                     return fail(format!(
-                        "{shown} has no host, so it can't satisfy {ca}'s name constraints."
+                        "{problem}, so it can't satisfy {ca}'s name constraints."
                     ));
                 }
-                Some(h) if !(h.starts_with('[') || valid_dns_name(h, false)) => {
-                    return fail(format!(
-                        "{shown} has a host that isn't a valid DNS name, so it can't satisfy {ca}'s name constraints."
-                    ));
-                }
-                Some(_) => {}
-            },
+            }
             _ => {}
         }
         for (ca, list) in permitted {
             note(used, ca);
-            if !list.iter().any(|c| within(name, c)) {
+            if !permits(name, list) {
                 return fail(format!("{shown} is outside the names {ca} permits."));
             }
         }
         for (ca, c) in excluded {
             note(used, ca);
-            if within(name, c) || wildcard_reaches(name, c) {
+            if excludes(name, c) {
                 return fail(format!("{shown} is in a subtree {ca} excludes."));
             }
         }
@@ -324,6 +327,52 @@ fn within(name: &GeneralName, c: &Constraint) -> bool {
     }
 }
 
+/// Whether one CA's permitted subtrees of `name`'s form admit it. An
+/// IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is the IPv4 address it
+/// carries: when the CA permits IPv4 subtrees, that address must be inside
+/// one of them.
+fn permits(name: &GeneralName, list: &[Constraint]) -> bool {
+    if let GeneralName::Ip(ip) = name
+        && let Some(v4) = mapped_v4(ip)
+        && list
+            .iter()
+            .any(|c| matches!(c, Constraint::Ip { addr, .. } if addr.len() == 4))
+    {
+        return list.iter().any(|c| ip_in(v4, c));
+    }
+    list.iter().any(|c| within(name, c))
+}
+
+/// Whether the excluded subtree `c` covers `name`. Besides plain matching, a
+/// wildcard dNSName that reaches an excluded host is excluded, and an IPv6
+/// address that embeds an IPv4 address (mapped `::ffff:0:0/96` or the
+/// deprecated compatible `::/96`) is also checked as that IPv4 address.
+fn excludes(name: &GeneralName, c: &Constraint) -> bool {
+    if within(name, c) || wildcard_reaches(name, c) {
+        return true;
+    }
+    match name {
+        GeneralName::Ip(ip) => mapped_v4(ip)
+            .or_else(|| compatible_v4(ip))
+            .is_some_and(|v4| ip_in(v4, c)),
+        _ => false,
+    }
+}
+
+fn ip_in(ip: &[u8], c: &Constraint) -> bool {
+    matches!(c, Constraint::Ip { addr, mask } if ip_within(ip, addr, mask))
+}
+
+/// The IPv4 address in an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`).
+fn mapped_v4(ip: &[u8]) -> Option<&[u8]> {
+    (ip.len() == 16 && ip[..10] == [0; 10] && ip[10..12] == [0xff, 0xff]).then(|| &ip[12..])
+}
+
+/// The IPv4 address in a deprecated IPv4-compatible IPv6 address (`::a.b.c.d`).
+fn compatible_v4(ip: &[u8]) -> Option<&[u8]> {
+    (ip.len() == 16 && ip[..12] == [0; 12]).then(|| &ip[12..])
+}
+
 /// Whether a wildcard dNSName such as `*.example.test` covers a host inside
 /// the excluded subtree `c` without being within it by string matching: an
 /// exclusion of `bad.example.test` must also reject `*.example.test`.
@@ -352,24 +401,30 @@ fn ends_with_ci(s: &str, suffix: &str) -> bool {
         && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
-/// Letters, digits, `-` and `_` in non-empty dot-separated labels, with one
-/// optional trailing dot. With `wildcard`, the first label may be `*`.
+/// Letters, digits, `-` and `_` in dot-separated labels of 1 to 63
+/// characters, at most 253 characters in all, with one optional trailing
+/// dot. With `wildcard`, the first label may be `*`.
 fn valid_dns_name(name: &str, wildcard: bool) -> bool {
     let name = strip_dot(name);
     !name.is_empty()
+        && name.len() <= 253
         && name.split('.').enumerate().all(|(i, label)| {
             (wildcard && i == 0 && label == "*")
-                || (!label.is_empty()
+                || ((1..=63).contains(&label.len())
                     && label
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
         })
 }
 
-/// A local part and a host, both non-empty.
+/// A non-empty local part of printable ASCII other than `@` (no spaces or
+/// control characters), and a host that is a valid DNS name.
 fn valid_email(addr: &str) -> bool {
-    addr.rsplit_once('@')
-        .is_some_and(|(local, host)| !local.is_empty() && !strip_dot(host).is_empty())
+    addr.rsplit_once('@').is_some_and(|(local, host)| {
+        !local.is_empty()
+            && local.bytes().all(|b| b.is_ascii_graphic() && b != b'@')
+            && valid_dns_name(host, false)
+    })
 }
 
 /// Whether the DNS name `name` is within the dNSName constraint `constraint`
@@ -411,33 +466,120 @@ pub fn email_within(addr: &str, constraint: &str) -> bool {
     }
 }
 
-/// The host of `uri`: the authority after `scheme://`, without `userinfo@`
-/// and `:port`. A bracketed IPv6 literal is returned with its brackets.
-fn uri_host(uri: &str) -> Option<&str> {
-    let (scheme, rest) = uri.split_once("://")?;
-    if scheme.is_empty()
-        || !scheme
+/// What a URI's authority holds, for URI name constraints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UriHost<'a> {
+    /// A host that is a valid DNS name.
+    Dns(&'a str),
+    /// No `scheme://` authority, or an empty host.
+    None,
+    /// An IP literal: RFC 5280 §4.2.1.10 says such a URI can't satisfy URI
+    /// constraints.
+    Ip,
+    /// An authority that parsers might read differently: a backslash, more
+    /// than one `@`, characters RFC 3986 doesn't allow, or text after `]`.
+    Malformed,
+    /// A host that isn't a valid DNS name, such as a percent-encoded one.
+    Invalid,
+}
+
+/// RFC 3986 scheme: a letter, then letters, digits, `+`, `-` and `.`.
+fn valid_scheme(scheme: &str) -> bool {
+    scheme
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic())
+        && scheme
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        return None;
+}
+
+/// RFC 3986 userinfo: unreserved, percent-encoded, sub-delims and `:`.
+fn valid_userinfo(user: &str) -> bool {
+    let b = user.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                if !(i + 2 < b.len()
+                    && b[i + 1].is_ascii_hexdigit()
+                    && b[i + 2].is_ascii_hexdigit())
+                {
+                    return false;
+                }
+                i += 3;
+                continue;
+            }
+            c if c.is_ascii_alphanumeric() => {}
+            b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+'
+            | b',' | b';' | b'=' | b':' => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The host of `uri`: the authority after `scheme://`, which ends at the
+/// first `/`, `?` or `#`, without `userinfo@` and `:port`. Anything a URL
+/// parser might read differently is `Malformed`, never a guess.
+fn uri_host(uri: &str) -> UriHost<'_> {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return UriHost::None;
+    };
+    if !valid_scheme(scheme) {
+        return UriHost::Malformed;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if host_port.starts_with('[') {
-        &host_port[..=host_port.find(']')?]
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    // WHATWG parsers end the authority at a backslash; RFC 3986 doesn't.
+    if authority.contains('\\') {
+        return UriHost::Malformed;
+    }
+    let host_port = match authority.split_once('@') {
+        Some((user, host_port)) => {
+            if host_port.contains('@') || !valid_userinfo(user) {
+                return UriHost::Malformed;
+            }
+            host_port
+        }
+        None => authority,
     };
-    (!host.is_empty()).then_some(host)
+    let valid_port = |port: &str| port.bytes().all(|b| b.is_ascii_digit());
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((literal, tail)) = bracketed.split_once(']') else {
+            return UriHost::Malformed;
+        };
+        let port_ok = tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port);
+        if !port_ok || literal.parse::<Ipv6Addr>().is_err() {
+            return UriHost::Malformed;
+        }
+        return UriHost::Ip;
+    }
+    let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+    if !valid_port(port) {
+        return UriHost::Malformed;
+    }
+    if host.is_empty() {
+        UriHost::None
+    } else if host.parse::<Ipv4Addr>().is_ok() {
+        UriHost::Ip
+    } else if valid_dns_name(host, false) {
+        UriHost::Dns(host)
+    } else {
+        UriHost::Invalid
+    }
 }
 
 /// Whether the host of `uri` is within the URI constraint `constraint`;
-/// `None` when the URI has no host. A constraint that starts with `.` matches
-/// hosts below it; any other matches that host exactly, case-insensitively.
+/// `None` when the URI has no host that is a DNS name (no host, an IP
+/// literal, or a malformed authority). A constraint that starts with `.`
+/// matches hosts below it; any other matches that host exactly,
+/// case-insensitively.
 pub fn uri_within(uri: &str, constraint: &str) -> Option<bool> {
-    let host = strip_dot(uri_host(uri)?);
-    let constraint = strip_dot(constraint);
+    let UriHost::Dns(host) = uri_host(uri) else {
+        return None;
+    };
+    let (host, constraint) = (strip_dot(host), strip_dot(constraint));
     Some(if constraint.starts_with('.') {
         ends_with_ci(host, constraint)
     } else {
@@ -1069,23 +1211,199 @@ mod tests {
 
     #[test]
     fn work_is_bounded() {
-        let names: Vec<String> = (0..1100).map(|i| format!("h{i}.example.test")).collect();
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let c = dns_san(&refs);
-        let list: Vec<Constraint> = (0..1000)
-            .map(|i| dns(&format!("n{i}.example.test")))
+        // 1024 names against 1024 constraints is exactly MAX_COMPARISONS.
+        // "example.test" comes first, so each name matches at once.
+        let list: Vec<Constraint> = std::iter::once(dns("example.test"))
+            .chain((1..1024).map(|i| dns(&format!("n{i}.example.test"))))
             .collect();
+        assert_eq!(list.len() * 1024, MAX_COMPARISONS);
         let s = state(&[("CA", nc(list, Vec::new()))]);
-        let start = std::time::Instant::now();
+        let names: Vec<String> = (0..1025).map(|i| format!("h{i}.example.test")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(checked(&s, &dns_san(&refs[..1024])).0, Status::Pass);
         assert_eq!(
-            checked(&s, &c),
+            checked(&s, &dns_san(&refs)),
             (
                 Status::Unsupported,
                 "The certificate has too many names to check against the name constraints in force."
                     .to_string()
             )
         );
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn dns_names_over_the_length_limits_are_invalid() {
+        let s = state(&[("CA", nc(Vec::new(), vec![dns("bad.test")]))]);
+        let long_label = format!("{}.good.test", "a".repeat(64));
+        let long_name = format!("{}good.test", "abcdefghi.".repeat(25));
+        for name in [long_label, long_name] {
+            let (status, text) = checked(&s, &dns_san(&[&name]));
+            assert_eq!(status, Status::Fail, "{name}");
+            assert!(
+                text.ends_with(
+                    "isn't a valid DNS name, so it can't satisfy CA's name constraints."
+                )
+            );
+        }
+        let ok = format!("{}.good.test", "a".repeat(63));
+        assert_eq!(checked(&s, &dns_san(&[&ok])).0, Status::Pass);
+    }
+
+    #[test]
+    fn email_hosts_cannot_dodge_constraints() {
+        let email = |addr: &str| with_san(Some(&[(0x81, addr.as_bytes())]));
+        let permitted = state(&[(
+            "CA",
+            nc(vec![Constraint::Email(".good.test".into())], Vec::new()),
+        )]);
+        let (status, text) = checked(&permitted, &email("ops@evil.test\0.good.test"));
+        assert_eq!(status, Status::Fail);
+        assert_eq!(
+            text,
+            "ops@evil.test\\00.good.test isn't a valid email address, so it can't satisfy CA's name constraints."
+        );
+        let excluded = state(&[(
+            "CA",
+            nc(Vec::new(), vec![Constraint::Email("bad.test".into())]),
+        )]);
+        for addr in [
+            "ops@bad.test\0",
+            "ops@bad.test ",
+            "ops@bad..test",
+            "o ps@good.test",
+            "o\u{1}ps@good.test",
+            "a@bad.test@good.test",
+        ] {
+            let (status, text) = checked(&excluded, &email(addr));
+            assert_eq!(status, Status::Fail, "{addr:?}");
+            assert!(
+                text.ends_with(
+                    "isn't a valid email address, so it can't satisfy CA's name constraints."
+                ),
+                "{text}"
+            );
+        }
+        assert_eq!(checked(&excluded, &email("ops@good.test")).0, Status::Pass);
+    }
+
+    #[test]
+    fn uri_authorities_cannot_dodge_constraints() {
+        let uri = |u: &str| with_san(Some(&[(0x86, u.as_bytes())]));
+        let s = state(&[(
+            "CA",
+            nc(Vec::new(), vec![Constraint::Uri(".bad.test".into())]),
+        )]);
+        let ip = "'s host is an IP address, so it can't satisfy CA's name constraints.";
+        let malformed = " isn't a well-formed URI, so it can't satisfy CA's name constraints.";
+        let bad_host =
+            " has a host that isn't a valid DNS name, so it can't satisfy CA's name constraints.";
+        for (u, ending) in [
+            ("http://192.0.2.1/", ip),
+            ("http://[2001:db8::1]/", ip),
+            ("http://[2001:db8::1]:8443/", ip),
+            ("http://[x].bad.test/", malformed),
+            ("http://[::1]x.bad.test/", malformed),
+            ("http://x.bad.test\\@good.test/", malformed),
+            ("http://good.test\\x.bad.test/", malformed),
+            ("http://a@b@good.test/", malformed),
+            ("http://a b@good.test/", malformed),
+            ("http://a\"b@good.test/", malformed),
+            ("http://good.test:8a/", malformed),
+            ("ht_tp://good.test/", malformed),
+            ("http://x%2Ebad.test/", bad_host),
+            ("http://good..test/", bad_host),
+        ] {
+            let (status, text) = checked(&s, &uri(u));
+            assert_eq!(status, Status::Fail, "{u}");
+            assert!(text.ends_with(ending), "{u}: {text}");
+        }
+        for u in [
+            "http://good.test/",
+            "https://user:pa%20ss@good.test:443/x?y#z",
+            "http://good.test",
+            "ldap://good.test?x",
+        ] {
+            assert_eq!(checked(&s, &uri(u)).0, Status::Pass, "{u}");
+        }
+        assert_eq!(uri_within("http://[2001:db8::1]/", ".bad.test"), None);
+        assert_eq!(uri_within("http://192.0.2.1/", ".bad.test"), None);
+        assert_eq!(uri_within("http://a.bad.test:1/", ".bad.test"), Some(true));
+    }
+
+    #[test]
+    fn ipv4_mapped_addresses_meet_ipv4_constraints() {
+        let v4 = |a: [u8; 4], m: [u8; 4]| Constraint::Ip {
+            addr: a.to_vec(),
+            mask: m.to_vec(),
+        };
+        let net = v4([192, 0, 2, 0], [255, 255, 255, 0]);
+        let mapped = |a: [u8; 4]| {
+            let mut b = vec![0u8; 10];
+            b.extend_from_slice(&[0xff, 0xff]);
+            b.extend_from_slice(&a);
+            b
+        };
+        let compatible = |a: [u8; 4]| {
+            let mut b = vec![0u8; 12];
+            b.extend_from_slice(&a);
+            b
+        };
+        let ip_cert = |b: Vec<u8>| with_san(Some(&[(0x87, &b)]));
+
+        let excluded = state(&[("CA", nc(Vec::new(), vec![net.clone()]))]);
+        assert_eq!(
+            checked(&excluded, &ip_cert(mapped([192, 0, 2, 5]))),
+            (
+                Status::Fail,
+                "::ffff:192.0.2.5 is in a subtree CA excludes.".to_string()
+            )
+        );
+        // The deprecated IPv4-compatible form is checked against exclusions too.
+        assert_eq!(
+            checked(&excluded, &ip_cert(compatible([192, 0, 2, 5]))).0,
+            Status::Fail
+        );
+        assert_eq!(
+            checked(&excluded, &ip_cert(mapped([198, 51, 100, 1]))).0,
+            Status::Pass
+        );
+
+        let permitted = state(&[("CA", nc(vec![net], Vec::new()))]);
+        assert_eq!(
+            checked(&permitted, &ip_cert(mapped([192, 0, 2, 5]))).0,
+            Status::Pass
+        );
+        assert_eq!(
+            checked(&permitted, &ip_cert(mapped([198, 51, 100, 1]))),
+            (
+                Status::Fail,
+                "::ffff:198.51.100.1 is outside the names CA permits.".to_string()
+            )
+        );
+        // The compatible form gains nothing from IPv4 permitted subtrees.
+        assert_eq!(
+            checked(&permitted, &ip_cert(compatible([192, 0, 2, 5]))).0,
+            Status::Fail
+        );
+        // With IPv4 permitted subtrees, a mapped address must be inside them
+        // even if an IPv6 subtree of the same CA covers it.
+        let both = state(&[(
+            "CA",
+            nc(
+                vec![
+                    v4([192, 0, 2, 0], [255, 255, 255, 0]),
+                    Constraint::Ip {
+                        addr: vec![0; 16],
+                        mask: vec![0; 16],
+                    },
+                ],
+                Vec::new(),
+            ),
+        )]);
+        assert_eq!(
+            checked(&both, &ip_cert(mapped([198, 51, 100, 1]))).0,
+            Status::Fail
+        );
     }
 
     #[test]
@@ -1101,7 +1419,7 @@ mod tests {
         let check = s.check(&c).unwrap();
         assert_eq!(
             check.explanation,
-            "a\\0Ab@example.org is outside the names CA permits."
+            "a\\0Ab@example.org isn't a valid email address, so it can't satisfy CA's name constraints."
         );
     }
 
