@@ -21,8 +21,8 @@ use crate::time;
 use super::names::{self, NameConstraintState};
 use super::policy::PolicyState;
 use super::{
-    CertReport, Check, CheckKind, LinkStatus, Purpose, Status, ValidationInput, ValidationResult,
-    ValidityState, Verdict, revocation,
+    CertReport, Check, CheckKind, LinkStatus, Purpose, RevocationMode, Status, ValidationInput,
+    ValidationResult, ValidityState, Verdict, revocation,
 };
 
 /// Extensions the validator enforces (or, for policyMappings,
@@ -71,7 +71,7 @@ const KEY_CERT_SIGN: u8 = 5;
 /// The state carried from one certificate to the next (RFC 5280 §6.1.2).
 struct State<'a> {
     /// The certificate whose key signs the next one (the anchor at first).
-    issuer: &'a Certificate,
+    issuer: &'a Arc<Certificate>,
     working_dsa: Option<DsaParams>,
     max_path_length: usize,
     /// The CA whose pathLenConstraint set `max_path_length`, and its value.
@@ -116,10 +116,7 @@ pub(crate) fn validate_path_at(
         hostname: input.hostname.clone(),
         anchors_label: anchors_label.clone(),
     };
-    let Some(top) = anchor
-        .map(Arc::as_ref)
-        .or(chain.first().map(|(c, _)| c.as_ref()))
-    else {
+    let Some(top) = anchor.or(chain.first().map(|(c, _)| *c)) else {
         // Nothing to validate: never a pass.
         return result;
     };
@@ -187,7 +184,7 @@ pub(crate) fn validate_path_at(
             } else {
                 state.working_dsa = None;
             }
-            state.issuer = c;
+            state.issuer = cert;
         } else {
             target_checks(c, input, &mut checks);
             if !state.policy_unsupported
@@ -235,6 +232,15 @@ pub(crate) fn validate_path_at(
             // what it may be used for, so it still gets the target checks.
             let policy_unsupported = extension_checks(a, &mut checks);
             target_checks(a, input, &mut checks);
+            // Nothing above an anchor issues CRLs for it; say so rather than
+            // let the report imply revocation was checked.
+            if input.revocation != RevocationMode::Off {
+                checks.push(Check::new(
+                    CheckKind::Revocation,
+                    Status::NotChecked,
+                    "Trust anchors aren't checked for revocation.",
+                ));
+            }
             if !policy_unsupported {
                 state.policy.apply(a.policies().ok().flatten().as_deref());
                 if let Some(check) = state.policy.finish() {
@@ -343,7 +349,7 @@ fn topmost_without_anchor(
         Some(LinkStatus::IssuerNotFound)
     };
     let text = match input.revocation {
-        super::RevocationMode::Off => "Revocation checking is off.",
+        RevocationMode::Off => "Revocation checking is off.",
         _ => "No trusted issuer was found, so revocation can't be checked.",
     };
     checks.push(Check::new(CheckKind::Revocation, Status::NotChecked, text));

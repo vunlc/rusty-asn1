@@ -289,10 +289,20 @@ impl CertReport {
             .any(|c| c.kind == kind && c.status == Status::Fail)
     }
 
+    /// Whether a CRL or OCSP responder says the certificate is revoked. A
+    /// revocation check that fails for want of usable evidence doesn't count.
+    fn is_revoked(&self) -> bool {
+        self.checks.iter().any(|c| {
+            c.kind == CheckKind::Revocation
+                && c.status == Status::Fail
+                && c.explanation.starts_with(revocation::REVOKED_PREFIX)
+        })
+    }
+
     pub fn badge(&self) -> CertBadge {
         if self.is_anchor && !self.any(Status::Fail) && !self.any(Status::Unsupported) {
             CertBadge::Trusted
-        } else if self.fails(CheckKind::Revocation) {
+        } else if self.is_revoked() {
             CertBadge::Revoked
         } else if self.fails(CheckKind::Validity) {
             match self.validity {

@@ -113,7 +113,19 @@ pub struct Crl {
     index: Vec<u32>,
     /// Per entry, how many redundant leading serial bytes to skip (at most 63).
     skips: Vec<u8>,
+    /// Some entry has a certificateIssuer extension.
+    indirect_entries: bool,
+    /// Some entry has a critical extension Rusty ASN.1 doesn't understand.
+    unknown_critical_entry_ext: bool,
 }
+
+/// Entry extensions the revocation checks understand.
+const UNDERSTOOD_ENTRY_EXTENSIONS: [ObjectIdentifier; 4] = [
+    oids::REASON_CODE,
+    oids::INVALIDITY_DATE,
+    oids::CERTIFICATE_ISSUER,
+    oids::HOLD_INSTRUCTION_CODE,
+];
 
 fn read_entry(tlv: &Tlv) -> Result<CrlEntry, ParseError> {
     let mut r = DerReader::sub(tlv);
@@ -192,6 +204,11 @@ fn parse_crl(der: &[u8]) -> Result<Crl, ParseError> {
         .collect();
     let key = |i: u32| &entries[i as usize].serial[usize::from(skips[i as usize])..];
     index.sort_by(|&a, &b| key(a).cmp(key(b)));
+    // Computed once here, so revocation checks never rescan the entries.
+    let entry_exts = || entries.iter().flat_map(|e| &e.extensions);
+    let indirect_entries = entry_exts().any(|e| e.oid == oids::CERTIFICATE_ISSUER);
+    let unknown_critical_entry_ext =
+        entry_exts().any(|e| e.critical && !UNDERSTOOD_ENTRY_EXTENSIONS.contains(&e.oid));
 
     Ok(Crl {
         der: der.to_vec(),
@@ -207,6 +224,8 @@ fn parse_crl(der: &[u8]) -> Result<Crl, ParseError> {
         signature,
         index,
         skips,
+        indirect_entries,
+        unknown_critical_entry_ext,
     })
 }
 
@@ -253,6 +272,18 @@ impl Crl {
 
     pub fn fingerprint_sha256(&self) -> [u8; 32] {
         Sha256::digest(&self.der).into()
+    }
+
+    /// Whether some entry has a certificateIssuer extension, which makes this
+    /// an indirect CRL.
+    pub fn has_certificate_issuer_entries(&self) -> bool {
+        self.indirect_entries
+    }
+
+    /// Whether some entry has a critical extension other than reasonCode,
+    /// invalidityDate, certificateIssuer and holdInstructionCode.
+    pub fn has_unknown_critical_entry_extension(&self) -> bool {
+        self.unknown_critical_entry_ext
     }
 }
 

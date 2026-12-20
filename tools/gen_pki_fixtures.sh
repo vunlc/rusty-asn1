@@ -126,6 +126,14 @@ extendedKeyUsage = OCSPSigning
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid
 EOF
+    echo '[crlsigner_ext]'
+    cat <<'EOF'
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+crlDistributionPoints = URI:http://crl.example.test/root.crl
+EOF
     echo '[self_ext]'
     cat <<'EOF'
 basicConstraints = critical, CA:TRUE
@@ -185,6 +193,10 @@ sign int-nc.pem 'Rusty Constrained CA' nc.key nc_ext 0x05 root.pem root.key -sha
 sign leaf-nc-ok.pem nc-ok.example.test leaf.key nc_ok_ext 0x1005 int-nc.pem nc.key -sha256
 sign leaf-nc-excluded.pem nc-excluded.example.test leaf.key nc_bad_ext 0x1006 int-nc.pem nc.key -sha256
 sign leaf-nc-outside.pem nc-outside.example.test leaf.key nc_out_ext 0x1007 int-nc.pem nc.key -sha256
+
+# A separate CRL signing key for the Issuing CA's name, certified by the root.
+genkey crlsign.key EC ec_paramgen_curve:P-384
+sign int-crlsigner.pem 'Rusty Test Issuing CA' crlsign.key crlsigner_ext 0x08 root.pem root.key -sha256
 
 # Fingerprints, as `openssl x509 -fingerprint` prints them.
 "$O" x509 -in leaf.pem -noout -fingerprint -sha256 > leaf.sha256
@@ -246,6 +258,7 @@ crl int-idp int.pem int.key $NA idp_url "$W/revoked.txt"
 crl int-idp-other int.pem int.key $NA idp_other "$W/empty.txt"
 crl int-idp-ca-only int.pem int.key $NA idp_ca "$W/empty.txt"
 crl int-idp-reasons int.pem int.key $NA idp_reasons "$W/empty.txt"
+crl int-by-signer int-crlsigner.pem crlsign.key $NA crl_plain "$W/revoked.txt"
 
 # ---- bundles, CSR -----------------------------------------------------------------
 
@@ -317,7 +330,7 @@ printf "$(printf '\\%03o' "$flipped")" >> sig-p256-tampered.der
 # ---- publish ------------------------------------------------------------------------------------
 
 for f in root int leaf leaf-revoked leaf-critical-unknown int2 leaf2 int-policymap \
-    leaf-policymap int-nc leaf-nc-ok leaf-nc-excluded leaf-nc-outside ocsp-responder \
+    leaf-policymap int-nc int-crlsigner leaf-nc-ok leaf-nc-excluded leaf-nc-outside ocsp-responder \
     old-1950 sig-rsa-sha1 sig-rsa-pss sig-p256 sig-p384 sig-p521 sig-secp256k1 \
     sig-brainpool256 sig-brainpool384 sig-ed25519 sig-ed448 sig-dsa; do
     cp "$f.pem" "$OUT/$f.pem"
