@@ -238,8 +238,10 @@ fn read_signed_data_inner(sd: &Tlv, out: &mut Extracted) -> Result<(), crate::Pa
     Ok(())
 }
 
-/// PFX ::= SEQUENCE { version INTEGER (3), authSafe ContentInfo (data), ... }
-fn is_pfx(tlv: &Tlv) -> bool {
+/// PFX ::= SEQUENCE { version INTEGER (3), authSafe ContentInfo, ... }.
+/// Any content type counts, so a file protected with a public key
+/// (`signedData`) still reaches `pkcs12::read_pfx` and its explained refusal.
+pub(crate) fn is_pfx(tlv: &Tlv) -> bool {
     let mut r = DerReader::sub(tlv);
     let Ok(v) = r.read_tag(0x02) else {
         return false;
@@ -253,7 +255,7 @@ fn is_pfx(tlv: &Tlv) -> bool {
     let Ok(oid_tlv) = DerReader::sub(&ci).read_tag(0x06) else {
         return false;
     };
-    der_util::oid(&oid_tlv) == Ok(oids::PKCS7_DATA)
+    der_util::oid(&oid_tlv).is_ok()
 }
 
 #[cfg(test)]
