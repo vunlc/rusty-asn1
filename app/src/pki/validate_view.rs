@@ -568,7 +568,8 @@ fn prepare(app: &mut RustyApp, with_fetched: bool) -> Prep {
     pools.push(CertPool::new("open documents", open_docs));
     let mut crls: Vec<_> = target.extracted.crls().cloned().collect();
     if let Some(ws) = &app.ws.open {
-        crls.extend(ws.crl_list());
+        // Each workspace CA's newest CRL: a later CRL supersedes an earlier one.
+        crls.extend(ws.current_crls());
     }
     for index in 0..app.tabs.len() {
         if let Some(extracted) = super::extracted(app, index) {

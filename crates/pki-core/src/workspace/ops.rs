@@ -1424,6 +1424,96 @@ mod tests {
         }
     }
 
+    /// Writes `crl` into the workspace's crls folder as `name` and rescans.
+    fn drop_crl(p: &mut Pki, name: &str, crl: &crate::crl::Crl) {
+        let path = p.dir.path().join("crls").join(name);
+        fs::write(path, pem::encode("X509 CRL", &crl.der)).unwrap();
+        p.ws.rescan();
+    }
+
+    fn ders(crls: &[Arc<crate::crl::Crl>]) -> Vec<Vec<u8>> {
+        crls.iter().map(|c| c.der.clone()).collect()
+    }
+
+    #[test]
+    fn current_crls_keeps_each_cas_newest() {
+        let mut p = pki();
+        let serial = p.cert(&p.leaf).serial.clone();
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        p.ws.unrevoke(&p.leaf).unwrap();
+        let crl2 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(p.ws.crl_list().len(), 2, "both CRLs stay in the workspace");
+        let current = p.ws.current_crls();
+        assert_eq!(ders(&current), [p.ws.crl(&crl2).unwrap().crl.der.clone()]);
+        assert!(current[0].find(&serial).is_none());
+    }
+
+    #[test]
+    fn current_crls_keeps_unlinked_crls() {
+        let mut p = pki();
+        let serial = p.cert(&p.leaf).serial.clone();
+        p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        // Another "Test Root", outside this workspace, lists the leaf's serial.
+        let other = pki();
+        let other_root = other.cert(&other.root);
+        let other_key = other.ws.cert_key(&other.root).unwrap();
+        let entry = RevokedEntry {
+            serial: serial.clone(),
+            date: t(),
+            reason: RevocationReason::KeyCompromise,
+            invalidity_date: None,
+        };
+        let foreign = create::create_crl(
+            &other_root,
+            &other_key,
+            &[entry],
+            9,
+            t() + Duration::days(1),
+            t() + Duration::days(30),
+            None,
+        )
+        .unwrap();
+        drop_crl(&mut p, "foreign.pem", &foreign);
+        let w = p.ws.crls.iter().find(|c| c.crl.der == foreign.der).unwrap();
+        assert_eq!(
+            w.issuer, None,
+            "its signature doesn't verify with Test Root's key"
+        );
+        let current = p.ws.current_crls();
+        assert_eq!(current.len(), 2);
+        assert!(
+            current.iter().any(|c| c.find(&serial).is_some()),
+            "an unlinked CRL can't hide a revocation"
+        );
+    }
+
+    #[test]
+    fn current_crls_equal_numbers_latest_this_update_wins() {
+        let mut p = pki();
+        let root = p.cert(&p.root);
+        let key = p.ws.cert_key(&p.root).unwrap();
+        let make = |day: i64| {
+            create::create_crl(
+                &root,
+                &key,
+                &[],
+                5,
+                t() + Duration::days(day),
+                t() + Duration::days(30),
+                None,
+            )
+            .unwrap()
+        };
+        let (earlier, later) = (make(1), make(2));
+        drop_crl(&mut p, "later.pem", &later);
+        drop_crl(&mut p, "earlier.pem", &earlier);
+        assert_eq!(p.ws.crls.len(), 2);
+        assert!(p.ws.crls.iter().all(|c| c.issuer == Some(p.root)));
+        assert_eq!(ders(&p.ws.current_crls()), std::slice::from_ref(&later.der));
+    }
+
     #[test]
     fn issue_self_signed_ca_and_leaf() {
         let mut p = pki();

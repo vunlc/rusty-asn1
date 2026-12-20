@@ -221,6 +221,61 @@ fn workspace_supplies_intermediates_and_crls() {
     assert_ne!(result.verdict, Verdict::Valid);
 }
 
+fn ws(h: &mut Harness) -> &mut pki_core::workspace::Workspace {
+    h.state_mut().ws.open.as_mut().unwrap()
+}
+
+/// The leaf's badge after validating it against the workspace's CAs.
+fn leaf_badge(h: &mut Harness) -> CertBadge {
+    validate_view::run(h.state_mut());
+    h.run();
+    let result = h.state().pki.validate.result.clone().expect("a verdict");
+    let badge = result.certs[0].badge();
+    assert_eq!(
+        result.verdict == Verdict::Valid,
+        badge != CertBadge::Revoked,
+        "{badge:?}"
+    );
+    badge
+}
+
+#[test]
+fn a_newer_crl_supersedes_an_older_one() {
+    let mut h = harness();
+    let (root, leaf) = valid_with_workspace_cas(&mut h);
+    let now = h.state().now();
+
+    ws(&mut h)
+        .revoke(&leaf, RevocationReason::KeyCompromise, now)
+        .unwrap();
+    ws(&mut h).generate_crl(&root, 7, None, now).unwrap();
+    h.run();
+    assert_eq!(leaf_badge(&mut h), CertBadge::Revoked, "CRL 1 lists it");
+
+    ws(&mut h).unrevoke(&leaf).unwrap();
+    ws(&mut h).generate_crl(&root, 7, None, now).unwrap();
+    h.run();
+    assert_eq!(h.state().ws.open.as_ref().unwrap().crls.len(), 2);
+    assert_ne!(
+        leaf_badge(&mut h),
+        CertBadge::Revoked,
+        "CRL 2 doesn't list it, and CRL 1, still in the workspace, is superseded"
+    );
+    assert_eq!(verdict(&h), Some(Verdict::Valid));
+
+    ws(&mut h)
+        .revoke(&leaf, RevocationReason::Superseded, now)
+        .unwrap();
+    ws(&mut h).generate_crl(&root, 7, None, now).unwrap();
+    h.run();
+    assert_eq!(h.state().ws.open.as_ref().unwrap().crls.len(), 3);
+    assert_eq!(
+        leaf_badge(&mut h),
+        CertBadge::Revoked,
+        "CRL 3 lists it again"
+    );
+}
+
 #[test]
 fn workspace_change_clears_verdict() {
     let mut h = harness();

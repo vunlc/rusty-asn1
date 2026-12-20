@@ -395,6 +395,53 @@ impl Workspace {
         self.crls.iter().map(|c| c.crl.clone()).collect()
     }
 
+    /// The CRLs validation should use: the newest verified CRL of each workspace CA, so a later CRL
+    /// supersedes an earlier one.
+    ///
+    /// A CRL belongs to a CA when the CA's subject matches its issuer and the CA's key verifies it
+    /// (`WsCrl::issuer`). Newest is the highest CRL number, then the latest thisUpdate; when one of the
+    /// CA's CRLs has no readable number, thisUpdate alone decides. CRLs tied for newest are all kept. A
+    /// CA with a delta CRL or a CRL with an issuingDistributionPoint keeps all its CRLs, since CRLs of
+    /// different scopes can't be compared. CRLs not linked to a workspace CA are all kept: they can only
+    /// add revocations. The result is in workspace order.
+    pub fn current_crls(&self) -> Vec<Arc<Crl>> {
+        let mut by_ca: HashMap<ItemId, Vec<&WsCrl>> = HashMap::new();
+        for c in &self.crls {
+            if let Some(ca) = c.issuer {
+                by_ca.entry(ca).or_default().push(c);
+            }
+        }
+        let mut kept: std::collections::HashSet<ItemId> = std::collections::HashSet::new();
+        for crls in by_ca.values() {
+            if crls.iter().any(|c| has_partitioned_scope(&c.crl)) {
+                kept.extend(crls.iter().map(|c| c.id));
+                continue;
+            }
+            let numbers: Option<Vec<Vec<u8>>> =
+                crls.iter().map(|c| crl_number_value(&c.crl)).collect();
+            let key = |i: usize| {
+                (
+                    numbers.as_ref().map(|n| n[i].as_slice()),
+                    crls[i].crl.this_update,
+                )
+            };
+            let newest = (0..crls.len())
+                .map(key)
+                .max_by(|a, b| newer(a, b))
+                .expect("a CA in the map has a CRL");
+            kept.extend(
+                (0..crls.len())
+                    .filter(|&i| newer(&key(i), &newest).is_eq())
+                    .map(|i| crls[i].id),
+            );
+        }
+        self.crls
+            .iter()
+            .filter(|c| c.issuer.is_none() || kept.contains(&c.id))
+            .map(|c| c.crl.clone())
+            .collect()
+    }
+
     /// Certificates the user trusts as anchors.
     pub fn trusted_cas(&self) -> Vec<Arc<Certificate>> {
         self.certs
@@ -509,6 +556,44 @@ impl Workspace {
     pub fn abs_path(&self, file: &WsFile) -> PathBuf {
         self.root.join(&file.path)
     }
+}
+
+/// A delta CRL, or one whose issuingDistributionPoint limits its scope.
+fn has_partitioned_scope(crl: &Crl) -> bool {
+    crl.extension(&crate::oids::DELTA_CRL_INDICATOR).is_some()
+        || crl
+            .extension(&crate::oids::ISSUING_DISTRIBUTION_POINT)
+            .is_some()
+}
+
+/// The CRL number as unsigned big-endian bytes without leading zeros; `None` when it is missing,
+/// unreadable or negative.
+fn crl_number_value(crl: &Crl) -> Option<Vec<u8>> {
+    let e = crl.extension(&crate::oids::CRL_NUMBER)?;
+    let mut r = crate::der_util::DerReader::new(&e.value);
+    let t = r.read_tag(0x02).ok()?;
+    r.expect_end().ok()?;
+    if t.value.first().is_none_or(|b| b & 0x80 != 0) {
+        return None;
+    }
+    let start = t
+        .value
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(t.value.len());
+    Some(t.value[start..].to_vec())
+}
+
+/// Compares two CRLs of one CA by (CRL number, thisUpdate); without numbers, by thisUpdate.
+fn newer(
+    a: &(Option<&[u8]>, DateTime<Utc>),
+    b: &(Option<&[u8]>, DateTime<Utc>),
+) -> std::cmp::Ordering {
+    let number = match (a.0, b.0) {
+        (Some(x), Some(y)) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+        _ => std::cmp::Ordering::Equal,
+    };
+    number.then(a.1.cmp(&b.1))
 }
 
 /// The common name, else the whole name.

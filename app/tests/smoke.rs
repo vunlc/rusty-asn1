@@ -658,22 +658,16 @@ fn milestone3_smoke() {
     );
     h.state_mut().toasts.clear();
     generate_crl(&mut h, "Smoke Root", 2);
-    // CRL 1 still lists the leaf, and the validator counts a revocation in any current CRL, so it goes
-    // (deleting is confirmed, and permanent).
-    common::click_sidebar(&mut h, "CRLs");
-    h.query_all_by_label("CRL 1 from Smoke Root")
-        .next()
-        .expect("CRL 1 is listed")
-        .click();
-    h.run();
-    click_last(&mut h, "Delete…");
-    assert!(has(&h, "Delete CRL 1 from Smoke Root?"));
-    click_last(&mut h, "Delete");
     {
+        // CRL 1, which still lists the leaf, stays in the workspace: CRL 2 supersedes it.
         let ws = h.state().ws.open.as_ref().unwrap();
-        assert_eq!(ws.crls.len(), 1);
-        assert_eq!(ws.crls[0].crl.crl_number().as_deref(), Some("2"));
-        assert!(ws.crls[0].crl.entries.is_empty());
+        assert_eq!(ws.crls.len(), 2);
+        let crl2 = ws
+            .crls
+            .iter()
+            .find(|c| c.crl.crl_number().as_deref() == Some("2"))
+            .expect("CRL 2");
+        assert!(crl2.crl.entries.is_empty());
     }
     common::click_sidebar(&mut h, "Validate");
     click_last(&mut h, "Validate");
