@@ -127,19 +127,19 @@ pub fn status_color(icon: &str) -> Color32 {
     }
 }
 
-fn semibold(text: impl Into<String>, size: f32) -> RichText {
+pub(crate) fn semibold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text.into()).font(FontId::new(size, fonts::semibold()))
 }
 
-fn mono(text: impl Into<String>) -> RichText {
+pub(crate) fn mono(text: impl Into<String>) -> RichText {
     RichText::new(text.into()).font(FontId::monospace(13.0))
 }
 
-fn icon<'a>(source: egui::ImageSource<'a>, size: f32) -> Image<'a> {
+pub(crate) fn icon<'a>(source: egui::ImageSource<'a>, size: f32) -> Image<'a> {
     Image::new(source).fit_to_exact_size(vec2(size, size))
 }
 
-fn weak(ui: &Ui, text: &str) -> RichText {
+pub(crate) fn weak(ui: &Ui, text: &str) -> RichText {
     RichText::new(text).color(ui.visuals().weak_text_color())
 }
 
@@ -185,7 +185,7 @@ fn header(
 }
 
 /// A label column of fixed width, then whatever `content` adds.
-fn row(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
+pub(crate) fn row(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             vec2(LABEL_WIDTH, 20.0),
@@ -212,7 +212,7 @@ fn mono_row(ui: &mut Ui, label: &str, text: &str) {
 }
 
 /// A label, a truncated monospace value and a copy button.
-fn copy_row(ui: &mut Ui, label: &str, value: &str, copy_label: &str) {
+pub(crate) fn copy_row(ui: &mut Ui, label: &str, value: &str, copy_label: &str) {
     let text_width =
         (ui.available_width() - LABEL_WIDTH - 2.0 * ui.spacing().item_spacing.x - 22.0).max(40.0);
     row(ui, label, |ui| {
@@ -235,7 +235,7 @@ fn copy_row(ui: &mut Ui, label: &str, value: &str, copy_label: &str) {
     });
 }
 
-fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::Frame::group(ui.style())
         .inner_margin(12.0)
         .show(ui, |ui| {

@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use egui::accesskit::Role;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use pki_core::privkey::{KeyAlgorithm, PrivateKey};
 use rusty_asn1::app::Screen;
 use rusty_asn1::workspace::{self, keys_view};
@@ -217,9 +217,44 @@ fn keys_screen_snapshot() {
     h.run();
     h.hover_at(egui::pos2(900.0, 700.0));
     h.run();
-    // The status bar shows the temporary folder's path, which differs from run to run.
-    h.snapshot_options(
-        "keys_screen",
-        &egui_kittest::SnapshotOptions::new().max_failed_pixels(4000),
+    h.snapshot("keys_screen");
+}
+
+#[test]
+fn generation_finishing_after_a_switch_writes_nothing() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    keys_screen(&mut h);
+    keys_view::open_new_key(h.state_mut());
+    h.state_mut().ws.keys.new_key.as_mut().unwrap().name = "late".into();
+    keys_view::generate(h.state_mut());
+    workspace::close(h.state_mut());
+    h.run();
+    assert!(
+        last_toast(&h).starts_with("The key that was being generated was dropped"),
+        "{}",
+        last_toast(&h)
     );
+    assert!(workspace::open_at(h.state_mut(), &dir));
+    h.run();
+    assert_eq!(std::fs::read_dir(dir.join("keys")).unwrap().count(), 0);
+}
+
+#[test]
+fn locked_key_cannot_be_exported_before_unlock() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    keys_screen(&mut h);
+    std::fs::copy(
+        fixture_path("m3/p256-enc-aes256.key"),
+        dir.join("keys/p256-enc-aes256.key"),
+    )
+    .unwrap();
+    workspace::rescan(h.state_mut());
+    clear_toasts(&mut h);
+    let id = h.state().ws.open.as_ref().unwrap().keys[0].id;
+    h.state_mut().ws.keys.selected = Some(id);
+    h.run();
+    assert!(h.get_by_label("Export…").accesskit_node().is_disabled());
+    assert!(has(&h, "Unlock…"));
 }

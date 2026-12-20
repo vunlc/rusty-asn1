@@ -7,23 +7,26 @@
 use super::transfer;
 use crate::app::{RustyApp, Screen};
 use crate::pki::Job;
-use crate::pki::detail::{icon_button, primary_button};
+use crate::pki::detail::{
+    card, copy_row, icon, icon_button, mono, primary_button, row, semibold, weak,
+};
 use crate::theme::Palette;
 use crate::{fonts, icons};
 use egui::{
-    Align, Button, Color32, FontId, Image, Key, Label, Layout, RichText, Sense, TextEdit, Ui, vec2,
+    Align, Button, Color32, FontId, Key, Label, Layout, RichText, Sense, TextEdit, Ui, vec2,
 };
 use egui_extras::{Column, TableBuilder};
 use pki_core::cert::colon_hex;
 use pki_core::escape_text;
+use pki_core::key::KeyKind;
 use pki_core::privkey::{KeyAlgorithm, KeyError, KeyFormat, PrivateKey};
 use pki_core::workspace::{ExportFormat, ItemId, KeyState, Workspace, WsKey};
+use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 const DETAIL_WIDTH: f32 = 400.0;
 const PANEL_WIDTH: f32 = 380.0;
 const ROW_HEIGHT: f32 = 30.0;
-const LABEL_WIDTH: f32 = 92.0;
 const NAME_REQUIRED: &str = "Enter a name.";
 const GONE: &str = "This key isn't in the workspace any more.";
 
@@ -36,6 +39,8 @@ pub struct KeysState {
     pub new_key: Option<NewKeyForm>,
     /// A key being generated for the New key panel.
     pub generating: Option<Job<Result<PrivateKey, KeyError>>>,
+    /// The folder of the workspace the key is being generated for; a result is dropped if it isn't open.
+    generating_for: Option<PathBuf>,
     /// The name being edited in the detail (double-click), with the key it belongs to.
     renaming: Option<(ItemId, String)>,
     /// The comment being edited in the detail, with the key it belongs to.
@@ -107,6 +112,7 @@ pub fn generate(app: &mut RustyApp) {
     }
     form.error = None;
     let algorithm = form.algorithm;
+    app.ws.keys.generating_for = app.ws.open.as_ref().map(|ws| ws.root.clone());
     app.ws.keys.generating = Some(super::spawn_key_generation(app, algorithm));
 }
 
@@ -119,6 +125,10 @@ fn poll_generation(app: &mut RustyApp) {
         return;
     };
     app.ws.keys.generating = None;
+    let target = app.ws.keys.generating_for.take();
+    if app.ws.open.as_ref().map(|ws| &ws.root) != target.as_ref() {
+        return; // The workspace changed meanwhile: nothing is written.
+    }
     let now = app.now();
     let Some(name) = app
         .ws
@@ -171,18 +181,35 @@ pub fn rows(ws: &Workspace, filter: &str) -> Vec<ItemId> {
     rows.into_iter().map(|(_, id)| id).collect()
 }
 
-/// "RSA" and "4096", "EC" and "P-384", "Ed25519" and "–": the Type and Size cells.
+/// "RSA" and "4096", "EC" and "P-384", "Ed25519" and "–": the Type and Size cells, from the key's data.
 fn type_and_size(key: &WsKey) -> (String, String) {
     const NONE: &str = "–";
-    if matches!(key.state, KeyState::Locked) {
-        return (NONE.into(), NONE.into());
-    }
-    let label = escape_text(&key.kind_label);
-    match label.split_once(' ') {
-        Some((kind, size)) if !size.starts_with('(') => (kind.to_owned(), size.to_owned()),
-        Some((kind, _)) => (kind.to_owned(), NONE.into()),
-        None => (label, NONE.into()),
-    }
+    let kind = key
+        .spki
+        .as_ref()
+        .map(|s| s.kind())
+        .or_else(|| match &key.state {
+            KeyState::Ready(k) => match &**k {
+                PrivateKey::VerifyOnly { kind, .. } => Some(kind.clone()),
+                _ => None,
+            },
+            KeyState::Locked => None,
+        });
+    let (kind, size) = match kind {
+        Some(KeyKind::Rsa { bits }) => ("RSA".to_owned(), bits.to_string()),
+        Some(KeyKind::Ec { curve }) => ("EC".to_owned(), curve.name()),
+        Some(KeyKind::Dsa { bits }) => (
+            "DSA".to_owned(),
+            bits.map_or(NONE.into(), |b| b.to_string()),
+        ),
+        Some(KeyKind::Ed25519) => ("Ed25519".to_owned(), NONE.into()),
+        Some(KeyKind::Ed448) => ("Ed448".to_owned(), NONE.into()),
+        Some(KeyKind::X25519) => ("X25519".to_owned(), NONE.into()),
+        Some(KeyKind::X448) => ("X448".to_owned(), NONE.into()),
+        Some(KeyKind::Unknown { .. }) => ("Unknown".to_owned(), NONE.into()),
+        None => (NONE.to_owned(), NONE.to_owned()),
+    };
+    (kind, size)
 }
 
 fn count(n: usize, one: &str, many: &str) -> Option<String> {
@@ -245,24 +272,8 @@ fn row_data(ws: &Workspace, id: &ItemId) -> Option<RowData> {
     })
 }
 
-fn semibold(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text.into()).font(FontId::new(size, fonts::semibold()))
-}
-
-fn mono(text: impl Into<String>) -> RichText {
-    RichText::new(text.into()).font(FontId::monospace(13.0))
-}
-
-fn weak(ui: &Ui, text: impl Into<String>) -> RichText {
-    RichText::new(text.into()).color(ui.visuals().weak_text_color())
-}
-
 fn crimson(text: impl Into<String>) -> RichText {
     RichText::new(text.into()).color(Palette::PATINA.crimson)
-}
-
-fn icon<'a>(source: egui::ImageSource<'a>, size: f32) -> Image<'a> {
-    Image::new(source).fit_to_exact_size(vec2(size, size))
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustyApp) {
@@ -376,7 +387,7 @@ fn list(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             super::heading(ui, "Keys");
-            ui.label(weak(ui, subtitle));
+            ui.label(weak(ui, &subtitle));
         });
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             if ui.add(primary_button("generate-key", "New key")).clicked() {
@@ -515,54 +526,6 @@ fn pill(ui: &mut Ui, text: &str, icon_name: Option<&str>) {
         });
 }
 
-/// A label column of fixed width, then whatever `content` adds.
-fn row(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            vec2(LABEL_WIDTH, 20.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_min_size(vec2(LABEL_WIDTH, 20.0));
-                ui.label(weak(ui, label));
-            },
-        );
-        content(ui);
-    });
-}
-
-fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::group(ui.style())
-        .inner_margin(12.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        });
-}
-
-/// A label, a truncated monospace value and a copy button.
-fn copy_row(ui: &mut Ui, label: &str, value: &str, copy_label: &str) {
-    let text_width =
-        (ui.available_width() - LABEL_WIDTH - 2.0 * ui.spacing().item_spacing.x - 22.0).max(40.0);
-    row(ui, label, |ui| {
-        ui.allocate_ui_with_layout(
-            vec2(text_width, 20.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_min_width(text_width);
-                ui.add(Label::new(mono(value)).truncate());
-            },
-        );
-        let image = icon(icons::ui(ui.ctx(), "copy"), 14.0).alt_text(copy_label.to_string());
-        if ui
-            .add(Button::image(image).frame(false))
-            .on_hover_text(copy_label)
-            .clicked()
-        {
-            ui.ctx().copy_text(value.to_string());
-        }
-    });
-}
-
 /// "PKCS#8 PEM", "Encrypted PKCS#8", …: the container, and PEM or DER where the name doesn't say.
 fn format_text(key: &WsKey) -> String {
     let label = key.format.label();
@@ -638,7 +601,7 @@ fn detail(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
                 ui.add(icon(icons::entity(ui.ctx(), "key-private"), 48.0));
                 ui.vertical(|ui| {
                     name_editor(ui, state, id, &name, actions);
-                    ui.label(weak(ui, subtitle));
+                    ui.label(weak(ui, &subtitle));
                 });
             });
             ui.add_space(12.0);
@@ -676,14 +639,21 @@ fn detail(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
             }
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.add(icon_button(ui, "export", "Export…")).clicked() {
+                let unlock_first = "Unlock this key first.";
+                let export = ui.add_enabled(!locked, icon_button(ui, "export", "Export…"));
+                if export.clicked() {
                     actions.push(Action::Export(id, None));
                 }
-                if ui
-                    .add(icon_button(ui, "export", "Export public key"))
-                    .clicked()
-                {
+                if locked {
+                    export.on_disabled_hover_text(unlock_first);
+                }
+                let public =
+                    ui.add_enabled(!locked, icon_button(ui, "export", "Export public key"));
+                if public.clicked() {
                     actions.push(Action::Export(id, Some(ExportFormat::PublicKeyPem)));
+                }
+                if locked {
+                    public.on_disabled_hover_text(unlock_first);
                 }
                 if locked && ui.add(icon_button(ui, "unlock", "Unlock…")).clicked() {
                     actions.push(Action::Unlock(id));
@@ -745,12 +715,12 @@ fn name_editor(
         if !field.has_focus() && !field.lost_focus() {
             field.request_focus();
         }
-        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        // Enter saves, and so does clicking elsewhere; Escape cancels.
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
-        if enter {
+        if field.lost_focus() && !escape {
             actions.push(Action::SaveName(id, text.clone()));
         }
-        if enter || escape || field.lost_focus() {
+        if escape || field.lost_focus() {
             state.renaming = None;
         }
         return;

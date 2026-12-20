@@ -128,6 +128,9 @@ fn set_open(app: &mut RustyApp, ws: Option<Workspace>) {
             "The import or export that was running was cancelled because the workspace changed.",
         );
     }
+    if app.ws.keys.generating.is_some() {
+        app.toast("The key that was being generated was dropped because the workspace changed.");
+    }
     let was_focused = app.ws.was_focused;
     let screen_rect = app.ws.screen_rect;
     let home = app.ws.home.take();
