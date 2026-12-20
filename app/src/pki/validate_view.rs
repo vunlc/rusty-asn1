@@ -2,6 +2,7 @@
 
 use super::cert_list;
 use super::detail::{icon_button, primary_button, status_color};
+use super::{Job, spawn};
 use crate::app::RustyApp;
 use crate::state::TrustPref;
 use crate::theme::Palette;
@@ -10,21 +11,26 @@ use crate::{fonts, icons};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use egui::{Align, Button, FontId, Image, Label, Layout, RichText, TextEdit, Ui, vec2};
 use pki_core::cert::Certificate;
-use pki_core::fetch::Fetched;
+use pki_core::fetch::{Fetched, validate_online};
 use pki_core::report::to_text;
 use pki_core::source::{Extracted, PkiObject, extract_input};
 use pki_core::store::{CertPool, CertSource, TrustAnchors};
 use pki_core::trust::anchors_from_bytes;
 use pki_core::validate::{
-    CertBadge, CertReport, PolicyInput, Purpose, RevocationMode, Status, ValidationInput,
-    ValidationResult, Verdict, validate,
+    CertBadge, CertReport, CheckKind, LinkStatus, PolicyInput, Purpose, RevocationMode, Status,
+    ValidationInput, ValidationResult, Verdict, validate,
 };
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-/// What a later task keeps while an online validation runs.
-pub enum Pending {}
+/// A validation or load that is running in the background; its result is dropped if an input changes.
+pub enum Pending {
+    /// The OS trust store is being read; validation goes on when it is.
+    Roots(Job<Result<Vec<Arc<Certificate>>, String>>),
+    Validation(Job<Finished>),
+    Online(Job<OnlineFinished>),
+}
 
 /// The certificate being validated: the leaf is an item of the extraction.
 #[derive(Clone)]
@@ -36,7 +42,10 @@ pub struct Target {
     pub tab_uid: Option<u64>,
 }
 
-type Finished = (ValidationResult, DateTime<Utc>, bool);
+/// A validation, when it was made and whether the time asked for was "now".
+pub type Finished = (ValidationResult, DateTime<Utc>, bool);
+/// A validation after fetching, and everything fetched so far.
+pub type OnlineFinished = (ValidationResult, Fetched, DateTime<Utc>, bool);
 
 pub struct ValidateState {
     pub target: Option<Target>,
@@ -51,11 +60,14 @@ pub struct ValidateState {
     pub fetched: Fetched,
     pub validated_at: Option<DateTime<Utc>>,
     pub pending: Option<Pending>,
+    /// Why the OS trust store couldn't be used; shown in place of a result.
+    pub roots_error: Option<String>,
+    /// Counts every replacement of `fetched`, so a new fetch result always makes old results stale.
+    fetch_generation: u64,
     /// Whether `result` was made for the current time (not a chosen date).
     result_at_now: bool,
     /// The inputs `result` (or the running job) was made from; the result is dropped when they change.
     result_key: Option<InputsKey>,
-    job: Option<super::Job<Finished>>,
 }
 
 impl Default for ValidateState {
@@ -73,9 +85,10 @@ impl Default for ValidateState {
             fetched: Fetched::default(),
             validated_at: None,
             pending: None,
+            roots_error: None,
+            fetch_generation: 0,
             result_at_now: true,
             result_key: None,
-            job: None,
         }
     }
 }
@@ -93,8 +106,8 @@ struct InputsKey {
     session_anchors: usize,
     /// Every open tab and the generation of its document: their CRLs and certificates are inputs too.
     tabs: Vec<(u64, u64)>,
-    /// How much has been fetched (certificates, CRLs, OCSP answers, log entries).
-    fetched: (usize, usize, usize, usize),
+    /// Which fetch result `fetched` is: a replaced result is a changed input even if it looks the same.
+    fetch_generation: u64,
 }
 
 fn inputs_key(
@@ -115,13 +128,14 @@ fn inputs_key(
         at_text: st.at_text.trim().to_string(),
         session_anchors: st.session_anchors.len(),
         tabs: tabs.iter().map(|t| (t.uid, t.doc_generation)).collect(),
-        fetched: (
-            st.fetched.certs.len(),
-            st.fetched.crls.len(),
-            st.fetched.ocsp.len(),
-            st.fetched.log.len(),
-        ),
+        fetch_generation: st.fetch_generation,
     }
+}
+
+/// Replace what has been fetched. Every replacement is a new generation, which drops any verdict made before it.
+pub fn set_fetched(st: &mut ValidateState, fetched: Fetched) {
+    st.fetched = fetched;
+    st.fetch_generation += 1;
 }
 
 /// The first certificate that issued none of the others, preferring one that is not a CA; 0 when there is none.
@@ -203,8 +217,9 @@ fn set_target(app: &mut RustyApp, target: Target) {
     st.result = None;
     st.validated_at = None;
     st.at_error = None;
-    st.fetched = Fetched::default();
-    st.job = None;
+    st.roots_error = None;
+    set_fetched(st, Fetched::default());
+    st.pending = None;
 }
 
 /// Make the item of an open tab the thing to validate.
@@ -262,32 +277,48 @@ fn anchor_file_certs(app: &mut RustyApp) -> Result<Vec<Arc<Certificate>>, String
     loaded
 }
 
-fn os_roots(app: &mut RustyApp) -> Result<Arc<Vec<Arc<Certificate>>>, String> {
-    // A failed load is tried again each time.
-    if !matches!(app.pki.validate.os_roots, Some(Ok(_))) {
-        let loaded = app.pki.roots.load().map(Arc::new);
-        app.pki.validate.os_roots = Some(loaded);
+/// Why anchors couldn't be built yet.
+enum Missing {
+    /// The OS trust store has to be read first.
+    Roots,
+    Message(String),
+}
+
+/// The OS trust store, once it has been read; a failed read is tried again next time.
+fn loaded_os_roots(app: &RustyApp) -> Option<Arc<Vec<Arc<Certificate>>>> {
+    match &app.pki.validate.os_roots {
+        Some(Ok(roots)) => Some(roots.clone()),
+        _ => None,
     }
-    app.pki
-        .validate
-        .os_roots
-        .clone()
-        .unwrap_or_else(|| Err("The trust store couldn't be read.".to_string()))
 }
 
 /// The trust anchors the preferences ask for, plus the roots trusted for this session.
-fn build_anchors(app: &mut RustyApp) -> Result<TrustAnchors, String> {
+fn build_anchors(app: &mut RustyApp) -> Result<TrustAnchors, Missing> {
     let prefs = app.settings.validate.clone();
     let file_label = prefs
         .anchor_file
         .as_deref()
         .map_or_else(String::new, file_name);
+    let uses_os = prefs.trust != TrustPref::AnchorFile;
+    let os = if uses_os {
+        Some(loaded_os_roots(app).ok_or(Missing::Roots)?)
+    } else {
+        None
+    };
+    let os = || {
+        os.iter()
+            .flat_map(|r| r.iter().cloned())
+            .collect::<Vec<_>>()
+    };
     let (mut label, mut certs) = match prefs.trust {
-        TrustPref::OsRoots => ("OS trust store".to_string(), os_roots(app)?.to_vec()),
-        TrustPref::AnchorFile => (file_label, anchor_file_certs(app)?),
+        TrustPref::OsRoots => ("OS trust store".to_string(), os()),
+        TrustPref::AnchorFile => (
+            file_label,
+            anchor_file_certs(app).map_err(Missing::Message)?,
+        ),
         TrustPref::Both => {
-            let mut all = os_roots(app)?.to_vec();
-            all.extend(anchor_file_certs(app)?);
+            let mut all = os();
+            all.extend(anchor_file_certs(app).map_err(Missing::Message)?);
             (format!("OS trust store and {file_label}"), all)
         }
     };
@@ -298,18 +329,60 @@ fn build_anchors(app: &mut RustyApp) -> Result<TrustAnchors, String> {
     Ok(TrustAnchors::new(label, certs))
 }
 
-/// Validate the target with the screen's settings.
-pub fn run(app: &mut RustyApp) {
+/// Everything a validation needs, owned, so it can move to a background thread.
+struct Prepared {
+    leaf: Arc<Certificate>,
+    anchors: TrustAnchors,
+    pools: Vec<CertPool>,
+    crls: Vec<Arc<pki_core::crl::Crl>>,
+    ocsp: Vec<pki_core::validate::OcspEvidence>,
+    time: DateTime<Utc>,
+    purpose: Purpose,
+    hostname: Option<String>,
+    validated_at: DateTime<Utc>,
+    at_now: bool,
+}
+
+impl Prepared {
+    fn input(&self) -> ValidationInput<'_> {
+        ValidationInput {
+            target: self.leaf.clone(),
+            anchors: &self.anchors,
+            sources: self.pools.iter().map(|p| p as &dyn CertSource).collect(),
+            crls: self.crls.clone(),
+            ocsp: self.ocsp.clone(),
+            time: self.time,
+            purpose: self.purpose,
+            hostname: self.hostname.clone(),
+            revocation: RevocationMode::BestEffort,
+            policy: PolicyInput::default(),
+        }
+    }
+}
+
+enum Prep {
+    Ready(Box<Prepared>),
+    NeedRoots,
+    /// Nothing to validate, or an input is wrong (already reported).
+    Stop,
+}
+
+/// Forget the verdict and note which inputs the next one is made from.
+fn begin(app: &mut RustyApp) {
     // Whatever happens next, the previous verdict is not on screen any more: a failed or running
     // validation must never sit next to an old "Valid".
     let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
     clear_result(&mut app.pki.validate);
     app.pki.validate.result_key = Some(key);
+}
+
+/// Gather the inputs. `with_fetched` adds what was fetched earlier; an online run adds it itself.
+fn prepare(app: &mut RustyApp, with_fetched: bool) -> Prep {
     let Some(target) = app.pki.validate.target.clone() else {
-        return;
+        return Prep::Stop;
     };
     let PkiObject::Certificate(leaf) = &target.extracted.items[target.leaf].object else {
-        return;
+        return Prep::Stop;
     };
     let leaf = leaf.clone();
     let at_now = app.pki.validate.at_now;
@@ -324,15 +397,16 @@ pub fn run(app: &mut RustyApp) {
             }
             Err(e) => {
                 app.pki.validate.at_error = Some(e);
-                return;
+                return Prep::Stop;
             }
         }
     };
     let anchors = match build_anchors(app) {
         Ok(a) => a,
-        Err(e) => {
+        Err(Missing::Roots) => return Prep::NeedRoots,
+        Err(Missing::Message(e)) => {
             app.toast(e);
-            return;
+            return Prep::Stop;
         }
     };
     let purpose = Purpose::from_id(&app.settings.validate.purpose).unwrap_or(Purpose::TlsServer);
@@ -351,10 +425,9 @@ pub fn run(app: &mut RustyApp) {
         .filter(|l| Some(l.tab_uid) != target.tab_uid)
         .map(|l| l.cert)
         .collect();
-    let pools = [
+    let mut pools = vec![
         CertPool::new(target.name.clone(), own),
         CertPool::new("open documents", open_docs),
-        CertPool::new("fetched", app.pki.validate.fetched.certs.clone()),
     ];
     let mut crls: Vec<_> = target.extracted.crls().cloned().collect();
     for index in 0..app.tabs.len() {
@@ -362,28 +435,74 @@ pub fn run(app: &mut RustyApp) {
             crls.extend(extracted.crls().cloned());
         }
     }
-    crls.extend(app.pki.validate.fetched.crls.iter().cloned());
+    let mut ocsp = Vec::new();
+    if with_fetched {
+        pools.push(CertPool::new(
+            "fetched",
+            app.pki.validate.fetched.certs.clone(),
+        ));
+        crls.extend(app.pki.validate.fetched.crls.iter().cloned());
+        ocsp = app.pki.validate.fetched.ocsp.clone();
+    }
     let mut seen = HashSet::new();
     crls.retain(|c| seen.insert(c.fingerprint_sha256()));
-    let ocsp = app.pki.validate.fetched.ocsp.clone();
-    let validated_at = app.now();
+    Prep::Ready(Box::new(Prepared {
+        leaf,
+        anchors,
+        pools,
+        crls,
+        ocsp,
+        time,
+        purpose,
+        hostname,
+        validated_at: app.now(),
+        at_now,
+    }))
+}
 
+/// Validate the target with the screen's settings. Reading the OS trust store, if it is needed and
+/// not yet read, happens first, in the background.
+pub fn run(app: &mut RustyApp) {
+    begin(app);
+    match prepare(app, true) {
+        Prep::Stop => {}
+        Prep::NeedRoots => {
+            let provider = app.pki.roots.clone();
+            let ctx = app.ctx.clone();
+            app.pki.validate.pending =
+                Some(Pending::Roots(spawn(&app.pki.jobs, &ctx, move || {
+                    provider.load()
+                })));
+            poll(app);
+        }
+        Prep::Ready(p) => {
+            let ctx = app.ctx.clone();
+            app.pki.validate.pending =
+                Some(Pending::Validation(spawn(&app.pki.jobs, &ctx, move || {
+                    (validate(&p.input()), p.validated_at, p.at_now)
+                })));
+            poll(app);
+        }
+    }
+}
+
+/// Validate again, fetching missing issuers, CRLs and OCSP answers over the network. Only the user
+/// starts this (the "Fetch online…" button).
+pub fn fetch_online(app: &mut RustyApp) {
+    if app.pki.validate.pending.is_some() {
+        return;
+    }
+    begin(app);
+    let Prep::Ready(p) = prepare(app, false) else {
+        return;
+    };
+    let fetcher = app.pki.fetcher.clone();
+    let already = app.pki.validate.fetched.clone();
     let ctx = app.ctx.clone();
-    app.pki.validate.job = Some(super::spawn(&app.pki.jobs, &ctx, move || {
-        let input = ValidationInput {
-            target: leaf,
-            anchors: &anchors,
-            sources: pools.iter().map(|p| p as &dyn CertSource).collect(),
-            crls,
-            ocsp,
-            time,
-            purpose,
-            hostname,
-            revocation: RevocationMode::BestEffort,
-            policy: PolicyInput::default(),
-        };
-        (validate(&input), validated_at, at_now)
-    }));
+    app.pki.validate.pending = Some(Pending::Online(spawn(&app.pki.jobs, &ctx, move || {
+        let (result, fetched) = validate_online(&p.input(), fetcher.as_ref(), &already);
+        (result, fetched, p.validated_at, p.at_now)
+    })));
     poll(app);
 }
 
@@ -391,18 +510,56 @@ fn clear_result(st: &mut ValidateState) {
     st.result = None;
     st.validated_at = None;
     st.result_key = None;
-    st.job = None;
+    st.roots_error = None;
+    st.pending = None;
 }
 
-/// Take a finished validation, if there is one.
-fn poll(app: &mut RustyApp) {
-    let st = &mut app.pki.validate;
-    let Some(job) = st.job.as_mut() else { return };
-    if let Some((result, at, at_now)) = job.poll() {
-        st.result = Some(result);
-        st.validated_at = Some(at);
-        st.result_at_now = at_now;
-        st.job = None;
+/// Collect finished background work; called every frame.
+pub fn poll(app: &mut RustyApp) {
+    let Some(mut pending) = app.pki.validate.pending.take() else {
+        return;
+    };
+    // Work started for other inputs is of no use any more.
+    let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
+    if app.pki.validate.result_key.as_ref() != Some(&key) {
+        clear_result(&mut app.pki.validate);
+        return;
+    }
+    match &mut pending {
+        Pending::Roots(job) => match job.poll() {
+            None => app.pki.validate.pending = Some(pending),
+            Some(Ok(roots)) => {
+                app.pki.validate.os_roots = Some(Ok(Arc::new(roots)));
+                run(app);
+            }
+            Some(Err(text)) => {
+                let st = &mut app.pki.validate;
+                st.os_roots = Some(Err(text.clone()));
+                st.roots_error = Some(text);
+            }
+        },
+        Pending::Validation(job) => match job.poll() {
+            None => app.pki.validate.pending = Some(pending),
+            Some((result, at, at_now)) => {
+                let st = &mut app.pki.validate;
+                st.result = Some(result);
+                st.validated_at = Some(at);
+                st.result_at_now = at_now;
+            }
+        },
+        Pending::Online(job) => match job.poll() {
+            None => app.pki.validate.pending = Some(pending),
+            Some((result, fetched, at, at_now)) => {
+                let st = &mut app.pki.validate;
+                set_fetched(st, fetched);
+                st.result = Some(result);
+                st.validated_at = Some(at);
+                st.result_at_now = at_now;
+                // The result belongs to the new generation of fetched data.
+                let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
+                app.pki.validate.result_key = Some(key);
+            }
+        },
     }
 }
 
@@ -442,9 +599,15 @@ pub fn trust_root(app: &mut RustyApp, cert: Arc<Certificate>) {
 
 /// The status-bar text of the screen.
 pub fn status_text(app: &RustyApp) -> Option<String> {
-    let at = app.pki.validate.validated_at?;
+    let st = &app.pki.validate;
+    let at = st.validated_at?;
+    let network = match st.fetched.requests() {
+        0 => "no network used".to_string(),
+        1 => "1 network request".to_string(),
+        n => format!("{n} network requests"),
+    };
     Some(format!(
-        "Validated at {} UTC · no network used",
+        "Validated at {} UTC · {network}",
         at.format("%Y-%m-%d %H:%M")
     ))
 }
@@ -456,6 +619,7 @@ enum Action {
     ChooseAnchorFile,
     TrustRoot(Arc<Certificate>),
     Export,
+    FetchOnline,
 }
 
 fn semibold(text: impl Into<String>, size: f32) -> RichText {
@@ -463,7 +627,6 @@ fn semibold(text: impl Into<String>, size: f32) -> RichText {
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustyApp) {
-    poll(app);
     let mut st = std::mem::take(&mut app.pki.validate);
     let mut prefs = app.settings.validate.clone();
     let mut actions: Vec<Action> = Vec::new();
@@ -471,18 +634,23 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
         top_bar(ui, &mut st, &mut prefs, &mut actions);
     });
     // A result belongs to the inputs it was made from; once one changes, it is gone (not dimmed).
-    if (st.result.is_some() || st.job.is_some())
+    if (st.result.is_some() || st.pending.is_some())
         && st.result_key.as_ref() != Some(&inputs_key(&st, &prefs, &app.tabs))
     {
         clear_result(&mut st);
     }
     egui::CentralPanel::default().show(ui, |ui| match (&st.target, &st.result) {
-        (Some(target), _) if st.job.is_some() => {
+        (Some(target), _) if st.pending.is_some() => {
             ui.add_space(12.0);
             ui.label(semibold(shown(&target.name), 18.0));
+            let text = match &st.pending {
+                Some(Pending::Roots(_)) => "Loading the OS trust store…",
+                Some(Pending::Online(_)) => "Fetching from the network…",
+                _ => "Validating…",
+            };
             ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Validating…");
+                ui.add(Image::new(icons::status("pending")).fit_to_exact_size(vec2(18.0, 18.0)));
+                ui.label(text);
             });
         }
         (None, _) => ready_state(ui, app, &mut actions),
@@ -494,12 +662,20 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
                 target_buttons(ui, app, "Change…", &mut actions);
             });
             ui.add_space(8.0);
-            ui.label("Press Validate to check it.");
+            match &st.roots_error {
+                Some(text) => {
+                    ui.label(RichText::new(text).color(Palette::PATINA.crimson));
+                }
+                None => {
+                    ui.label("Press Validate to check it.");
+                }
+            }
         }
         (Some(target), Some(result)) => {
             result_view(
                 ui,
                 result,
+                &st.fetched,
                 &shown(&target.name),
                 st.result_at_now,
                 &mut actions,
@@ -549,6 +725,7 @@ fn apply(app: &mut RustyApp, action: Action) {
         }
         Action::TrustRoot(cert) => trust_root(app, cert),
         Action::Export => export_dialog(app),
+        Action::FetchOnline => fetch_online(app),
     }
 }
 
@@ -559,6 +736,18 @@ fn top_bar(
     actions: &mut Vec<Action>,
 ) {
     ui.add_space(6.0);
+    // While work runs in the background no setting can change under it.
+    let idle = st.pending.is_none();
+    ui.add_enabled_ui(idle, |ui| top_bar_row(ui, st, prefs, actions));
+    ui.add_space(6.0);
+}
+
+fn top_bar_row(
+    ui: &mut Ui,
+    st: &mut ValidateState,
+    prefs: &mut crate::state::ValidatePrefs,
+    actions: &mut Vec<Action>,
+) {
     ui.horizontal(|ui| {
         ui.set_min_height(44.0);
         let purpose = Purpose::from_id(&prefs.purpose).unwrap_or(Purpose::TlsServer);
@@ -643,7 +832,7 @@ fn top_bar(
             } else {
                 NO_ANCHOR_FILE
             };
-            let enabled = st.target.is_some() && !needs_file && st.job.is_none();
+            let enabled = st.target.is_some() && !needs_file && st.pending.is_none();
             let button = primary_button("nav-validate", "Validate");
             if ui
                 .add_enabled(enabled, button)
@@ -654,7 +843,6 @@ fn top_bar(
             }
         });
     });
-    ui.add_space(6.0);
 }
 
 /// A combo box named by the label before it.
@@ -716,13 +904,14 @@ fn border_color(badge: CertBadge) -> Option<egui::Color32> {
 fn result_view(
     ui: &mut Ui,
     result: &ValidationResult,
+    fetched: &Fetched,
     target_name: &str,
     at_now: bool,
     actions: &mut Vec<Action>,
 ) {
     ui.add_space(8.0);
     ui.columns(2, |cols| {
-        chain_column(&mut cols[0], result, target_name, actions);
+        chain_column(&mut cols[0], result, fetched, target_name, actions);
         checks_column(&mut cols[1], result, at_now);
     });
 }
@@ -730,6 +919,7 @@ fn result_view(
 fn chain_column(
     ui: &mut Ui,
     result: &ValidationResult,
+    fetched: &Fetched,
     target_name: &str,
     actions: &mut Vec<Action>,
 ) {
@@ -765,6 +955,7 @@ fn chain_column(
             }
             ui.add_space(12.0);
             verdict_block(ui, result, actions);
+            network_log(ui, fetched);
         });
 }
 
@@ -838,10 +1029,48 @@ fn verdict_block(ui: &mut Ui, result: &ValidationResult, actions: &mut Vec<Actio
         ui.vertical(|ui| {
             ui.label(semibold(result.heading(), 22.0).color(color));
             ui.add(Label::new(result.body()).wrap());
-            if ui.add(icon_button(ui, "export", "Export report")).clicked() {
-                actions.push(Action::Export);
-            }
+            ui.horizontal(|ui| {
+                if ui.add(icon_button(ui, "export", "Export report")).clicked() {
+                    actions.push(Action::Export);
+                }
+                if could_use_the_network(result)
+                    && ui
+                        .add(icon_button(ui, "fetch-online", "Fetch online…"))
+                        .clicked()
+                {
+                    actions.push(Action::FetchOnline);
+                }
+            });
         });
+    });
+}
+
+/// Whether fetching could add something: an issuer is missing or revocation wasn't checked.
+fn could_use_the_network(result: &ValidationResult) -> bool {
+    result.certs.iter().any(|r| {
+        r.link == Some(LinkStatus::IssuerNotFound)
+            || r.checks
+                .iter()
+                .any(|c| c.kind == CheckKind::Revocation && c.status == Status::NotChecked)
+    })
+}
+
+/// What was fetched, entry by entry. The URLs and messages come escaped from pki-core.
+fn network_log(ui: &mut Ui, fetched: &Fetched) {
+    if fetched.log.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new("Network log").show(ui, |ui| {
+        for entry in &fetched.log {
+            ui.add(Label::new(RichText::new(&entry.url).monospace()).wrap());
+            let text = match &entry.outcome {
+                Ok(text) => RichText::new(text).color(ui.visuals().weak_text_color()),
+                Err(text) => RichText::new(text).color(Palette::PATINA.crimson),
+            };
+            ui.add(Label::new(text).wrap());
+            ui.add_space(4.0);
+        }
     });
 }
 
@@ -1020,7 +1249,7 @@ mod tests {
             clear_result(&mut app.pki.validate);
             app.pki.validate.result_key = Some(key);
             let ctx = app.ctx.clone();
-            app.pki.validate.job = Some(super::super::spawn(
+            app.pki.validate.pending = Some(Pending::Validation(super::super::spawn(
                 &super::super::JobRunner::Threaded,
                 &ctx,
                 || -> Finished {
@@ -1028,7 +1257,7 @@ mod tests {
                         std::thread::park();
                     }
                 },
-            ));
+            )));
         }
         // The spinner repaints forever, so the harness is stepped, not run to rest.
         h.run_steps(3);
@@ -1113,6 +1342,16 @@ mod tests {
         h.run();
         assert!(h.state().pki.validate.result.is_some());
         h.state_mut().tabs[0].doc_changed();
+        h.run();
+        assert!(h.state().pki.validate.result.is_none());
+    }
+
+    #[test]
+    fn a_replaced_fetch_clears_the_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = valid_harness(dir.path());
+        // Same sizes as before (nothing fetched), but a new fetch result: it still clears the verdict.
+        set_fetched(&mut h.state_mut().pki.validate, Fetched::default());
         h.run();
         assert!(h.state().pki.validate.result.is_none());
     }

@@ -184,3 +184,25 @@ pub fn status_text(app: &mut RustyApp) -> Option<String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threaded_job_delivers() {
+        let ctx = egui::Context::default();
+        let mut job = spawn(&JobRunner::Threaded, &ctx, || 42);
+        let start = std::time::Instant::now();
+        let got = loop {
+            if let Some(v) = job.poll() {
+                break Some(v);
+            }
+            if start.elapsed() > std::time::Duration::from_secs(2) {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(got, Some(42));
+    }
+}

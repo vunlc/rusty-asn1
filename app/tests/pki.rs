@@ -469,3 +469,161 @@ fn no_certificates_to_validate_is_an_error() {
             .unwrap_err();
     assert_eq!(err, "\"req.csr\" has no certificates to validate.");
 }
+
+// ---- Task 18: OS roots in the background, "Fetch online…" ----
+
+use pki_core::fetch::{MapFetcher, OfflineFetcher};
+
+fn validate_screen(h: &mut egui_kittest::Harness<'static, RustyApp>) {
+    h.state_mut().screen = Screen::Validate;
+    h.run();
+}
+
+#[test]
+fn os_roots_used_as_anchors() {
+    let mut h = harness();
+    let root = root_of(&fixture("bundle.pem"));
+    {
+        let app = h.state_mut();
+        app.pki.roots = Arc::new(FixedRoots(vec![root]));
+        app.settings.validate.trust = TrustPref::OsRoots;
+        app.settings.validate.purpose = "tls-server".into();
+        app.clock = Some(t("2026-06-01"));
+        validate_view::set_target_from_bytes(app, "bundle.pem".into(), &fixture("bundle.pem"))
+            .unwrap();
+    }
+    validate_screen(&mut h);
+    click_validate(&mut h);
+    assert!(has(&h, "Valid"));
+    assert!(has(&h, "Trust anchor (OS trust store)"));
+}
+
+#[test]
+fn os_roots_failure_shows_the_text_and_validates_nothing() {
+    struct Broken;
+    impl pki_core::trust::RootsProvider for Broken {
+        fn load(&self) -> Result<Vec<Arc<pki_core::cert::Certificate>>, String> {
+            Err("The trust store is locked.".into())
+        }
+    }
+    let mut h = harness();
+    {
+        let app = h.state_mut();
+        app.pki.roots = Arc::new(Broken);
+        app.settings.validate.trust = TrustPref::OsRoots;
+        app.clock = Some(t("2026-06-01"));
+        validate_view::set_target_from_bytes(app, "bundle.pem".into(), &fixture("bundle.pem"))
+            .unwrap();
+    }
+    validate_screen(&mut h);
+    click_validate(&mut h);
+    assert!(has(&h, "The trust store is locked."));
+    assert!(h.state().pki.validate.result.is_none());
+    assert!(!has(&h, "Valid"));
+}
+
+fn der_of(file: &str) -> Vec<u8> {
+    pki_core::source::extract_input(&fixture(file))
+        .unwrap()
+        .certificates()
+        .next()
+        .unwrap()
+        .der
+        .clone()
+}
+
+fn online_harness(
+    fetcher: Arc<dyn pki_core::fetch::Fetcher>,
+) -> egui_kittest::Harness<'static, RustyApp> {
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap().keep();
+    let anchor = dir.join("root.pem");
+    std::fs::write(&anchor, fixture("root.pem")).unwrap();
+    {
+        let app = h.state_mut();
+        app.pki.fetcher = fetcher;
+        app.settings.validate.trust = TrustPref::AnchorFile;
+        app.settings.validate.anchor_file = Some(anchor);
+        app.settings.validate.purpose = "tls-server".into();
+        app.clock = Some(t("2040-01-01"));
+        validate_view::set_target_from_bytes(app, "leaf.pem".into(), &fixture("leaf.pem")).unwrap();
+    }
+    validate_screen(&mut h);
+    click_validate(&mut h);
+    h
+}
+
+#[test]
+fn fetch_online_finds_missing_issuer() {
+    let mut get = std::collections::HashMap::new();
+    get.insert(
+        "http://ca.example.test/int.cer".to_string(),
+        der_of("int.pem"),
+    );
+    let mut post = std::collections::HashMap::new();
+    post.insert(
+        "http://ocsp.example.test".to_string(),
+        fixture("ocsp-good.der"),
+    );
+    let fetcher = Arc::new(MapFetcher {
+        get,
+        post,
+        ..Default::default()
+    });
+    let mut h = online_harness(fetcher);
+    assert!(
+        h.query_all_by_label_contains("No issuer certificate was found")
+            .next()
+            .is_some()
+    );
+    assert!(!has(&h, "Valid"));
+    // Nothing is fetched until the button is pressed, and the status bar says so.
+    assert!(
+        h.query_all_by_label_contains("no network used")
+            .next()
+            .is_some()
+    );
+    h.get_by_label("Fetch online…").click();
+    h.run();
+    assert!(has(&h, "Valid"));
+    assert!(has(
+        &h,
+        "Not revoked according to the OCSP responder at http://ocsp.example.test."
+    ));
+    let n = h.state().pki.validate.fetched.requests();
+    assert!(n >= 2, "{n}");
+    assert!(
+        h.query_all_by_label_contains(&format!("· {n} network requests"))
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label_contains("no network used")
+            .next()
+            .is_none()
+    );
+    assert!(has(&h, "Network log"));
+}
+
+#[test]
+fn offline_fetcher_reports_errors() {
+    let mut h = online_harness(Arc::new(OfflineFetcher));
+    h.get_by_label("Fetch online…").click();
+    h.run();
+    assert!(!has(&h, "Valid"));
+    assert!(has(&h, "Validation failed"));
+    assert_eq!(h.state().pki.validate.fetched.requests(), 0);
+    // The log is a collapsing section: open it.
+    h.get_by_label("Network log").click();
+    h.run();
+    assert!(
+        h.query_all_by_label_contains("Couldn't connect: network access is turned off.")
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label_contains("no network used")
+            .next()
+            .is_some()
+    );
+}

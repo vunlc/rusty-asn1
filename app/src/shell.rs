@@ -14,6 +14,7 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
     open::handle_dropped(app, ui.ctx());
     crate::commands::handle_shortcuts(app, ui.ctx());
     crate::tools::sync_input(app);
+    crate::pki::validate_view::poll(app);
     sidebar(app, ui);
     egui::Panel::bottom("status_bar").show(ui, |ui| status_bar(app, ui));
     if app.screen == Screen::Workbench {
