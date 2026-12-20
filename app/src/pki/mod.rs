@@ -177,6 +177,9 @@ pub fn handle_action(app: &mut RustyApp, tab_uid: u64, action: detail::DetailAct
 }
 
 /// The status-bar text on the Certificates and Validate screens; the screens fill it in.
-pub fn status_text(_app: &mut RustyApp) -> Option<String> {
-    None
+pub fn status_text(app: &mut RustyApp) -> Option<String> {
+    match app.screen {
+        crate::app::Screen::Certificates => Some(cert_list::status_text(app)),
+        _ => None,
+    }
 }

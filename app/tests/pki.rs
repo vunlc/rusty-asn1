@@ -237,3 +237,72 @@ fn click_segment(h: &mut egui_kittest::Harness<'static, RustyApp>, label: &str) 
         .click();
     h.run();
 }
+
+// ---- Task 16: Certificates screen ----
+
+#[test]
+fn certificates_screen_lists_open_certs() {
+    let mut h = harness();
+    h.state_mut().clock = Some(t("2026-06-01"));
+    h.state_mut()
+        .open_bytes("bundle.pem".into(), fixture("bundle.pem"), None);
+    h.state_mut()
+        .open_bytes("X509.cer".into(), sample("X509.cer"), None);
+    h.run();
+    click_sidebar(&mut h, "Certificates");
+    if h.ctx.global_style().visuals.dark_mode {
+        h.get_by_label("Light mode").click();
+        h.run();
+    }
+    h.get_by_label("4 certificates in 2 open files");
+    assert!(has(&h, "Rusty Test Root CA"));
+    h.get_by_label("100");
+    h.query_all_by_label("api.example.test")
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+    assert!(has(&h, "Open in ASN.1 workbench"));
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+    h.snapshot("certificates_screen");
+}
+
+#[test]
+fn filter_narrows_list() {
+    let mut h = harness();
+    h.state_mut().clock = Some(t("2026-06-01"));
+    h.state_mut()
+        .open_bytes("bundle.pem".into(), fixture("bundle.pem"), None);
+    h.run();
+    click_sidebar(&mut h, "Certificates");
+    let filter = h.get_by_role(egui::accesskit::Role::TextInput);
+    filter.click();
+    h.run();
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("issuing");
+    h.run();
+    assert!(has(&h, "Rusty Test Issuing CA"));
+    // The filter also matches issuers, so the leaf issued by the Issuing CA stays; the root does not.
+    assert!(h.query_by_label("Rusty Test Root CA").is_none());
+}
+
+#[test]
+fn certificates_empty_state() {
+    let mut h = harness();
+    click_sidebar(&mut h, "Certificates");
+    h.get_by_label("No certificates open");
+}
+
+fn has(h: &egui_kittest::Harness<'static, RustyApp>, label: &str) -> bool {
+    h.query_all_by_label(label).next().is_some()
+}
+
+/// The sidebar item (the first button with that label; a document segment of the same name comes later).
+fn click_sidebar(h: &mut egui_kittest::Harness<'static, RustyApp>, label: &str) {
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, label)
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+}
