@@ -133,11 +133,15 @@ pub fn delete_file(root: &Path, rel: &Path) -> Result<(), WorkspaceError> {
     if !inside {
         return Err(WorkspaceError::Refused(format!(
             "{} isn't a file in a workspace folder.",
-            rel.display()
+            crate::escape_text(&rel.to_string_lossy())
         )));
     }
-    fs::remove_file(root.join(rel))
-        .map_err(|e| WorkspaceError::Io(format!("{} couldn't be deleted: {e}.", rel.display())))
+    fs::remove_file(root.join(rel)).map_err(|e| {
+        WorkspaceError::Io(format!(
+            "{} couldn't be deleted: {e}.",
+            crate::escape_text(&rel.to_string_lossy())
+        ))
+    })
 }
 
 /// Replaces `workspace.json`: a new temporary file, written and synced, is
@@ -202,6 +206,28 @@ mod tests {
     use super::*;
     use crate::workspace::Workspace;
     use std::fs;
+
+    /// File names in messages are escaped exactly once.
+    #[test]
+    fn messages_escape_file_names_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        Workspace::open(root).unwrap();
+        let outside = delete_file(root, Path::new("x\\\u{202e}y"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            outside,
+            r"x\\\E2\80\AEy isn't a file in a workspace folder."
+        );
+        let missing = delete_file(root, Path::new("certs/x\\\u{202e}y"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.starts_with(r"certs/x\\\E2\80\AEy couldn't be deleted: "),
+            "{missing}"
+        );
+    }
 
     #[test]
     fn new_files_never_overwrite() {

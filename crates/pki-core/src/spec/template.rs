@@ -234,7 +234,16 @@ impl Template {
             ));
         }
         let t: Template = serde_json::from_slice(bytes)
-            .map_err(|e| SpecError::new(FIELD, format!("This template can't be read: {e}.")))?;
+            // serde quotes unknown names from the file as they are.
+            .map_err(|e| {
+                SpecError::new(
+                    FIELD,
+                    format!(
+                        "This template can't be read: {}.",
+                        crate::escape_text(&e.to_string())
+                    ),
+                )
+            })?;
         if t.format != TEMPLATE_FORMAT {
             return Err(SpecError::new(FIELD, "This isn't a Rusty ASN.1 template."));
         }
@@ -253,6 +262,18 @@ impl Template {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    /// The parser's quote of the file is escaped exactly once.
+    #[test]
+    fn read_errors_escape_file_text_once() {
+        let json = "{\"format\": \"rusty-asn1-template/1\", \"name\": \"t\", \
+                    \"validity\": {\"unit\": \"x\\\\\u{202e}y\"}}";
+        let e = Template::from_json(json.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(r"unknown variant `x\\\E2\80\AEy`"), "{e}");
+        assert!(!e.contains('\u{202e}'), "{e}");
+    }
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()

@@ -239,7 +239,8 @@ fn extension_list(list: &[ObjectIdentifier]) -> String {
                     .unwrap_or_default()
             }
             Some(name) => name.to_string(),
-            None => oid.to_string(),
+            // Read from the request.
+            None => escape_text(&oid.to_string()),
         })
         .collect();
     match names.as_slice() {
@@ -1012,7 +1013,10 @@ impl Workspace {
         Ok(())
     }
 
-    /// A display name for messages, escaped.
+    /// A workspace item's name for a message, escaped once. Names read back
+    /// from the workspace (`workspace.json`, which also holds imported
+    /// friendlyNames, or defaults taken from the files) count as file text;
+    /// a name typed for the operation at hand is used as typed instead.
     fn shown(&self, id: &ItemId) -> String {
         escape_text(&self.display_name(id))
     }
@@ -1830,6 +1834,61 @@ mod tests {
         );
     }
 
+    /// Names read from files are escaped exactly once in messages; a name
+    /// typed for this operation is shown as typed.
+    #[test]
+    fn messages_escape_file_text_once() {
+        let mut p = pki();
+        let hostile = "x\\\u{202e}y";
+        let mut input = issue_input(
+            r"typed\name",
+            IssueSubjectKey::Key(p.leaf_key),
+            hostile,
+            "TLS client",
+            None,
+        );
+        input.serial = Some(vec![0x42]);
+        input.from = IssueSubjectKey::Key(p.root_key);
+        let id = p.ws.issue(&input, t()).unwrap();
+        assert_eq!(
+            refusal(p.ws.issue(&input, t())),
+            r"typed\name already issued serial 42. Choose another serial number."
+        );
+        // Re-imported without a name, it is named by its hostile CN.
+        let cert = p.cert(&id);
+        p.ws.delete(&id).unwrap();
+        let imported = Imported {
+            certs: vec![(cert, None)],
+            ..Imported::default()
+        };
+        p.ws.import(imported, t()).unwrap();
+        assert_eq!(p.ws.display_name(&id), hostile);
+        assert_eq!(
+            refusal(p.ws.export(&id, ExportFormat::KeyPem, None)),
+            "This item can't be exported as Private key (PKCS#8 PEM)."
+        );
+        let leaf =
+            p.ws.issue(
+                &issue_input(
+                    "leaf",
+                    IssueSubjectKey::Key(p.leaf_key),
+                    "leaf",
+                    "TLS client",
+                    Some(id),
+                ),
+                t(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            leaf.to_string(),
+            r"x\\\E2\80\AEy isn't a CA certificate, so it can't sign certificates."
+        );
+        assert_eq!(
+            refusal(p.ws.revoke(&id, RevocationReason::Superseded, t())),
+            r"The CA that issued x\\\E2\80\AEy isn't in this workspace."
+        );
+    }
+
     #[test]
     fn renewing_a_key_rollover_link_needs_its_issuer() {
         let mut p = pki();
@@ -1901,7 +1960,11 @@ mod tests {
         assert_eq!(ws.keys.len(), 1);
         assert_eq!(ws.display_name(&ws.keys[0].id), "kept");
         // Anything else is removed again: nothing is left half done.
-        assert!(cert.unwrap().is_err());
+        let cert = cert.unwrap().unwrap_err().to_string();
+        assert!(
+            cert.starts_with("workspace.json couldn't be saved: "),
+            "{cert}"
+        );
         assert_eq!(files_in(root, "certs"), 0);
         assert!(ws.certs.is_empty());
     }

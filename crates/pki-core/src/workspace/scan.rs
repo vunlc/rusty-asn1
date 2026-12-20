@@ -195,7 +195,8 @@ impl Workspace {
             for name in names {
                 let rel = Path::new(sub).join(&name);
                 let path = self.root.join(&rel);
-                let shown = format!("{sub}/{}", name.to_string_lossy());
+                // File names are file text: escaped for notices.
+                let shown = format!("{sub}/{}", crate::escape_text(&name.to_string_lossy()));
                 // Follows symlinks: a link counts as the file it points to.
                 let stat = match fs::metadata(&path) {
                     Ok(stat) if stat.is_file() => stat,

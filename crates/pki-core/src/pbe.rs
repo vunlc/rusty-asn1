@@ -63,7 +63,8 @@ fn cant_read(oid: &ObjectIdentifier) -> KeyError {
         .find(|(known, _)| known == oid)
         .map_or_else(|| oid.to_string(), |(_, name)| (*name).to_string());
     KeyError::Unsupported(format!(
-        "This file is encrypted with {name}, which Rusty ASN.1 can't read."
+        "This file is encrypted with {}, which Rusty ASN.1 can't read.",
+        crate::escape_text(&name)
     ))
 }
 
@@ -479,8 +480,10 @@ pub fn decrypt_dek_info(
         "AES-256-CBC" => (32, 16),
         "DES-EDE3-CBC" => (24, 8),
         _ => {
+            // The cipher name is file text.
             return Err(KeyError::Unsupported(format!(
-                "This key is encrypted with {cipher}, which Rusty ASN.1 can't read."
+                "This key is encrypted with {}, which Rusty ASN.1 can't read.",
+                crate::escape_text(cipher)
             )));
         }
     };
@@ -503,6 +506,21 @@ mod tests {
     use crate::der_write;
     use const_oid::ObjectIdentifier;
     use std::time::{Duration, Instant};
+
+    /// Text from a file reaches a message escaped exactly once.
+    #[test]
+    fn messages_escape_file_text_once() {
+        let e = decrypt_dek_info(
+            "x\\\u{202e}y,00112233445566778899AABBCCDDEEFF",
+            "pw",
+            &[0; 16],
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            r"This key is encrypted with x\\\E2\80\AEy, which Rusty ASN.1 can't read."
+        );
+    }
 
     const SALT: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 

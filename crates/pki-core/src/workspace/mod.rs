@@ -210,7 +210,7 @@ impl Workspace {
         fs::create_dir_all(root).map_err(|e| {
             WorkspaceError::Io(format!(
                 "The folder {} couldn't be created: {e}.",
-                root.display()
+                crate::escape_text(&root.to_string_lossy())
             ))
         })?;
         // Read before anything is created, so a bad file changes nothing.
@@ -525,6 +525,28 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
     use std::fs;
+
+    /// File names in notices and errors are escaped exactly once.
+    #[cfg(unix)]
+    #[test]
+    fn notices_escape_file_names_once() {
+        let (dir, mut ws) = new_ws();
+        put(dir.path(), "certs/x\\\u{202e}y\n.pem", b"garbage");
+        assert_eq!(
+            ws.rescan(),
+            vec![
+                r"certs/x\\\E2\80\AEy\0A.pem: nothing Rusty ASN.1 can read was found.".to_string()
+            ]
+        );
+        let file = dir.path().join("f\\\u{202e}");
+        fs::write(&file, b"").unwrap();
+        let e = Workspace::open(&file.join("sub"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains(r"f\\\E2\80\AE/sub couldn't be created: "), "{e}");
+        assert!(!e.contains('\u{202e}'), "{e}");
+    }
 
     const PW: &str = "rusty-test";
 

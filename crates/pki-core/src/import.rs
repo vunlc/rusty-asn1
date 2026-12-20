@@ -15,6 +15,7 @@ use crate::cert::Certificate;
 use crate::crl::Crl;
 use crate::csr::Csr;
 use crate::der_util::DerReader;
+use crate::escape_text;
 use crate::pem::{self, PemBlock};
 use crate::pkcs12;
 use crate::privkey::{KeyError, KeyFormat, NOT_A_KEY, ParsedKey, PrivateKey};
@@ -148,7 +149,9 @@ pub(crate) fn classify(raw: &[u8]) -> Result<Classified, KeyError> {
                     classify_block(block, &mut out);
                 }
             }
-            Err(e) => out.problems.push(e.to_string()),
+            // M2's parse errors are raw (its UI escapes them); notices and
+            // problems from here are display-ready.
+            Err(e) => out.problems.push(escape_text(&e.to_string())),
         }
         return Ok(out);
     }
@@ -226,7 +229,8 @@ fn classify_der(bytes: &[u8], out: &mut Classified) {
             .into_iter()
             .map(|item| Found::Object(item.object)),
     );
-    out.problems.extend(extracted.problems);
+    out.problems
+        .extend(extracted.problems.iter().map(|p| escape_text(p)));
     // A key that was recognised but can't be read is worth saying so.
     if found_nothing && key_error != KeyError::Unreadable(NOT_A_KEY.into()) {
         out.problems.push(key_error.to_string());
@@ -237,6 +241,18 @@ fn classify_der(bytes: &[u8], out: &mut Classified) {
 mod tests {
     use super::*;
     use crate::test_util::{indefinite_pfx, raw_fixture};
+
+    /// Problems quoting file text are escaped exactly once.
+    #[test]
+    fn problems_escape_file_text_once() {
+        let raw = "-----BEGIN x\\\u{202e}y-----\nAAAA\n";
+        let e = import_bytes(raw.as_bytes(), None).unwrap_err().to_string();
+        assert!(
+            e.contains(r"the x\\\E2\80\AEy block has no END line"),
+            "{e}"
+        );
+        assert!(!e.contains('\u{202e}'), "{e}");
+    }
 
     const PW: &str = "rusty-test";
 

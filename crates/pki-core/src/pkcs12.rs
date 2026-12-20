@@ -68,8 +68,10 @@ fn damaged(detail: &str) -> KeyError {
     KeyError::Unsupported(format!("This PKCS#12 file can't be read: {detail}."))
 }
 
+/// The parser's detail is raw (M2 escapes it where it is shown); here it
+/// becomes part of a display-ready message.
 fn parse_err(e: crate::ParseError) -> KeyError {
-    damaged(&e.detail)
+    damaged(&crate::escape_text(&e.detail))
 }
 
 /// Most key-derivation work one file may ask for in all, summed over its
@@ -339,7 +341,7 @@ fn read_mac<'a>(mac: &Tlv<'a>) -> Result<MacParams<'a>, KeyError> {
     let (hash, len) = mac_hash(algorithm.oid).ok_or_else(|| {
         KeyError::Unsupported(format!(
             "This PKCS#12 file's integrity check uses {}, which Rusty ASN.1 can't check.",
-            algorithm.oid
+            crate::escape_text(&algorithm.oid.to_string())
         ))
     })?;
     Ok(MacParams {
@@ -439,14 +441,14 @@ fn read_bag(bag: &Tlv, cx: &mut Context, depth: usize) -> Result<(), KeyError> {
         CERT_BAG => match typed_octets(&value)? {
             (X509_CERTIFICATE, der) => match Certificate::from_der(der) {
                 Ok(c) => out.certs.push((Arc::new(c), name)),
-                Err(e) => out.notices.push(e.to_string()),
+                Err(e) => out.notices.push(crate::escape_text(&e.to_string())),
             },
             _ => out.notices.push(OTHER_CERT.into()),
         },
         CRL_BAG => match typed_octets(&value)? {
             (X509_CRL, der) => match Crl::from_der(der) {
                 Ok(c) => out.crls.push(Arc::new(c)),
-                Err(e) => out.notices.push(e.to_string()),
+                Err(e) => out.notices.push(crate::escape_text(&e.to_string())),
             },
             _ => out.notices.push(OTHER_CRL.into()),
         },
@@ -669,6 +671,21 @@ mod tests {
     use crate::test_util::{fixture, indefinite_pfx, raw_fixture};
     use const_oid::ObjectIdentifier;
     use std::time::{Duration, Instant};
+
+    /// A parser's detail (raw, as M2 keeps it) is escaped exactly once in
+    /// the message it becomes part of. Nothing else in a PKCS#12 message
+    /// quotes file text except OIDs, which are digits and dots.
+    #[test]
+    fn messages_escape_file_text_once() {
+        let e = parse_err(crate::ParseError {
+            what: "certificate",
+            detail: "x\\\u{202e}y".into(),
+        });
+        assert_eq!(
+            e.to_string(),
+            r"This PKCS#12 file can't be read: x\\\E2\80\AEy."
+        );
+    }
 
     const PW: &str = "rusty-test";
     const NAME: &str = "Rusty Test Issuing CA";

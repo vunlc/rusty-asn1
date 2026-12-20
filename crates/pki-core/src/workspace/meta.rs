@@ -86,9 +86,11 @@ pub fn ca_id(cert: &Certificate) -> String {
 /// read is an error, and is left as it is.
 pub(super) fn load(root: &Path) -> Result<Option<Meta>, WorkspaceError> {
     let path = root.join(META_FILE);
+    // Parser errors may quote the file.
     let unreadable = |detail: String| {
         WorkspaceError::Refused(format!(
-            "{META_FILE} can't be read: {detail}. Fix or remove it, then open the workspace again."
+            "{META_FILE} can't be read: {}. Fix or remove it, then open the workspace again.",
+            crate::escape_text(&detail)
         ))
     };
     // A FIFO or device would block or never end.
@@ -120,6 +122,20 @@ mod tests {
     use crate::crl::RevocationReason;
     use crate::test_util::fixture;
     use chrono::TimeZone;
+
+    /// The parser's quote of the file is escaped exactly once.
+    #[test]
+    fn unreadable_meta_is_escaped_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(META_FILE),
+            "{\"version\": \"x\\\\\u{202e}y\"}",
+        )
+        .unwrap();
+        let e = load(dir.path()).unwrap_err().to_string();
+        // serde quotes it as `"x\\\u{202e}y"`; each backslash is doubled once.
+        assert!(e.contains(r#"string "x\\\\\\u{202e}y""#), "{e}");
+    }
 
     #[test]
     fn meta_round_trips_with_rfc_reason_names() {

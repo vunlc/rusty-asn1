@@ -412,7 +412,8 @@ impl PrivateKey {
     /// takes no hash, so it refuses `Some`.
     pub fn signature_algorithm(&self, hash: Option<SigHash>) -> Result<AlgorithmId, KeyError> {
         if !self.can_sign() {
-            return Err(KeyError::CantSign(self.family()));
+            // An unknown key's family is its OID, read from the file.
+            return Err(KeyError::CantSign(crate::escape_text(&self.family())));
         }
         if let PrivateKey::Ed25519(_) = self {
             if hash.is_some() {
@@ -690,8 +691,10 @@ fn has_encrypted_header(block: &PemBlock) -> bool {
 fn check_key_label(label: &str) -> Result<(), KeyError> {
     match label {
         "PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY" | "DSA PRIVATE KEY" => Ok(()),
+        // The label is file text.
         other => Err(KeyError::Unreadable(format!(
-            "a {other} block isn't a private key"
+            "a {} block isn't a private key",
+            crate::escape_text(other)
         ))),
     }
 }
@@ -840,6 +843,20 @@ mod tests {
     use crate::pem;
     use crate::sig::{self, SigOutcome};
     use crate::test_util::{fixture, fixture_path};
+
+    /// Text from a file reaches a message escaped exactly once.
+    #[test]
+    fn messages_escape_file_text_once() {
+        let block = pem::PemBlock {
+            label: "x\\\u{202e}y".into(),
+            headers: Vec::new(),
+            der: vec![0x30, 0x00],
+        };
+        assert_eq!(
+            PrivateKey::from_pem_block(&block).unwrap_err().to_string(),
+            r"This key can't be read: a x\\\E2\80\AEy block isn't a private key."
+        );
+    }
 
     fn raw(name: &str) -> Vec<u8> {
         std::fs::read(fixture_path(&format!("m3/{name}"))).unwrap()
