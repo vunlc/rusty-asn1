@@ -13,7 +13,7 @@ use pki_core::spec::subject::{SubjectInput, SubjectRow};
 use pki_core::spec::template::builtin_templates;
 use pki_core::store::{CertSource, TrustAnchors};
 use pki_core::validate::{
-    PolicyInput, Purpose, RevocationMode, ValidationInput, Verdict, validate,
+    PolicyInput, Purpose, RevocationMode, Status, ValidationInput, Verdict, validate,
 };
 use pki_core::workspace::{
     ExportFormat, IssueInput, IssueSubjectKey, ItemId, RequestInput, Workspace,
@@ -79,12 +79,30 @@ impl Tool<'_> {
     }
 
     /// Runs openssl; a non-zero exit is a problem.
-    fn accepts(&mut self, what: &str, args: &[&str]) {
+    /// Returns the output.
+    fn accepts(&mut self, what: &str, args: &[&str]) -> String {
         let (ok, text) = self.try_run(args);
         println!("{what}: ok={ok}");
         if !ok {
             self.problems
                 .push(format!("{what}: openssl {args:?} failed: {text}"));
+        }
+        text
+    }
+
+    /// A problem unless `text` has `count` certificates and contains each of `words`.
+    fn expect_output(&mut self, what: &str, text: &str, count: usize, words: &[&str]) {
+        let found = text.matches("BEGIN CERTIFICATE").count();
+        if found != count {
+            self.problems.push(format!(
+                "{what}: expected {count} certificates, openssl printed {found}: {text}"
+            ));
+        }
+        for w in words {
+            if !text.contains(w) {
+                self.problems
+                    .push(format!("{what}: output lacks {w:?}: {text}"));
+            }
         }
     }
 }
@@ -137,7 +155,7 @@ fn ours(ws: &Workspace, leaf: &ItemId) -> (Verdict, String) {
         .certs
         .iter()
         .flat_map(|r| &r.checks)
-        .filter(|c| c.status == pki_core::validate::Status::Fail)
+        .filter(|c| c.status == Status::Fail)
         .map(|c| format!("{:?}: {}", c.kind, c.explanation))
         .collect();
     (result.verdict, failed.join(" | "))
@@ -179,6 +197,10 @@ fn agrees_with_openssl_on_generated_artifacts() {
         ("k256", KeyAlgorithm::Secp256k1),
         ("ed25519", KeyAlgorithm::Ed25519),
     ];
+    let tls_server = builtin_templates()
+        .into_iter()
+        .find(|x| x.name == "TLS server")
+        .unwrap();
     let mut keys = vec![("ca", ca_key)];
     let mut leaves = Vec::new();
     let mut requests = Vec::new();
@@ -197,17 +219,13 @@ fn agrees_with_openssl_on_generated_artifacts() {
                 t(),
             )
             .unwrap();
-        let tpl = builtin_templates()
-            .into_iter()
-            .find(|x| x.name == "TLS server")
-            .unwrap();
         let csr = ws
             .create_request(
                 &RequestInput {
                     name: format!("{name}-csr"),
                     key,
                     subject: cn(HOST),
-                    extensions: tpl.extensions,
+                    extensions: tls_server.extensions.clone(),
                     hash: None,
                 },
                 t(),
@@ -309,13 +327,19 @@ fn agrees_with_openssl_on_generated_artifacts() {
                 "{file}: openssl ok={ok} but revoked={revoked}: {text}"
             ));
         }
+        // It must fail because it is revoked, not for another reason.
+        if revoked && !text.contains("certificate revoked") {
+            tool.problems
+                .push(format!("{file}: expected \"certificate revoked\": {text}"));
+        }
         if (verdict == Verdict::Valid) != ok {
             tool.problems.push(format!(
                 "{file}: disagreement, ours {verdict:?} ({why}) but openssl ok={ok}: {text}"
             ));
         }
-        if !revoked {
-            // Without the CRL options, as the plain TLS server check.
+        {
+            // Without the CRL options, as the plain TLS server check; the
+            // revoked leaf is fine here too.
             tool.accepts(
                 &format!("{file} (no CRL)"),
                 &[
@@ -340,22 +364,20 @@ fn agrees_with_openssl_on_generated_artifacts() {
             "crl", "-in", "crl.pem", "-CAfile", "ca.pem", "-verify", "-noout",
         ],
     );
-    tool.accepts(
-        "leaf.p12",
-        &["pkcs12", "-in", "leaf.p12", "-passin", "pass:pw", "-noout"],
-    );
-    tool.accepts(
-        "legacy.p12",
-        &[
-            "pkcs12",
-            "-in",
-            "legacy.p12",
-            "-passin",
-            "pass:pw",
-            "-noout",
-        ],
-    );
-    tool.accepts(
+    for file in ["leaf.p12", "legacy.p12"] {
+        let text = tool.accepts(
+            file,
+            &["pkcs12", "-in", file, "-passin", "pass:pw", "-noenc"],
+        );
+        // The key, the leaf and the CA.
+        tool.expect_output(
+            file,
+            &text,
+            2,
+            &["PRIVATE KEY", "good.example.test", "Test CA"],
+        );
+    }
+    let text = tool.accepts(
         "chain.p7b",
         &[
             "pkcs7",
@@ -364,9 +386,9 @@ fn agrees_with_openssl_on_generated_artifacts() {
             "-in",
             "chain.p7b",
             "-print_certs",
-            "-noout",
         ],
     );
+    tool.expect_output("chain.p7b", &text, 2, &["good.example.test", "Test CA"]);
     assert!(
         tool.problems.is_empty(),
         "openssl cross-check problems:\n{}",
