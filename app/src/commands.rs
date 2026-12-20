@@ -6,6 +6,7 @@ use crate::theme::ThemePref;
 use crate::workbench::actions::{self, NodeAction};
 use crate::workbench::tree_view::EXPAND_ALL_LIMIT;
 use crate::workbench::{TabView, input_panel, open};
+use crate::workspace::{self, new_item::NewItemMode};
 use egui::{Atom, Button, Image, Key, KeyboardShortcut, Modifiers, vec2};
 
 const PALETTE_WIDTH: f32 = 560.0;
@@ -45,7 +46,7 @@ const CMD_SHIFT: Modifiers = Modifiers {
     ..Modifiers::NONE
 };
 
-static COMMANDS: [Command; 26] = [
+static COMMANDS: [Command; 39] = [
     cmd("open", "Open file", "open", key(CMD, Key::O)),
     cmd("save", "Save", "save", key(CMD, Key::S)),
     cmd("save-as", "Save as", "save-as", key(CMD_SHIFT, Key::S)),
@@ -74,6 +75,24 @@ static COMMANDS: [Command; 26] = [
     cmd("certificates", "Certificates", "nav-certificates", None),
     cmd("validate", "Validate", "nav-validate", None),
     cmd("export-report", "Export validation report", "export", None),
+    cmd("keys", "Keys", "nav-keys", None),
+    cmd("requests", "Requests", "nav-requests", None),
+    cmd("crls", "CRLs", "nav-crls", None),
+    cmd("templates", "Templates", "nav-templates", None),
+    cmd("new-workspace", "New workspace", "plus", None),
+    cmd("open-workspace", "Open workspace", "open", None),
+    cmd("close-workspace", "Close workspace", "close", None),
+    cmd(
+        "import-into-workspace",
+        "Import into workspace",
+        "import",
+        None,
+    ),
+    cmd("new-key", "New key", "generate-key", None),
+    cmd("new-certificate", "New certificate", "new-file", None),
+    cmd("new-request", "New request", "nav-requests", None),
+    cmd("generate-crl", "Generate CRL", "nav-crls", None),
+    cmd("resign", "Re-sign with workspace key", "sign", None),
     // The window's own close request, so the quit prompt for unsaved private keys runs (lib.rs turns off
     // the macOS default menu, whose Quit would end the app without one).
     cmd("quit", "Quit", "close", key(CMD, Key::Q)),
@@ -172,6 +191,14 @@ pub fn enabled(app: &RustyApp, id: &str) -> bool {
         "redo" => doc.is_some_and(|d| d.can_redo()),
         "find" | "collapse-all" => doc.is_some(),
         "export-report" => crate::pki::validate_view::has_result(app),
+        "close-workspace"
+        | "import-into-workspace"
+        | "new-key"
+        | "new-certificate"
+        | "new-request"
+        | "generate-crl" => app.ws.open.is_some(),
+        // Task 15 refines it to a tab that holds one certificate, CRL or request.
+        "resign" => app.ws.open.is_some() && tab.is_some(),
         "expand-all" => doc.is_some_and(|d| d.tree().count() <= EXPAND_ALL_LIMIT),
         _ => all().iter().any(|c| c.id == id),
     }
@@ -236,6 +263,20 @@ pub fn run(app: &mut RustyApp, id: &str) {
         "certificates" => app.screen = Screen::Certificates,
         "validate" => app.screen = Screen::Validate,
         "export-report" => crate::pki::validate_view::export_dialog(app),
+        "keys" => app.screen = Screen::Keys,
+        "requests" => app.screen = Screen::Requests,
+        "crls" => app.screen = Screen::Crls,
+        "templates" => app.screen = Screen::Templates,
+        "new-workspace" => workspace::new_dialog(app),
+        "open-workspace" => workspace::open_dialog(app),
+        "close-workspace" => workspace::close(app),
+        "import-into-workspace" => workspace::transfer::import_dialog(app),
+        "new-key" => workspace::keys_view::open_new_key(app),
+        "new-certificate" => workspace::new_item::open(app, NewItemMode::Certificate),
+        "new-request" => workspace::new_item::open(app, NewItemMode::Request),
+        "generate-crl" => workspace::crls_view::open_generate(app),
+        // Task 15: the Re-sign with workspace key popup.
+        "resign" => {}
         "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         "minimise" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
         "hide" => app.hider.hide(),
@@ -463,6 +504,24 @@ mod tests {
     fn word_starts_rank_before_other_matches() {
         let r = filter("dump");
         assert_eq!(r[0].label, "Text dump");
+    }
+
+    #[test]
+    fn workspace_commands_sit_before_quit_and_need_a_workspace() {
+        let ids: Vec<_> = COMMANDS.iter().map(|c| c.id).collect();
+        let start = ids.iter().position(|&id| id == "keys").unwrap();
+        assert_eq!(ids[start - 1], "export-report");
+        assert_eq!(ids[start + 13], "quit");
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let app = RustyApp::new_for_test(&ctx, dir.path().to_path_buf());
+        for id in &ids[start..start + 13] {
+            let needs_workspace = !matches!(
+                *id,
+                "keys" | "requests" | "crls" | "templates" | "new-workspace" | "open-workspace"
+            );
+            assert_eq!(enabled(&app, id), !needs_workspace, "{id}");
+        }
     }
 
     #[test]

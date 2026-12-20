@@ -24,8 +24,41 @@ const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S UTC";
 /// What a click in a detail view asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailAction {
-    OpenInWorkbench { offset: usize },
-    Validate { item: usize },
+    OpenInWorkbench {
+        offset: usize,
+    },
+    Validate {
+        item: usize,
+    },
+    /// Import the tab's PKCS#12 file into the open workspace.
+    ImportIntoWorkspace,
+}
+
+/// What a detail view needs besides the item: the time, the OID names and the workspace context. Later
+/// tasks add fields here (the signature of `show_item` stays as it is); build one with `DetailCtx::new` and
+/// set the fields that apply.
+pub struct DetailCtx<'a> {
+    pub now: DateTime<Utc>,
+    pub oids: &'a OidRegistry,
+    /// The open workspace.
+    pub workspace: Option<&'a pki_core::workspace::Workspace>,
+    /// The workspace item shown, for its workspace extras (Task 13).
+    pub workspace_item: Option<pki_core::workspace::ItemId>,
+    /// A workspace key can re-sign the item (Task 15).
+    pub can_resign: bool,
+}
+
+impl<'a> DetailCtx<'a> {
+    /// No workspace context.
+    pub fn new(now: DateTime<Utc>, oids: &'a OidRegistry) -> Self {
+        DetailCtx {
+            now,
+            oids,
+            workspace: None,
+            workspace_item: None,
+            can_resign: false,
+        }
+    }
 }
 
 /// The status icon and sentence under a certificate's name. They describe the validity dates only,
@@ -383,13 +416,8 @@ fn action_buttons(ui: &mut Ui, offset: usize, validate: Option<usize>) -> Vec<De
 }
 
 /// Show one certificate, request or CRL. `index` is the item's position in its extraction.
-pub fn show_item(
-    ui: &mut Ui,
-    item: &Item,
-    index: usize,
-    now: DateTime<Utc>,
-    oids: &OidRegistry,
-) -> Vec<DetailAction> {
+pub fn show_item(ui: &mut Ui, item: &Item, index: usize, ctx: &DetailCtx) -> Vec<DetailAction> {
+    let (now, oids) = (ctx.now, ctx.oids);
     let mut actions = Vec::new();
     // Computed once per frame; a CRL or request is not copied to get its name.
     let name = item.object.display_name();
@@ -630,14 +658,27 @@ fn show_crl(
     actions
 }
 
-/// The body for a PKCS#12 file, which can't be read here.
-pub fn show_pkcs12(ui: &mut Ui) {
+/// The body for a PKCS#12 file, which can't be read here; with a workspace open it can be imported.
+pub fn show_pkcs12(ui: &mut Ui, ctx: &DetailCtx) -> Vec<DetailAction> {
     ui.add_space(8.0);
     header(ui, "pkcs12-bundle", "PKCS#12 file", None, None);
     ui.add_space(8.0);
     ui.label(
         "This file is password-protected. Its structure is shown in the workbench; its certificates can't be listed here.",
     );
+    ui.add_space(8.0);
+    let button = icon_button(ui, "import", "Import into workspace…");
+    let response = ui.add_enabled(ctx.workspace.is_some(), button);
+    let response = if ctx.workspace.is_none() {
+        response.on_disabled_hover_text("Open a workspace first, then import.")
+    } else {
+        response
+    };
+    if response.clicked() {
+        vec![DetailAction::ImportIntoWorkspace]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Show the workbench tab's node for the object at `offset`.

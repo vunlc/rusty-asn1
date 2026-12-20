@@ -240,13 +240,15 @@ fn create_temp(target: &Path, restrictive: bool) -> io::Result<(PathBuf, fs::Fil
 }
 
 /// Write `contents` to `path` through a temp file in the same directory, flushed to disk, then renamed over
-/// the target, so the target is never left half-written. An existing file keeps its permissions; a new file
-/// is owner-only on Unix when `private`, otherwise it gets the default permissions.
+/// the target, so the target is never left half-written. When `private` (the contents can hold a private
+/// key) the file is owner-only on Unix, even when it replaces a file others could read: the temp file is
+/// created 0600 and keeps that, so the key is never readable by others, not even for a moment. Otherwise an
+/// existing file keeps its permissions and a new file gets the default ones.
 pub fn write_file_atomic(path: &Path, contents: &[u8], private: bool) -> io::Result<()> {
     let target = resolve_target(path);
     let existing = fs::metadata(&target)
         .ok()
-        .filter(|m| m.is_file())
+        .filter(|m| m.is_file() && !private)
         .map(|m| m.permissions());
     let (tmp, mut file) = create_temp(&target, private || existing.is_some())?;
     let result = (|| {
@@ -398,11 +400,27 @@ mod tests {
         let p = d.path().join("x.der");
         std::fs::write(&p, b"x").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
-        write_file_atomic(&p, &GOOD, true).unwrap();
+        write_file_atomic(&p, &GOOD, false).unwrap();
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_contents_over_a_readable_file_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("key.pem");
+        std::fs::write(&p, b"x").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_file_atomic(&p, &GOOD, true).unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), GOOD);
     }
 
     #[cfg(unix)]

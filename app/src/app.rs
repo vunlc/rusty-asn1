@@ -29,7 +29,11 @@ pub struct Toast {
 pub enum Screen {
     Workbench,
     Tool(ToolKind),
+    Keys,
     Certificates,
+    Requests,
+    Crls,
+    Templates,
     Validate,
     Settings,
     About,
@@ -85,6 +89,8 @@ pub struct RustyApp {
     pub tools: crate::tools::ToolsState,
     /// Certificates, trust and validation.
     pub pki: crate::pki::PkiState,
+    /// The open workspace and what its screens remember.
+    pub ws: crate::workspace::WsState,
     /// The time validation and the certificate views use; `None` means now. Tests set it.
     pub clock: Option<chrono::DateTime<chrono::Utc>>,
     /// The open command palette.
@@ -205,6 +211,9 @@ impl RustyApp {
         for path in std::mem::take(&mut app.pending_files) {
             app.open_path(&path);
         }
+        if let Some(last) = app.settings.workspaces.last.clone().filter(|p| p.is_dir()) {
+            crate::workspace::open_at(&mut app, &last);
+        }
         app
     }
 
@@ -237,6 +246,7 @@ impl RustyApp {
                 std::sync::Arc::new(pki_core::fetch::OfflineFetcher),
                 crate::pki::JobRunner::Inline,
             ),
+            ws: Default::default(),
             clock: None,
             palette: None,
             ctx: ctx.clone(),
@@ -481,7 +491,10 @@ impl RustyApp {
 
     /// Whether a modal dialog is open; the document behind it then ignores the keyboard.
     pub fn modal_open(&self) -> bool {
-        self.close_prompt.is_some() || self.save_dialog.is_some() || self.palette.is_some()
+        self.close_prompt.is_some()
+            || self.save_dialog.is_some()
+            || self.palette.is_some()
+            || self.ws.transfer.modal_open()
     }
 
     /// Open decoded-or-not bytes as a new tab and activate it.

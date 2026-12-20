@@ -12,6 +12,7 @@ pub mod state;
 pub mod theme;
 pub mod tools;
 pub mod workbench;
+pub mod workspace;
 
 use std::path::PathBuf;
 
