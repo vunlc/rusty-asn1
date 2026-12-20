@@ -110,9 +110,10 @@ fn name_bucket(name: &pki_core::name::Name) -> String {
             .iter()
             .filter_map(|atv| atv.text())
             .map(|t| {
-                t.chars()
+                // Lowercase the whole string first: some non-ASCII letters (the Kelvin sign) fold to ASCII.
+                t.to_lowercase()
+                    .chars()
                     .filter(char::is_ascii_alphanumeric)
-                    .map(|c| c.to_ascii_lowercase())
                     .collect()
             })
             .collect();
@@ -775,6 +776,17 @@ mod tests {
             work <= 4 * certs.len(),
             "{work} comparisons for {} certificates",
             certs.len()
+        );
+    }
+
+    #[test]
+    fn names_that_differ_only_by_a_folded_letter_share_a_bucket() {
+        let sign = fake(1, "\u{212A}ey", "ROOT");
+        let plain = fake(2, "key", "ROOT");
+        assert!(sign.cert.subject.matches(&plain.cert.subject));
+        assert_eq!(
+            name_bucket(&sign.cert.subject),
+            name_bucket(&plain.cert.subject)
         );
     }
 }

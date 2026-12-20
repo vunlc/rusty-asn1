@@ -91,9 +91,17 @@ struct InputsKey {
     at_now: bool,
     at_text: String,
     session_anchors: usize,
+    /// Every open tab and the generation of its document: their CRLs and certificates are inputs too.
+    tabs: Vec<(u64, u64)>,
+    /// How much has been fetched (certificates, CRLs, OCSP answers, log entries).
+    fetched: (usize, usize, usize, usize),
 }
 
-fn inputs_key(st: &ValidateState, prefs: &crate::state::ValidatePrefs) -> InputsKey {
+fn inputs_key(
+    st: &ValidateState,
+    prefs: &crate::state::ValidatePrefs,
+    tabs: &[crate::workbench::DocTab],
+) -> InputsKey {
     InputsKey {
         target: st
             .target
@@ -106,6 +114,13 @@ fn inputs_key(st: &ValidateState, prefs: &crate::state::ValidatePrefs) -> Inputs
         at_now: st.at_now,
         at_text: st.at_text.trim().to_string(),
         session_anchors: st.session_anchors.len(),
+        tabs: tabs.iter().map(|t| (t.uid, t.doc_generation)).collect(),
+        fetched: (
+            st.fetched.certs.len(),
+            st.fetched.crls.len(),
+            st.fetched.ocsp.len(),
+            st.fetched.log.len(),
+        ),
     }
 }
 
@@ -163,7 +178,10 @@ pub fn set_target_from_bytes(app: &mut RustyApp, name: String, raw: &[u8]) -> Re
     let extracted = extract_input(raw).map_err(|e| e.to_string())?;
     let certs = certificates_of(&extracted);
     if certs.is_empty() {
-        return Err(format!("\"{name}\" has no certificates to validate."));
+        return Err(format!(
+            "\"{}\" has no certificates to validate.",
+            shown(&name)
+        ));
     }
     let only: Vec<Arc<Certificate>> = certs.iter().map(|(_, c)| c.clone()).collect();
     let leaf = certs[choose_leaf(&only)].0;
@@ -232,23 +250,16 @@ fn shown(name: &str) -> String {
 
 const NO_ANCHOR_FILE: &str = "Choose an anchor file first.";
 
-/// The anchors of the chosen anchor file, read once.
+/// The anchors of the chosen anchor file, read afresh each time: the file may have changed since.
 fn anchor_file_certs(app: &mut RustyApp) -> Result<Vec<Arc<Certificate>>, String> {
-    // A failed read is tried again each time: the user may have fixed the file.
-    if !matches!(app.pki.validate.anchor_certs, Some(Ok(_))) {
-        let loaded = match app.settings.validate.anchor_file.clone() {
-            None => Err(NO_ANCHOR_FILE.to_string()),
-            Some(path) => crate::app::read_capped(&path)
-                .map_err(|e| format!("Couldn't read {}: {e}.", shown(&file_name(&path))))
-                .and_then(|bytes| anchors_from_bytes(&bytes)),
-        };
-        app.pki.validate.anchor_certs = Some(loaded);
-    }
-    app.pki
-        .validate
-        .anchor_certs
-        .clone()
-        .unwrap_or_else(|| Err(NO_ANCHOR_FILE.to_string()))
+    let loaded = match app.settings.validate.anchor_file.clone() {
+        None => Err(NO_ANCHOR_FILE.to_string()),
+        Some(path) => crate::app::read_capped(&path)
+            .map_err(|e| format!("Couldn't read {}: {e}.", shown(&file_name(&path))))
+            .and_then(|bytes| anchors_from_bytes(&bytes)),
+    };
+    app.pki.validate.anchor_certs = Some(loaded.clone());
+    loaded
 }
 
 fn os_roots(app: &mut RustyApp) -> Result<Arc<Vec<Arc<Certificate>>>, String> {
@@ -289,14 +300,14 @@ fn build_anchors(app: &mut RustyApp) -> Result<TrustAnchors, String> {
 
 /// Validate the target with the screen's settings.
 pub fn run(app: &mut RustyApp) {
+    // Whatever happens next, the previous verdict is not on screen any more: a failed or running
+    // validation must never sit next to an old "Valid".
+    let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
+    clear_result(&mut app.pki.validate);
+    app.pki.validate.result_key = Some(key);
     let Some(target) = app.pki.validate.target.clone() else {
         return;
     };
-    // Whatever happens next, the previous verdict is not on screen any more: a failed or running
-    // validation must never sit next to an old "Valid".
-    let key = inputs_key(&app.pki.validate, &app.settings.validate);
-    clear_result(&mut app.pki.validate);
-    app.pki.validate.result_key = Some(key);
     let PkiObject::Certificate(leaf) = &target.extracted.items[target.leaf].object else {
         return;
     };
@@ -461,7 +472,7 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     });
     // A result belongs to the inputs it was made from; once one changes, it is gone (not dimmed).
     if (st.result.is_some() || st.job.is_some())
-        && st.result_key.as_ref() != Some(&inputs_key(&st, &prefs))
+        && st.result_key.as_ref() != Some(&inputs_key(&st, &prefs, &app.tabs))
     {
         clear_result(&mut st);
     }
@@ -1005,7 +1016,7 @@ mod tests {
             let app = h.state_mut();
             app.screen = crate::app::Screen::Validate;
             // A job that never finishes, started as `run` does: the old result goes first.
-            let key = inputs_key(&app.pki.validate, &app.settings.validate);
+            let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
             clear_result(&mut app.pki.validate);
             app.pki.validate.result_key = Some(key);
             let ctx = app.ctx.clone();
@@ -1048,5 +1059,76 @@ mod tests {
         h.run();
         assert!(h.state().pki.validate.result.is_none());
         assert!(h.query_all_by_label("Signature verified").next().is_none());
+    }
+
+    fn valid_harness(dir: &std::path::Path) -> egui_kittest::Harness<'static, RustyApp> {
+        let path = dir.to_path_buf();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(move |cc| validated_app(&cc.egui_ctx, &path));
+        h.state_mut().screen = crate::app::Screen::Validate;
+        h.run();
+        assert!(h.state().pki.validate.result.is_some());
+        h
+    }
+
+    #[test]
+    fn opening_a_crl_tab_drops_a_valid_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = valid_harness(dir.path());
+        h.state_mut()
+            .open_bytes("int.crl".into(), fixture_bytes("int.crl"), None);
+        h.state_mut().screen = crate::app::Screen::Validate;
+        h.run();
+        assert!(h.state().pki.validate.result.is_none());
+    }
+
+    #[test]
+    fn editing_another_tab_drops_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = valid_harness(dir.path());
+        h.state_mut()
+            .open_bytes("other.pem".into(), fixture_bytes("int.pem"), None);
+        h.state_mut().screen = crate::app::Screen::Validate;
+        h.run();
+        run(h.state_mut());
+        h.run();
+        assert!(h.state().pki.validate.result.is_some());
+        h.state_mut().tabs[0].doc_changed();
+        h.run();
+        assert!(h.state().pki.validate.result.is_none());
+    }
+
+    #[test]
+    fn a_target_from_a_tab_loses_its_result_when_the_tab_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = valid_harness(dir.path());
+        h.state_mut()
+            .open_bytes("bundle.pem".into(), fixture_bytes("bundle.pem"), None);
+        let uid = h.state().tabs[0].uid;
+        set_target_from_tab(h.state_mut(), uid, 0);
+        h.state_mut().screen = crate::app::Screen::Validate;
+        h.state_mut().pki.validate.hostname = "api.example.test".into();
+        run(h.state_mut());
+        h.run();
+        assert!(h.state().pki.validate.result.is_some());
+        h.state_mut().tabs[0].doc_changed();
+        h.run();
+        assert!(h.state().pki.validate.result.is_none());
+    }
+
+    #[test]
+    fn the_anchor_file_is_read_again_on_each_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = validated_app(&egui::Context::default(), dir.path());
+        // The file now holds a different root: the old anchor must not be remembered.
+        std::fs::write(
+            app.settings.validate.anchor_file.clone().unwrap(),
+            b"not a certificate",
+        )
+        .unwrap();
+        run(&mut app);
+        assert!(app.pki.validate.result.is_none());
+        assert!(!app.toasts.is_empty());
     }
 }
