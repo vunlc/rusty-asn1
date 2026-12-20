@@ -1207,17 +1207,32 @@ impl Workspace {
         self.cert(cert)?.key.and_then(|k| self.ready_key(&k))
     }
 
-    /// The `ca_id` of the CA that issued `cert`, and `cert`'s serial.
+    /// The `ca_id` of the CA that issued `cert`, and `cert`'s serial. That
+    /// CA is the one whose subject is exactly `cert`'s issuer name (the same
+    /// DER) and whose key verifies `cert`'s signature: the CA whose CRLs and
+    /// records list it. A same-key twin whose subject only matches (another
+    /// case or encoding) may be the certificate the scan linked; only when no
+    /// workspace certificate has that exact identity is the linked one used.
     fn ca_and_serial(&self, cert: &ItemId) -> Result<(String, Vec<u8>), WorkspaceError> {
-        let c = self.cert(cert).ok_or_else(not_here)?;
+        let c = &self.cert(cert).ok_or_else(not_here)?.cert;
         let issuer = self.issuer_of(cert).ok_or_else(|| {
             refused(format!(
                 "The CA that issued {} isn't in this workspace.",
                 self.shown(cert)
             ))
         })?;
-        let issuer = &self.cert(&issuer).ok_or_else(not_here)?.cert;
-        Ok((ca_id(issuer), c.cert.serial.clone()))
+        let linked = &self.cert(&issuer).ok_or_else(not_here)?.cert;
+        // `linked`'s key verified `cert`'s signature.
+        let exact = self
+            .certs
+            .iter()
+            .any(|w| w.cert.subject.der == c.issuer.der && w.cert.spki.der == linked.spki.der);
+        let ca = if exact {
+            meta::ca_id_of(&c.issuer.der, &linked.spki.der)
+        } else {
+            ca_id(linked)
+        };
+        Ok((ca, c.serial.clone()))
     }
 
     /// Refuses a certificate whose issuer already issued its serial: one in
@@ -1864,6 +1879,52 @@ mod tests {
             "each CA's newest"
         );
         assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+    }
+
+    /// FW-6: a same-key twin whose subject only matches Test Root's (other case) and whose
+    /// file sorts first is what the scan links the leaf to. The revocation is still filed
+    /// under Test Root, whose exact subject is the leaf's issuer name: its CRL lists the
+    /// leaf, its records show it, and Unrevoke finds it there.
+    #[test]
+    fn a_revocation_is_filed_under_the_ca_that_really_issued_the_certificate() {
+        let mut p = pki();
+        let twin =
+            p.ws.issue(
+                &issue_input(
+                    "a twin",
+                    IssueSubjectKey::Key(p.root_key),
+                    "test root",
+                    "CA",
+                    None,
+                ),
+                t(),
+            )
+            .unwrap();
+        assert_ne!(p.cert(&twin).subject.der, p.cert(&p.root).subject.der);
+        assert_eq!(
+            p.ws.issuer_of(&p.leaf),
+            Some(twin),
+            "the twin sorts first, so the scan links the leaf to it"
+        );
+        let serial = p.cert(&p.leaf).serial.clone();
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        let root = ca_id(&p.cert(&p.root));
+        let listed = |p: &Pki| {
+            p.ws.meta
+                .cas
+                .get(&root)
+                .is_some_and(|s| s.revoked.iter().any(|r| same_serial(&r.serial, &serial)))
+        };
+        assert!(listed(&p), "Test Root's records list the serial");
+        assert!(!p.ws.meta.cas.contains_key(&ca_id(&p.cert(&twin))));
+        assert!(p.ws.revocation(&p.leaf).is_some());
+        let crl = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert!(p.ws.crl(&crl).unwrap().crl.find(&serial).is_some());
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+        p.ws.unrevoke(&p.leaf).unwrap();
+        assert!(!listed(&p));
+        assert!(p.ws.revocation(&p.leaf).is_none());
     }
 
     /// With one CA (and its renewal, the same CA), Unrevoke and a new CRL still make the leaf valid.
