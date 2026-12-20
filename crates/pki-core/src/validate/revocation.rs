@@ -252,26 +252,49 @@ pub(crate) fn check(
             }
         }
     }
-    let ocsp_pass = |url: String| {
+    let issuer_label = issuer_cert.map_or_else(|| cert.issuer.display(), |c| c.display_name());
+    let limit_reached = |limits: &[Limit]| {
+        let reasons: Vec<String> = limits.iter().map(|l| l.reason()).collect();
         result(
+            Status::Unsupported,
+            format!(
+                "Rusty ASN.1 reached a limit before it could check every CRL from {issuer_label}: {}.",
+                reasons.join("; ")
+            ),
+        )
+    };
+    // A good OCSP answer stands unless a CRL whose signature verifies lists
+    // the certificate (ruling T12-d), or a CRL judgement was cut short by a
+    // limit (ruling T10-j): then it could hide a revocation.
+    let ocsp_pass = |url: String, limits: &[Limit]| match verified_revocation(
+        cert, issuer_key, issuer_dsa, input, cache,
+    ) {
+        Overrule::Revoked(check) => check,
+        Overrule::CutShort(limit) => {
+            let mut all = limits.to_vec();
+            if !all.contains(&limit) {
+                all.push(limit);
+            }
+            limit_reached(&all)
+        }
+        Overrule::Nothing if !limits.is_empty() => limit_reached(limits),
+        Overrule::Nothing => result(
             Status::Pass,
             format!("Not revoked according to the OCSP responder at {url}."),
-        )
+        ),
     };
 
     // Step 3: what Rusty ASN.1 can't check on the certificate itself. No CRL
     // can be used then, so a good OCSP answer stands.
     if let Some(text) = unsupported_feature(cert) {
         if let Some(url) = ocsp_good {
-            return verified_revocation(cert, issuer_key, issuer_dsa, input, cache)
-                .unwrap_or_else(|| ocsp_pass(url));
+            return ocsp_pass(url, &[]);
         }
         return result(Status::Unsupported, text.into());
     }
 
     // Step 4: the candidate CRLs.
     let n = &cert.issuer;
-    let issuer_label = issuer_cert.map_or_else(|| n.display(), |c| c.display_name());
     let dp_names = distribution_point_names(cert);
     let ca = is_ca(cert);
     let mut from_issuer = false;
@@ -371,8 +394,7 @@ pub(crate) fn check(
         ));
     }
     if let Some(url) = ocsp_good {
-        return verified_revocation(cert, issuer_key, issuer_dsa, input, cache)
-            .unwrap_or_else(|| ocsp_pass(url));
+        return ocsp_pass(url, &limits);
     }
     if let Some(reason) = unsupported {
         return result(
@@ -384,14 +406,7 @@ pub(crate) fn check(
         );
     }
     if !limits.is_empty() {
-        let reasons: Vec<String> = limits.iter().map(|l| l.reason()).collect();
-        return result(
-            Status::Unsupported,
-            format!(
-                "Rusty ASN.1 reached a limit before it could check every CRL from {issuer_label}: {}.",
-                reasons.join("; ")
-            ),
-        );
+        return limit_reached(&limits);
     }
     if let Some(latest) = usable.iter().max_by_key(|c| c.this_update) {
         return result(
@@ -459,42 +474,66 @@ fn removed_from_crl(crl: &Crl, cert: &Certificate) -> bool {
         .is_some_and(|e| e.reason() == Some(RevocationReason::RemoveFromCrl))
 }
 
+/// What CRLs say against a good OCSP answer.
+enum Overrule {
+    Revoked(Check),
+    /// A CRL listing the certificate couldn't be verified within a limit.
+    CutShort(Limit),
+    Nothing,
+}
+
 /// Ruling T12-d: a revocation of `cert` listed in a CRL from its issuer whose
 /// signature verifies with the issuer's key, whatever else about that CRL
 /// can't be checked (scope, delta CRLs, critical extensions, freshness). It
 /// overrules a good OCSP answer. At most [`MAX_CRLS_PER_ISSUER`] CRLs that
-/// list the certificate are verified, within the validation's budget.
+/// list the certificate are verified, within the validation's signature
+/// budget; a search cut short by either limit is [`Overrule::CutShort`].
 fn verified_revocation(
     cert: &Certificate,
     issuer_key: &Spki,
     issuer_dsa: Option<&DsaParams>,
     input: &ValidationInput,
     cache: &RevocationCache,
-) -> Option<Check> {
-    input
-        .crls
-        .iter()
-        .filter(|crl| crl.issuer.matches(&cert.issuer))
-        .filter_map(|crl| {
-            let entry = crl.find(&cert.serial)?;
-            let revokes = entry.revocation_date <= input.time
-                && entry.reason() != Some(RevocationReason::RemoveFromCrl);
-            revokes.then_some((crl, entry))
-        })
-        .take(MAX_CRLS_PER_ISSUER)
-        .filter(|(crl, _)| {
-            crl.tbs_signature_alg == crl.signature_alg
-                && cache.verify(crl, issuer_key, issuer_dsa) == Some(true)
-        })
-        .map(|(_, entry)| entry)
-        .min_by_key(|e| e.revocation_date)
-        .map(|entry| {
-            Check::revoked(format!(
-                "Revoked on {} ({}).",
-                time::display(entry.revocation_date),
-                reason_text(entry.reason())
-            ))
-        })
+) -> Overrule {
+    let mut earliest: Option<&crate::crl::CrlEntry> = None;
+    let mut cut_short = None;
+    let mut checked = 0;
+    let mut seen = HashSet::new();
+    for crl in input.crls.iter().filter(|c| c.issuer.matches(&cert.issuer)) {
+        let Some(entry) = crl.find(&cert.serial) else {
+            continue;
+        };
+        if entry.revocation_date > input.time
+            || entry.reason() == Some(RevocationReason::RemoveFromCrl)
+            || crl.tbs_signature_alg != crl.signature_alg
+            || !seen.insert(crl.fingerprint_sha256())
+        {
+            continue;
+        }
+        if checked == MAX_CRLS_PER_ISSUER {
+            cut_short.get_or_insert(Limit::CrlsPerIssuer);
+            break;
+        }
+        checked += 1;
+        match cache.verify(crl, issuer_key, issuer_dsa) {
+            Some(true) if earliest.is_none_or(|e| entry.revocation_date < e.revocation_date) => {
+                earliest = Some(entry);
+            }
+            Some(_) => {}
+            None => {
+                cut_short.get_or_insert(Limit::SignatureChecks);
+            }
+        }
+    }
+    match (earliest, cut_short) {
+        (Some(entry), _) => Overrule::Revoked(Check::revoked(format!(
+            "Revoked on {} ({}).",
+            time::display(entry.revocation_date),
+            reason_text(entry.reason())
+        ))),
+        (None, Some(limit)) => Overrule::CutShort(limit),
+        (None, None) => Overrule::Nothing,
+    }
 }
 
 /// Step 3: a feature of `cert` that keeps its CRLs from being checked.
@@ -2709,6 +2748,82 @@ mod tests {
             &cache,
         );
         assert_ne!(c.status, Status::Pass);
+        assert_eq!(c.status, Status::Unsupported);
+        assert_eq!(
+            c.explanation,
+            "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it stopped checking CRL signatures after 128 in this validation."
+        );
+    }
+
+    #[test]
+    fn a_cut_short_crl_judgement_blocks_an_ocsp_pass() {
+        // As in exhausting_the_signer_attempt_budget_blocks_a_pass, with a
+        // good OCSP answer: the CRL that went unjudged may revoke it.
+        let mut pool = vec![cert("int.pem"), cert("int-crlsigner.pem")];
+        pool.extend(lookalikes(7));
+        let mut crls = vec![crl("int-stale.crl")];
+        crls.extend(bogus_crls(2));
+        crls.push(crl("int-by-signer.crl"));
+        crls.push(crl("root.crl"));
+        let leaf = cert("leaf-revoked.pem");
+        let evidence = vec![ocsp_for(
+            &leaf,
+            "http://ocsp.example.test",
+            Ok(OcspStatus::Good),
+        )];
+        let r = run_with(
+            leaf,
+            pool,
+            crls,
+            evidence,
+            RevocationMode::BestEffort,
+            "2025-07-01",
+        );
+        assert_ne!(r.verdict, Verdict::Valid);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it stopped trying CRL signing certificates after 16 in this validation."
+        );
+    }
+
+    #[test]
+    fn a_spent_signature_budget_blocks_an_ocsp_pass_over_delta_crls() {
+        // Step 3 (T12-d): the CRL listing the certificate can't be verified
+        // once the budget is spent, so the good answer can't stand alone.
+        let leaf = with_cert_ext(
+            &cert("leaf-revoked.pem"),
+            oids::FRESHEST_CRL,
+            false,
+            &crldp(&[full_name(&uri(INT_URL))]),
+        );
+        let int = cert("int.pem");
+        let root = cert("root.pem");
+        let anchors = TrustAnchors::new("Test anchors", vec![root.clone()]);
+        let pool = CertPool::new("bundle.pem", vec![int.clone()]);
+        let mut input = input_for(
+            &anchors,
+            &pool,
+            vec![crl("int.crl")],
+            RevocationMode::BestEffort,
+        );
+        input.ocsp = vec![ocsp_for(
+            &leaf,
+            "http://ocsp.example.test",
+            Ok(OcspStatus::Good),
+        )];
+        let cache = RevocationCache::default();
+        cache.signature_checks.set(MAX_CRL_SIGNATURE_CHECKS);
+        let c = check(
+            &leaf,
+            &int.spki,
+            Some(&int),
+            None,
+            &input,
+            Some(&root),
+            0,
+            &cache,
+        );
         assert_eq!(c.status, Status::Unsupported);
         assert_eq!(
             c.explanation,
