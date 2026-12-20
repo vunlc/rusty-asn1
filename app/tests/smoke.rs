@@ -1,4 +1,6 @@
-//! One end-to-end pass over the milestone 1 smoke checklist, driving the real app.
+//! One end-to-end pass over each milestone's smoke checklist (1, 2 and 3), driving the real app.
+
+mod common;
 
 use asn1_core::tree::NodeId;
 use egui_kittest::kittest::Queryable;
@@ -365,4 +367,350 @@ fn milestone2_smoke() {
     h.state_mut().screen = Screen::Certificates;
     h.run();
     assert!(has(&h, "No certificates open"));
+}
+
+/// Open the combo box `combo` and click `option` in its list.
+fn choose(h: &mut Harness, combo: &str, option: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, combo)
+        .click();
+    h.run();
+    h.query_all_by_label(option)
+        .last()
+        .unwrap_or_else(|| panic!("no option {option} in {combo}"))
+        .click();
+    h.run();
+}
+
+fn type_into(h: &mut Harness, field: &str, text: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+        .focus();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+        .type_text(text);
+    h.run();
+}
+
+fn toasts(h: &Harness) -> Vec<String> {
+    h.state().toasts.iter().map(|t| t.text.clone()).collect()
+}
+
+/// Assert a toast says `text`, then clear the toasts so they don't cover what is clicked next.
+fn toasted(h: &mut Harness, text: &str) {
+    assert!(
+        toasts(h).iter().any(|t| t == text),
+        "no toast {text:?} in {:?}",
+        toasts(h)
+    );
+    h.state_mut().toasts.clear();
+    h.run();
+}
+
+/// Generate a key from the Keys screen's New key panel.
+fn new_key(h: &mut Harness, name: &str, kind: &str) {
+    common::click_sidebar(h, "Keys");
+    click_last(h, "New key");
+    type_into(h, "Name", name);
+    choose(h, "Type", kind);
+    click_last(h, "Generate");
+    h.run();
+    toasted(h, &format!("Generated {name}."));
+}
+
+/// Fill in the New certificate panel from `template` (Apply all) and create the certificate.
+fn new_certificate(h: &mut Harness, template: &str, key: &str, cn: &str, signer: Option<&str>) {
+    common::click_sidebar(h, "Certificates");
+    click_last(h, "New certificate");
+    choose(h, "Template", template);
+    click_last(h, "Apply all");
+    choose(h, "Key", key);
+    type_into(h, "Common name", cn);
+    if let Some(signer) = signer {
+        choose(h, "Signed by", signer);
+    }
+    click_last(h, "Next: extensions");
+    click_last(h, "Next: sign");
+    click_last(h, "Create certificate");
+    assert!(h.state().ws.new_item.is_none(), "the panel closes");
+    toasted(h, &format!("Created {cn}."));
+}
+
+/// The open workspace's item named `name`.
+fn item(h: &Harness, name: &str) -> pki_core::workspace::ItemId {
+    let ws = h.state().ws.open.as_ref().expect("a workspace is open");
+    ws.keys
+        .iter()
+        .map(|k| k.id)
+        .chain(ws.certs.iter().map(|c| c.id))
+        .chain(ws.requests.iter().map(|r| r.id))
+        .find(|id| ws.display_name(id) == name)
+        .unwrap_or_else(|| panic!("no item {name}"))
+}
+
+/// Select a row of the Certificates list: the leftmost node with `label` (the detail sits right of it).
+fn select_cert_row(h: &mut Harness, label: &str) {
+    common::click_sidebar(h, "Certificates");
+    h.query_all_by_label(label)
+        .min_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
+        .unwrap_or_else(|| panic!("no row {label}"))
+        .click();
+    h.run();
+}
+
+/// Generate the next CRL of `ca` from the CRLs screen.
+fn generate_crl(h: &mut Harness, ca: &str, number: u32) {
+    common::click_sidebar(h, "CRLs");
+    click_last(h, "Generate CRL…");
+    choose(h, "CA", ca);
+    click_last(h, "Generate");
+    toasted(h, &format!("Generated CRL {number} for {ca}."));
+}
+
+/// Import a password-protected PKCS#12 file into the open workspace.
+fn import_pfx(h: &mut Harness, path: &std::path::Path, password: &str) {
+    rusty_asn1::workspace::transfer::import_path(h.state_mut(), path);
+    h.run();
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(has(h, &format!("Password for {name}")));
+    rusty_asn1::workspace::transfer::submit_password(h.state_mut(), password);
+    h.run();
+    assert!(!has(h, &format!("Password for {name}")));
+}
+
+#[test]
+fn milestone3_smoke() {
+    use pki_core::validate::{CertBadge, Verdict};
+    use rusty_asn1::workspace;
+    const PASSWORD: &str = "rusty-test";
+    let config = common::temp_dir();
+    let home = common::temp_dir();
+    let mut h = common::harness_in(config.clone());
+    h.state_mut().clock = Some(common::t("2026-06-01"));
+    h.run();
+
+    // 1. Create a workspace and dismiss the key notice.
+    let first = home.join("smoke");
+    assert!(workspace::create_at(h.state_mut(), &first));
+    h.state_mut().toasts.clear();
+    common::click_sidebar(&mut h, "Keys");
+    let notice = "Private keys are stored unencrypted, with file permissions 0600.";
+    assert!(has(&h, notice));
+    click_last(&mut h, "Got it");
+    assert!(!has(&h, notice));
+    assert!(h.state().settings.workspaces.key_notice_seen);
+
+    // 2. A root CA on an EC P-384 key, from the CA template.
+    new_key(&mut h, "root", "EC P-384");
+    new_certificate(&mut h, "CA", "root (EC P-384)", "Smoke Root", None);
+    let root = item(&h, "Smoke Root");
+    {
+        let ws = h.state().ws.open.as_ref().unwrap();
+        let cert = &ws.cert(&root).unwrap().cert;
+        assert!(cert.basic_constraints().unwrap().unwrap().ca);
+        assert_eq!(
+            cert.verify_self_signature(),
+            pki_core::sig::SigOutcome::Valid
+        );
+        assert!(ws.is_trusted(&root), "a new self-signed CA is trusted");
+    }
+
+    // 3. A TLS server certificate on an EC P-256 key, signed by the root.
+    new_key(&mut h, "web", "EC P-256");
+    new_certificate(
+        &mut h,
+        "TLS server",
+        "web (EC P-256)",
+        "web.example.test",
+        Some("Smoke Root"),
+    );
+    let leaf = item(&h, "web.example.test");
+    assert_eq!(
+        h.state().ws.open.as_ref().unwrap().issuer_of(&leaf),
+        Some(root)
+    );
+
+    // 4. A request from the same key.
+    common::click_sidebar(&mut h, "Requests");
+    click_last(&mut h, "New request");
+    choose(&mut h, "Key", "web (EC P-256)");
+    type_into(&mut h, "Common name", "web.example.test");
+    click_last(&mut h, "Next: extensions");
+    click_last(&mut h, "Next: create");
+    click_last(&mut h, "Create request");
+    toasted(&mut h, "Created web.example.test.");
+    {
+        let ws = h.state().ws.open.as_ref().unwrap();
+        assert_eq!(ws.requests.len(), 1);
+        let csr = &ws.requests[0].csr;
+        assert_eq!(
+            csr.verify_self_signature(),
+            pki_core::sig::SigOutcome::Valid
+        );
+        assert_eq!(
+            Some(&csr.spki.der),
+            ws.key(&item(&h, "web"))
+                .unwrap()
+                .spki
+                .as_ref()
+                .map(|s| &s.der)
+        );
+    }
+
+    // 5. Import a PKCS#12 file: its key and both certificates.
+    import_pfx(&mut h, &common::fixture_path("m3/int.p12"), PASSWORD);
+    toasted(&mut h, "Imported 3 items from int.p12.");
+    {
+        let ws = h.state().ws.open.as_ref().unwrap();
+        assert_eq!(ws.keys.len(), 3);
+        assert_eq!(ws.certs.len(), 4);
+    }
+
+    // 6. Revoke the leaf and publish the revocation in CRL 1.
+    select_cert_row(&mut h, "web.example.test");
+    click_last(&mut h, "Revoke…");
+    choose(&mut h, "Reason", "Key compromise");
+    click_last(&mut h, "Revoke");
+    toasted(&mut h, "Revoked web.example.test.");
+    generate_crl(&mut h, "Smoke Root", 1);
+    {
+        let ws = h.state().ws.open.as_ref().unwrap();
+        let serial = &ws.cert(&leaf).unwrap().cert.serial;
+        assert_eq!(ws.crls.len(), 1);
+        assert!(
+            ws.crls[0].crl.find(serial).is_some(),
+            "CRL 1 lists the leaf"
+        );
+    }
+
+    // 7. Export the leaf as PKCS#12 (the full-strength format) and import it into a second workspace.
+    let out = common::temp_dir().join("web.p12");
+    workspace::transfer::export_to(
+        h.state_mut(),
+        leaf,
+        pki_core::workspace::ExportFormat::Pkcs12 { legacy: false },
+        Some(PASSWORD),
+        &out,
+    )
+    .unwrap();
+    h.run();
+    toasted(&mut h, "Exported web.example.test to web.p12.");
+    let second = home.join("second");
+    assert!(workspace::create_at(h.state_mut(), &second));
+    h.run();
+    import_pfx(&mut h, &out, PASSWORD);
+    toasted(&mut h, "Imported 3 items from web.p12.");
+    {
+        let ws = h.state().ws.open.as_ref().unwrap();
+        assert_eq!(ws.root, second);
+        assert_eq!(ws.keys.len(), 1);
+        assert_eq!(ws.certs.len(), 2, "the leaf and its root");
+        assert!(
+            ws.key_for_spki(&ws.cert(&leaf).unwrap().cert.spki)
+                .is_some(),
+            "the key is matched to the leaf"
+        );
+    }
+
+    // 8. Back to the first workspace, which holds the trusted root and the revocation (PF5).
+    assert!(workspace::open_at(h.state_mut(), &first));
+    h.run();
+    h.state_mut().toasts.clear();
+    assert_eq!(h.state().ws.open.as_ref().unwrap().root, first);
+
+    // 9. Validate the leaf with the workspace's CAs: it is revoked.
+    let der = {
+        let ws = h.state().ws.open.as_ref().unwrap();
+        ws.cert(&leaf).unwrap().cert.der.clone()
+    };
+    rusty_asn1::pki::validate_view::set_target_from_bytes(
+        h.state_mut(),
+        "web.example.test".into(),
+        &der,
+    )
+    .unwrap();
+    h.state_mut().settings.validate.purpose = "tls-server".into();
+    h.state_mut().pki.validate.hostname = "web.example.test".into();
+    common::click_sidebar(&mut h, "Validate");
+    choose(&mut h, "Trust", "Workspace CAs");
+    assert_eq!(
+        h.state().settings.validate.trust,
+        rusty_asn1::state::TrustPref::Workspace
+    );
+    click_last(&mut h, "Validate");
+    {
+        let result = h.state().pki.validate.result.as_ref().expect("a verdict");
+        assert_ne!(result.verdict, Verdict::Valid);
+        assert_eq!(result.certs[0].badge(), CertBadge::Revoked);
+    }
+    assert!(has(&h, "Revoked"));
+
+    // 10. Unrevoke, publish CRL 2, and validate again: valid.
+    select_cert_row(&mut h, "web.example.test");
+    click_last(&mut h, "Unrevoke");
+    click_last(&mut h, "Remove");
+    assert!(
+        h.state()
+            .ws
+            .open
+            .as_ref()
+            .unwrap()
+            .revocation(&leaf)
+            .is_none()
+    );
+    h.state_mut().toasts.clear();
+    generate_crl(&mut h, "Smoke Root", 2);
+    // CRL 1 still lists the leaf, and the validator counts a revocation in any current CRL, so it goes
+    // (deleting is confirmed, and permanent).
+    common::click_sidebar(&mut h, "CRLs");
+    h.query_all_by_label("CRL 1 from Smoke Root")
+        .next()
+        .expect("CRL 1 is listed")
+        .click();
+    h.run();
+    click_last(&mut h, "Delete…");
+    assert!(has(&h, "Delete CRL 1 from Smoke Root?"));
+    click_last(&mut h, "Delete");
+    {
+        let ws = h.state().ws.open.as_ref().unwrap();
+        assert_eq!(ws.crls.len(), 1);
+        assert_eq!(ws.crls[0].crl.crl_number().as_deref(), Some("2"));
+        assert!(ws.crls[0].crl.entries.is_empty());
+    }
+    common::click_sidebar(&mut h, "Validate");
+    click_last(&mut h, "Validate");
+    {
+        let result = h.state().pki.validate.result.as_ref().expect("a verdict");
+        assert_eq!(
+            result.verdict,
+            Verdict::Valid,
+            "{:?}",
+            result.certs.iter().map(|c| c.badge()).collect::<Vec<_>>()
+        );
+    }
+    assert!(has(&h, "Valid"));
+
+    // 11. Quit: nothing asks, and neither the session nor the settings hold a key or a password.
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let mut commands = Vec::new();
+    for _ in 0..4 {
+        h.step();
+        if let Some(out) = h.output().viewport_output.get(&egui::ViewportId::ROOT) {
+            commands.extend(out.commands.iter().cloned());
+        }
+    }
+    assert!(
+        !commands.contains(&egui::ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+    eframe::App::on_exit(h.state_mut());
+    for file in ["session.json", "settings.json"] {
+        let text =
+            std::fs::read_to_string(config.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(!text.contains("PRIVATE KEY"), "{file}: {text}");
+        assert!(!text.contains(PASSWORD), "{file}: {text}");
+    }
 }

@@ -54,7 +54,7 @@ The design deck for the interface is in [`docs/design/ui-ux/`](docs/design/ui-ux
 
 **Certificate view**
 - A tab holding certificates, CRLs or certificate requests gets a third view, after Structure and Input text. It shows the subject and issuer, validity, public key, signature, fingerprints and every extension in plain language, and Open in ASN.1 workbench jumps to the matching element in the tree.
-- Files with several items (a PEM bundle, a PKCS#7 `.p7b` file) show a list on the left. Certificates, CRLs and requests (CSR) are supported; PKCS#12 files are recognised but not opened yet.
+- Files with several items (a PEM bundle, a PKCS#7 `.p7b` file) show a list on the left. Certificates, CRLs and requests (CSR) are supported. A PKCS#12 file's certificates aren't listed here, because it is password-protected; with a workspace open, Import into workspace… reads it into the workspace (milestone 3).
 - An item that can't be read is never skipped in silence: the Certificate view, the Certificates screen and the Validate screen say which file it is in and why.
 - The validity line says when a certificate expires ("Expires in 120 days"), when it expired, or when it becomes valid. It is about the dates only: whether a certificate can be trusted is what the Validate screen answers.
 
@@ -62,7 +62,7 @@ The design deck for the interface is in [`docs/design/ui-ux/`](docs/design/ui-ux
 - Every certificate in every open file in one list, without duplicates, with its role (root, intermediate, end-entity). Choosing one shows its details, and it can be sent to the Validate screen.
 
 **Validate screen**
-- Pick a certificate (open a file, drop one on the window, or choose from your open documents), then the purpose (TLS server, TLS client, code signing, email, or any), a host name for TLS, the time to check at (now or a date), and what to trust: your operating system's trust store, an anchor file you choose, or both.
+- Pick a certificate (open a file, drop one on the window, or choose from your open documents), then the purpose (TLS server, TLS client, code signing, email, or any), a host name for TLS, the time to check at (now or a date), and what to trust: your operating system's trust store, an anchor file you choose, both, or the open workspace's trusted CAs (Workspace CAs, milestone 3).
 - The chain is built from the file, your other open documents and, if you ask, fetched certificates. Each certificate gets a card with its role and status (trusted, expired, revoked and so on), and the checks run on it are listed beside the chain: validity, signature, basic constraints, key usage, name constraints, host name, policies and revocation.
 - An untrusted root can be trusted for the current session only with Trust this root. Nothing is saved. It isn't offered for a root whose own signature doesn't verify.
 - The result is one of Valid, Validation failed or Can't be fully checked, and can be exported as a plain-text report. Can't be fully checked is never shown as Valid. A result belongs to the inputs it was made from: when you change one, on any screen (open a CRL, edit or close a tab), the result is cleared and can't be exported until you validate again.
@@ -91,6 +91,65 @@ The validator fails closed: a case that should fail must fail or be reported as 
 - It refuses addresses on your own computer and link-local addresses.
 - OCSP POST redirects are not followed.
 
+### Milestone 3: workspace management
+
+**Workspaces**
+- A workspace is a folder you choose. It holds five subfolders, `keys`, `certs`, `requests`, `crls` and `templates`, and a `workspace.json` with what the files themselves can't hold: item names and comments, which CAs you trust, and each CA's CRL number and revocations. Everything else is plain PEM files that OpenSSL reads, and `workspace.json` is written with sorted keys, so a workspace works well in git.
+- Create one with New workspace… (the folder must be empty) or open one with Open workspace…, from the switcher at the top of the sidebar, which also lists recent workspaces. One workspace is open at a time, and the last one is opened again when the app starts. The status bar shows the folder and how many keys, certificates, requests and CRLs it holds.
+- The folder is read when the workspace opens and again whenever the window regains focus, so files added, changed or removed outside the app are picked up. A certificate and its key are linked by their public key, not by file name. Names and comments of items whose files are gone are dropped, and a toast says so.
+- Private keys are stored unencrypted, as PKCS#8 PEM files with permissions 0600 (owner only); a verify-only key keeps the PEM label it was imported with. The Keys screen says so once, until you click Got it.
+- The sidebar has Keys, Certificates, Requests, CRLs and Templates screens. The Keys, Requests and CRLs lists can be filtered and sorted by name or date. Keys and certificates can be renamed and given a comment. Every item can be exported and deleted (after a confirmation), and certificates, requests and CRLs can be opened in the ASN.1 workbench.
+
+**Keys**
+- Generate RSA 2048, 3072 or 4096, EC P-256, P-384, P-521 or secp256k1, and Ed25519 keys. Generating runs in the background; RSA 4096 can take several seconds.
+- Import keys as PEM or DER: PKCS#8, PKCS#1 (RSA), SEC1 (EC) and traditional DSA. Encrypted keys are read with their password: encrypted PKCS#8 (PBES2 with PBKDF2 or scrypt, and the older PKCS#12 schemes) and OpenSSL's traditional encrypted PEM (`DEK-Info`). An encrypted key file in the `keys` folder shows as locked; Unlock… decrypts it for this session only, and the file stays encrypted.
+- DSA, brainpool, Ed448, X25519 and X448 keys are listed with a "verify only" pill: they can be stored and their public keys used, but they don't sign anything here.
+- The detail shows the type and size or curve, the file, its permissions and format, the fingerprint, and which certificates, requests and CRLs use the key.
+- Export as PKCS#8 PEM or DER, as encrypted PKCS#8 PEM (PBES2: PBKDF2-HMAC-SHA256 with 600,000 rounds, AES-256-CBC), or the public key alone as PEM or DER. Exported private keys get permissions 0600, and an export into the workspace's own folder is refused.
+
+**Requests**
+- New request: choose a key, fill in the subject and the extensions to request, and create a PKCS#10 request. Requests can be imported, exported and viewed, and Sign… opens New certificate with the request's subject and key.
+
+**Certificates**
+- The Certificates screen lists the workspace's certificates, nested under their issuers, together with the certificates in your open files.
+- New certificate: self-signed or signed by a workspace CA, from a key (or a new one, Generate…) or from a request. The panel takes the subject, the validity (days, months or years from a start date, optionally starting and ending at midnight UTC, or no well-defined expiry), the serial number, the hash, and the extensions: basic constraints, key usage, extended key usage, subject alternative names (`DNS:copycn` copies the common name), key identifiers, CRL distribution points, OCSP responders, CA issuers, certificate policies and name constraints. When a request is signed with Use the extensions in the request, its subject alternative names are copied (and its extended key usage, when the form sets none), and the other extensions it asks for are listed in a notice. A certificate made from a request is never a CA unless the form says so.
+- Templates: the built-in CA, TLS server and TLS client templates, and your own. Choosing a template changes nothing by itself: Apply all, or Apply subject or Apply extensions under More template actions, fills in the form, as in XCA.
+- Renew… makes a new certificate with the same key and subject, new dates and a new serial number, signed by the same issuer. The old certificate stays.
+- Revoke… records a reason and a date for a certificate issued by a workspace CA; it takes effect for others when you generate a new CRL. Unrevoke removes the record.
+- Trust this CA for validation marks a CA certificate as a trust anchor for Workspace CAs on the Validate screen. A self-signed CA created here is trusted from the start.
+- Every certificate, request and CRL is read back and its signature checked before it is written. If anything fails, nothing is written and the panel says why.
+
+**CRLs**
+- Generate CRL…: choose a workspace CA, the next update (1 to 3650 days) and the hash. The CRL lists that CA's revocations, and its CRL number goes up by one each time. CRLs can also be imported, exported and viewed.
+
+**Templates**
+- The Templates screen shows the built-in templates, which can be duplicated, and your own (New template), saved as JSON in the `templates` folder. A template holds a subject, extensions and a validity. Switching to another template while one has unsaved changes asks whether to save them.
+
+**Import and export**
+- Import on the Keys, Certificates, Requests and CRLs screens, Import into workspace in the command palette, or drop files on the Keys, Requests, CRLs or Templates screen: keys, certificates, requests and CRLs as PEM or DER, PKCS#7 (`.p7b`) bundles, and PKCS#12 (`.p12`, `.pfx`) files, which ask for their password. Everything in a file is imported, and a key is matched to its certificate. The file you import from is never changed.
+- Certificates export as PEM, DER, PEM with chain, PKCS#7 (`.p7b`), or PKCS#12 (`.p12`) with the key and chain. The PKCS#12 export uses AES-256 and 600,000 PBKDF2 rounds; "PKCS#12, compatible with older systems" uses 3DES and SHA-1 for software that reads nothing newer.
+
+**Validation with the workspace**
+- On the Validate screen, Workspace CAs uses the CAs you trust in the open workspace as trust anchors. Whatever the trust choice, the workspace's certificates are offered first when the chain is built, and its CRLs are used as revocation evidence. A change to the workspace clears the result, as any other changed input does.
+
+**Re-sign with workspace key**
+- When a workspace with a key that can sign is open, a workbench tab whose document holds one certificate, CRL or request gets Re-sign with workspace key…, in the button row under the detail header, next to Open in ASN.1 workbench and Validate. It lists the workspace's signing keys, likely signers first, and signs the edited content again with the key you choose. It never happens by itself, and it can be undone.
+
+**Commands**
+- The command palette (Cmd/Ctrl+K) also lists the workspace commands: Keys, Requests, CRLs, Templates, New workspace, Open workspace, Close workspace, Import into workspace, New key, New certificate, New request, Generate CRL and Re-sign with workspace key.
+
+**Known limitations**
+- Private keys are stored unencrypted at rest, by design, protected by file permissions 0600. On Windows that mode doesn't apply: key files get the permissions of the folder they are in.
+- New certificates get a random 16-byte serial number unless you type one. There are no per-CA serial counters.
+- Deleting a workspace item is permanent: it deletes the file, and there is no undo.
+- Unrevoke doesn't undo a revocation that a CRL already published: until that CRL is deleted or out of date, validation still finds the certificate revoked in it.
+- PKCS#12 files encrypted with RC4, or protected with PBMAC1, can't be read.
+- The compatible PKCS#12 export uses 3DES and SHA-1, which are weak; use it only for software that can't read the default format.
+- DSA, brainpool, Ed448, X25519 and X448 keys are verify-only: they can't sign certificates, requests or CRLs.
+- Name constraints can't be edited for directory names (only DNS names, email addresses, URIs and IP address ranges).
+- Changes made to the folder outside the app are picked up when the window regains focus, not while it has focus.
+- Two copies of the app working on one workspace can overwrite each other's changes to `workspace.json`.
+
 ## Build and run
 
 Requirements: a Rust toolchain that supports edition 2024 (developed with rustc 1.100). No C compiler or system libraries beyond what your platform's GUI needs.
@@ -111,10 +170,11 @@ cargo test -p pki-core --test pkits
 
 - `cargo test -p pki-core --test pkits` runs the certificate validator against the vendored NIST PKITS data (`crates/pki-core/tests/data/pkits/`).
 - `cargo test -p pki-core --test openssl_crosscheck` compares our verdicts, and the check that fails, with `openssl verify` on chains it generates. It needs OpenSSL 3.4 or later as a test-time tool only, and prints a note and passes without checking anything when OpenSSL isn't installed.
+- `cargo test -p pki-core --test openssl_m3` checks that OpenSSL reads the keys, requests, certificates, CRLs, PKCS#7 and PKCS#12 files a workspace creates, and compares our verdicts with `openssl verify`. It has the same OpenSSL requirement and skips the same way.
 
 The certificate fixtures in `crates/pki-core/tests/data/fixtures/` are generated by `sh tools/gen_pki_fixtures.sh`. It isn't a test command: it makes new keys, so every fingerprint and signature changes, and the screenshot tests and the tests that check serials and fingerprints fail until they are updated. Run it only when you mean to replace the fixtures.
 
-`milestone_smoke` and `milestone2_smoke` in `app/tests/smoke.rs` walk through the main workflows end to end. Screenshot tests compare against the images in `app/tests/snapshots/`.
+`milestone_smoke`, `milestone2_smoke` and `milestone3_smoke` in `app/tests/smoke.rs` walk through the main workflows end to end. Screenshot tests compare against the images in `app/tests/snapshots/`.
 
 ## No OpenSSL, no C crypto
 
@@ -123,7 +183,7 @@ All hashing, signature verification and encoding come from pure-Rust crates. The
 ## Project layout
 
 - `crates/asn1-core`: parser, tree model, encoder, editing, value decoding, OID registry, schema modules, dumps and converters. No GUI code.
-- `crates/pki-core`: certificates, CRLs and requests, signature checking, path validation, OCSP and the (http-only) fetcher. No GUI code.
+- `crates/pki-core`: certificates, CRLs and requests, signature checking, path validation, OCSP and the (http-only) fetcher; since milestone 3 it also generates and imports keys, creates and signs certificates, requests and CRLs, reads and writes PKCS#8, PKCS#7 and PKCS#12, and stores workspaces. No GUI code.
 - `app`: the egui application (package `rusty-asn1`, library `rusty_asn1`).
 - `assets`: OID list, ASN.1 modules, sample files, fonts and icons.
 - `tools`: scripts that build the data in `assets/`.
@@ -133,7 +193,7 @@ All hashing, signature verification and encoding come from pure-Rust crates. The
 
 - Milestone 1: the ASN.1 workbench. Done.
 - Milestone 2: certificates, requests and revocation lists, certificate chains, and path validation. Done.
-- Milestone 3: workspace management. Next.
+- Milestone 3: workspace management. Done.
 
 ## Attribution
 
