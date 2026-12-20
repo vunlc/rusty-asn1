@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use egui::{Align, Button, Image, Label, Layout, RichText, Sense, TextEdit, Ui, vec2};
 use pki_core::cert::Certificate;
 use pki_core::source::PkiObject;
-use std::collections::HashSet;
+use pki_core::store::{CertPool, CertSource};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const LIST_WIDTH: f32 = 380.0;
@@ -22,7 +23,16 @@ pub struct CertListState {
     pub sort: CertSort,
     pub selected: Option<[u8; 32]>,
     pub collapsed: HashSet<[u8; 32]>,
+    /// The open documents (uid, generation) the cached list and tree were made from.
+    cache: Option<CacheKey>,
+    listed: Arc<Vec<ListedCert>>,
+    tree: Option<(CertSort, Arc<Vec<CertNode>>)>,
 }
+
+type CacheKey = Vec<(u64, u64)>;
+
+/// Nesting deeper than this is not drawn: a certificate that would sit deeper is shown as a root.
+pub const MAX_DEPTH: usize = 32;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum CertSort {
@@ -35,6 +45,7 @@ pub enum CertSort {
 #[derive(Clone)]
 pub struct ListedCert {
     pub cert: Arc<Certificate>,
+    pub fingerprint: [u8; 32],
     pub tab_uid: u64,
     pub tab_name: String,
     /// Index into the tab's extracted items.
@@ -62,6 +73,7 @@ pub fn collect(app: &mut RustyApp) -> Vec<ListedCert> {
             {
                 out.push(ListedCert {
                     cert: cert.clone(),
+                    fingerprint: cert.fingerprint_sha256(),
                     tab_uid: uid,
                     tab_name: name.clone(),
                     item,
@@ -74,40 +86,88 @@ pub fn collect(app: &mut RustyApp) -> Vec<ListedCert> {
 }
 
 /// Certificates nested under the listed certificate that issued them.
+///
+/// Built without recursion, in linear time apart from the sorting: parents come from a subject index, a
+/// parent chain that loops is cut open (the certificate where it was entered becomes a root), and
+/// a certificate that would nest deeper than `MAX_DEPTH` levels is shown as a root instead.
 pub fn hierarchy(certs: &[ListedCert], sort: CertSort) -> Vec<CertNode> {
-    let mut parent: Vec<Option<usize>> = vec![None; certs.len()];
+    let n = certs.len();
+    let pool = CertPool::new("listed", certs.iter().map(|l| l.cert.clone()).collect());
+    let by_fingerprint: HashMap<[u8; 32], usize> = certs
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.fingerprint, i))
+        .collect();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
     for (i, listed) in certs.iter().enumerate() {
         let cert = &listed.cert;
         if cert.is_self_issued() {
             continue;
         }
-        let candidates: Vec<usize> = (0..certs.len())
-            .filter(|&j| j != i && certs[j].cert.subject.matches(&cert.issuer))
+        let candidates: Vec<usize> = pool
+            .issuers_of(cert)
+            .iter()
+            .filter_map(|c| by_fingerprint.get(&c.fingerprint_sha256()).copied())
+            .filter(|&j| j != i)
             .collect();
         let aki = cert.authority_key_id();
-        let best = candidates
+        parent[i] = candidates
             .iter()
             .copied()
             .find(|&j| aki.is_some() && certs[j].cert.subject_key_id() == aki)
             .or_else(|| candidates.first().copied());
-        let Some(p) = best else { continue };
-        // A parent that leads back to this certificate would make a loop.
-        let mut at = Some(p);
-        let mut loops = false;
-        for _ in 0..=certs.len() {
-            match at {
-                Some(x) if x == i => {
-                    loops = true;
+    }
+
+    // Cut loops: walk each chain; meeting a node of the chain being walked closes a loop.
+    let mut state = vec![0u8; n]; // 0 new, 1 on the current walk, 2 done
+    for start in 0..n {
+        let mut walk = Vec::new();
+        let mut at = Some(start);
+        while let Some(x) = at {
+            match state[x] {
+                0 => {
+                    state[x] = 1;
+                    walk.push(x);
+                    at = parent[x];
+                }
+                1 => {
+                    parent[x] = None;
                     break;
                 }
-                Some(x) => at = parent[x],
-                None => break,
+                _ => break,
             }
         }
-        if !loops {
-            parent[i] = Some(p);
+        for x in walk {
+            state[x] = 2;
         }
     }
+
+    // Depths, from the roots down; too deep means a root again.
+    let mut depth: Vec<Option<usize>> = vec![None; n];
+    for start in 0..n {
+        let mut chain = Vec::new();
+        let mut at = Some(start);
+        while let Some(x) = at {
+            if depth[x].is_some() {
+                break;
+            }
+            chain.push(x);
+            at = parent[x];
+        }
+        for &x in chain.iter().rev() {
+            let d = match parent[x] {
+                None => 0,
+                Some(p) => depth[p].map_or(0, |d| d + 1),
+            };
+            if d >= MAX_DEPTH {
+                parent[x] = None;
+                depth[x] = Some(0);
+            } else {
+                depth[x] = Some(d);
+            }
+        }
+    }
+
     let order = |a: &usize, b: &usize| match sort {
         CertSort::Name => certs[*a]
             .cert
@@ -116,26 +176,39 @@ pub fn hierarchy(certs: &[ListedCert], sort: CertSort) -> Vec<CertNode> {
             .cmp(&certs[*b].cert.display_name().to_lowercase()),
         CertSort::Expiry => certs[*a].cert.not_after.cmp(&certs[*b].cert.not_after),
     };
-    fn build(
-        i: usize,
-        parent: &[Option<usize>],
-        order: &dyn Fn(&usize, &usize) -> std::cmp::Ordering,
-    ) -> CertNode {
-        let mut kids: Vec<usize> = (0..parent.len())
-            .filter(|&k| parent[k] == Some(i))
-            .collect();
-        kids.sort_by(order);
-        CertNode {
-            index: i,
-            children: kids.into_iter().map(|k| build(k, parent, order)).collect(),
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut roots = Vec::new();
+    for (i, p) in parent.iter().enumerate() {
+        match p {
+            Some(p) => children[*p].push(i),
+            None => roots.push(i),
         }
     }
-    let mut roots: Vec<usize> = (0..certs.len()).filter(|&i| parent[i].is_none()).collect();
-    roots.sort_by(order);
-    roots
-        .into_iter()
-        .map(|r| build(r, &parent, &order))
-        .collect()
+    for kids in children.iter_mut().chain(std::iter::once(&mut roots)) {
+        kids.sort_by(order);
+    }
+
+    // Deepest first, so a node's children are complete before it is moved into its parent.
+    let mut nodes: Vec<Option<CertNode>> = (0..n)
+        .map(|index| {
+            Some(CertNode {
+                index,
+                children: Vec::new(),
+            })
+        })
+        .collect();
+    let mut by_depth: Vec<usize> = (0..n).collect();
+    by_depth.sort_by_key(|&i| std::cmp::Reverse(depth[i]));
+    for i in by_depth {
+        let kids: Vec<CertNode> = children[i]
+            .iter()
+            .filter_map(|&c| nodes[c].take())
+            .collect();
+        if let Some(node) = nodes[i].as_mut() {
+            node.children = kids;
+        }
+    }
+    roots.into_iter().filter_map(|r| nodes[r].take()).collect()
 }
 
 /// A case-insensitive substring test over the names and the serial (with or without colons).
@@ -166,7 +239,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// The status-bar text of the screen.
 pub fn status_text(app: &mut RustyApp) -> String {
-    let n = collect(app).len();
+    let n = cached_listed(app).len();
     format!(
         "{} in {}",
         plural(n, "certificate", "certificates"),
@@ -180,27 +253,36 @@ struct Row {
     has_children: bool,
 }
 
-fn flatten(
-    nodes: &[CertNode],
-    depth: usize,
-    collapsed: &HashSet<[u8; 32]>,
-    certs: &[ListedCert],
-    out: &mut Vec<Row>,
-) {
-    for node in nodes {
+fn flatten(nodes: &[CertNode], collapsed: &HashSet<[u8; 32]>, certs: &[ListedCert]) -> Vec<Row> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(&CertNode, usize)> = nodes.iter().rev().map(|n| (n, 0)).collect();
+    while let Some((node, depth)) = stack.pop() {
         out.push(Row {
             index: node.index,
             depth,
             has_children: !node.children.is_empty(),
         });
-        if !collapsed.contains(&certs[node.index].cert.fingerprint_sha256()) {
-            flatten(&node.children, depth + 1, collapsed, certs, out);
+        if !collapsed.contains(&certs[node.index].fingerprint) {
+            stack.extend(node.children.iter().rev().map(|c| (c, depth + 1)));
         }
     }
+    out
+}
+
+/// The listed certificates of the open documents, rebuilt only when a document changed.
+fn cached_listed(app: &mut RustyApp) -> Arc<Vec<ListedCert>> {
+    let key: CacheKey = app.tabs.iter().map(|t| (t.uid, t.doc_generation)).collect();
+    if app.pki.certs.cache.as_ref() != Some(&key) {
+        let listed = Arc::new(collect(app));
+        app.pki.certs.listed = listed;
+        app.pki.certs.cache = Some(key);
+        app.pki.certs.tree = None;
+    }
+    app.pki.certs.listed.clone()
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustyApp) {
-    let listed = collect(app);
+    let listed = cached_listed(app);
     if listed.is_empty() {
         empty_state(ui, app);
         return;
@@ -209,21 +291,18 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     let mut state = std::mem::take(&mut app.pki.certs);
     if !state
         .selected
-        .is_some_and(|s| listed.iter().any(|l| l.cert.fingerprint_sha256() == s))
+        .is_some_and(|s| listed.iter().any(|l| l.fingerprint == s))
     {
-        state.selected = Some(listed[0].cert.fingerprint_sha256());
+        state.selected = Some(listed[0].fingerprint);
     }
     // A selection the filter hides gives way to the first certificate that matches.
     if !state.filter.trim().is_empty() {
         let shown = |l: &ListedCert| matches_filter(&l.cert, &state.filter);
         let selected_shown = listed
             .iter()
-            .any(|l| Some(l.cert.fingerprint_sha256()) == state.selected && shown(l));
+            .any(|l| Some(l.fingerprint) == state.selected && shown(l));
         if !selected_shown {
-            state.selected = listed
-                .iter()
-                .find(|l| shown(l))
-                .map(|l| l.cert.fingerprint_sha256());
+            state.selected = listed.iter().find(|l| shown(l)).map(|l| l.fingerprint);
         }
     }
     egui::Panel::left("cert_list")
@@ -232,7 +311,7 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
         .show(ui, |ui| list_pane(ui, app, &mut state, &listed, now));
     let selected = listed
         .iter()
-        .find(|l| Some(l.cert.fingerprint_sha256()) == state.selected)
+        .find(|l| Some(l.fingerprint) == state.selected)
         .cloned();
     app.pki.certs = state;
     let mut actions = Vec::new();
@@ -325,10 +404,16 @@ fn list_pane(
     });
     ui.separator();
 
-    let mut rows = Vec::new();
-    if state.filter.trim().is_empty() {
-        let tree = hierarchy(listed, state.sort);
-        flatten(&tree, 0, &state.collapsed, listed, &mut rows);
+    let rows = if state.filter.trim().is_empty() {
+        let tree = match &state.tree {
+            Some((sort, tree)) if *sort == state.sort => tree.clone(),
+            _ => {
+                let tree = Arc::new(hierarchy(listed, state.sort));
+                state.tree = Some((state.sort, tree.clone()));
+                tree
+            }
+        };
+        flatten(&tree, &state.collapsed, listed)
     } else {
         let mut flat: Vec<usize> = (0..listed.len())
             .filter(|&i| matches_filter(&listed[i].cert, &state.filter))
@@ -341,15 +426,14 @@ fn list_pane(
                 .cmp(&listed[b].cert.display_name().to_lowercase()),
             CertSort::Expiry => listed[a].cert.not_after.cmp(&listed[b].cert.not_after),
         });
-        rows = flat
-            .into_iter()
+        flat.into_iter()
             .map(|index| Row {
                 index,
                 depth: 0,
                 has_children: false,
             })
-            .collect();
-    }
+            .collect()
+    };
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
@@ -367,7 +451,7 @@ fn cert_row(
     now: DateTime<Utc>,
 ) {
     let cert = &listed.cert;
-    let key = cert.fingerprint_sha256();
+    let key = listed.fingerprint;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
     let selected = state.selected == Some(key);
     if selected {
@@ -446,6 +530,7 @@ mod tests {
             .enumerate()
             .map(|(i, n)| ListedCert {
                 cert: Arc::new(cert(n)),
+                fingerprint: cert(n).fingerprint_sha256(),
                 tab_uid: 1,
                 tab_name: "t".into(),
                 item: i,
@@ -481,5 +566,123 @@ mod tests {
         assert!(matches_filter(&leaf, "4F:1C:93"));
         assert!(!matches_filter(&leaf, "nomatch"));
         assert!(matches_filter(&leaf, ""));
+    }
+
+    // ---- synthetic certificates: a name, an issuer and nothing checked ----
+
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match content.len() {
+            n if n < 128 => out.push(n as u8),
+            n if n < 256 => out.extend([0x81, n as u8]),
+            n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+        }
+        out.extend(content);
+        out
+    }
+
+    fn name_der(cn: &str) -> Vec<u8> {
+        let atv = [tlv(6, &[0x55, 0x04, 0x03]), tlv(12, cn.as_bytes())].concat();
+        tlv(0x30, &tlv(0x31, &tlv(0x30, &atv)))
+    }
+
+    /// A certificate issued by `issuer`; its signature is never checked here.
+    fn fake(serial: u32, subject: &str, issuer: &str) -> ListedCert {
+        let spki = cert("leaf.pem").spki.der;
+        let alg = tlv(
+            0x30,
+            &tlv(6, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]),
+        );
+        let validity = tlv(
+            0x30,
+            &[tlv(0x17, b"250101000000Z"), tlv(0x17, b"450101000000Z")].concat(),
+        );
+        let tbs = tlv(
+            0x30,
+            &[
+                tlv(2, &serial.to_be_bytes()),
+                alg.clone(),
+                name_der(issuer),
+                validity,
+                name_der(subject),
+                spki,
+            ]
+            .concat(),
+        );
+        let der = tlv(0x30, &[tbs, alg, tlv(3, &[0, 1, 2, 3])].concat());
+        let cert = Certificate::from_der(&der).unwrap();
+        ListedCert {
+            fingerprint: cert.fingerprint_sha256(),
+            cert: Arc::new(cert),
+            tab_uid: 1,
+            tab_name: "t".into(),
+            item: 0,
+            offset: 0,
+        }
+    }
+
+    fn count(nodes: &[CertNode]) -> usize {
+        let mut total = 0;
+        let mut stack: Vec<&CertNode> = nodes.iter().collect();
+        while let Some(n) = stack.pop() {
+            total += 1;
+            stack.extend(n.children.iter());
+        }
+        total
+    }
+
+    fn deepest(nodes: &[CertNode]) -> usize {
+        let mut best = 0;
+        let mut stack: Vec<(&CertNode, usize)> = nodes.iter().map(|n| (n, 1)).collect();
+        while let Some((n, d)) = stack.pop() {
+            best = best.max(d);
+            stack.extend(n.children.iter().map(|c| (c, d + 1)));
+        }
+        best
+    }
+
+    #[test]
+    fn a_chain_of_ten_thousand_does_not_overflow_the_stack() {
+        let n = 10_000;
+        let certs: Vec<ListedCert> = (0..n)
+            .map(|i| fake(i as u32, &format!("n{i}"), &format!("n{}", i + 1)))
+            .collect();
+        // n0 is issued by n1, n1 by n2, ...: the last one's issuer is not listed.
+        let tree = hierarchy(&certs, CertSort::Name);
+        assert_eq!(count(&tree), n);
+        assert!(deepest(&tree) <= MAX_DEPTH);
+        assert_eq!(flatten(&tree, &HashSet::new(), &certs).len(), n);
+    }
+
+    #[test]
+    fn a_parent_cycle_becomes_a_root() {
+        let certs = vec![
+            fake(1, "a", "b"),
+            fake(2, "b", "c"),
+            fake(3, "c", "a"),
+            fake(4, "leaf", "a"),
+        ];
+        let tree = hierarchy(&certs, CertSort::Name);
+        assert_eq!(count(&tree), 4);
+        assert!(!tree.is_empty());
+        // Every certificate is reachable from a root exactly once.
+        let mut seen = HashSet::new();
+        let mut stack: Vec<&CertNode> = tree.iter().collect();
+        while let Some(n) = stack.pop() {
+            assert!(seen.insert(n.index));
+            stack.extend(n.children.iter());
+        }
+    }
+
+    #[test]
+    fn nesting_is_capped_and_deeper_certificates_become_roots() {
+        let n = MAX_DEPTH + 8;
+        let certs: Vec<ListedCert> = (0..n)
+            .map(|i| fake(i as u32, &format!("n{i}"), &format!("n{}", i + 1)))
+            .collect();
+        let tree = hierarchy(&certs, CertSort::Name);
+        assert_eq!(count(&tree), n);
+        assert_eq!(deepest(&tree), MAX_DEPTH);
+        assert!(tree.len() >= 2);
     }
 }
