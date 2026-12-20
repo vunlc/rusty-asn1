@@ -85,8 +85,10 @@ pub struct RevokeForm {
     pub error: Option<String>,
 }
 
-/// The workspace (folder and generation) and the open documents (uid, generation) a list was made from.
-type CacheKey = (Option<(PathBuf, u64)>, Vec<(u64, u64)>);
+/// The workspace (open count, folder and generation) and the open documents (uid, generation) a list was
+/// made from. The open count (`WsState::epoch`) keeps a reopened workspace, whose generation starts again,
+/// from matching the list of its earlier instance.
+type CacheKey = (u64, Option<(PathBuf, u64)>, Vec<(u64, u64)>);
 
 /// Nesting deeper than this is not drawn: a certificate that would sit deeper is shown as a root.
 pub const MAX_DEPTH: usize = 32;
@@ -496,6 +498,7 @@ pub(crate) fn cached_open_documents(app: &mut RustyApp) -> Arc<Vec<ListedCert>> 
 
 fn refresh(app: &mut RustyApp) {
     let key: CacheKey = (
+        app.ws.epoch,
         app.ws
             .open
             .as_ref()

@@ -42,6 +42,8 @@ pub struct WsState {
     pub transfer: transfer::TransferState,
     /// Whether the window had the focus last frame, so a rescan runs when it comes back.
     pub was_focused: Option<bool>,
+    /// Counts workspace opens and closes, so caches keyed on (root, generation) never match across a reopen.
+    pub epoch: u64,
     /// Where the screens are drawn this frame (right of the sidebar, above the status bar), for the side
     /// panels drawn over them (`side_panel`).
     pub screen_rect: Option<egui::Rect>,
@@ -140,11 +142,13 @@ fn set_open(app: &mut RustyApp, ws: Option<Workspace>) {
     let was_focused = app.ws.was_focused;
     let screen_rect = app.ws.screen_rect;
     let home = app.ws.home.take();
+    let epoch = app.ws.epoch + 1;
     app.ws = WsState {
         open: ws,
         was_focused,
         screen_rect,
         home,
+        epoch,
         ..Default::default()
     };
 }

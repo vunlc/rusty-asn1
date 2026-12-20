@@ -198,7 +198,7 @@ fn trust_is_offered_for_ca_certificates_only() {
 #[test]
 fn selection_survives_list_change() {
     let mut h = harness();
-    let (dir, root, leaf) = certificates(&mut h);
+    let (_, root, leaf) = certificates(&mut h);
     // A certificate of an open file, which must not take the leaf's place once the leaf is gone.
     h.state_mut()
         .open_bytes("X509.cer".into(), sample("X509.cer"), None);
@@ -232,7 +232,6 @@ fn selection_survives_list_change() {
         !detail_shown(&h),
         "no other certificate is shown in its place"
     );
-    let _ = dir;
 }
 
 #[test]
@@ -302,4 +301,42 @@ fn rename_saves_the_name() {
     h.run();
     let ws = h.state().ws.open.as_ref().unwrap();
     assert_eq!(ws.display_name(&leaf), "api.example.test v2");
+}
+
+#[test]
+fn reopened_workspace_shows_what_is_on_disk() {
+    let mut h = harness();
+    let dir_a = with_workspace(&mut h);
+    let (root_key, _, _, _) = with_ca_and_leaf(&mut h);
+    let key_file = {
+        let ws = h.state().ws.open.as_ref().unwrap();
+        ws.abs_path(&ws.key(&root_key).unwrap().file)
+    };
+    let dir_b = dir_a.with_file_name("other");
+    let open = |h: &mut Harness, dir: &std::path::Path| {
+        assert!(rusty_asn1::workspace::open_at(h.state_mut(), dir));
+        h.run();
+    };
+    // A fresh instance of A, as after any reopen.
+    open(&mut h, &dir_b);
+    open(&mut h, &dir_a);
+    light(&mut h);
+    click_sidebar(&mut h, "Certificates");
+    clear_toasts(&mut h);
+    select_row(&mut h, "Test Root");
+    assert!(has(&h, "Key: root"));
+
+    // Away from the screen, switch to B, change A on disk, and reopen A.
+    click_sidebar(&mut h, "Keys");
+    open(&mut h, &dir_b);
+    std::fs::remove_file(&key_file).unwrap();
+    open(&mut h, &dir_a);
+    click_sidebar(&mut h, "Certificates");
+    clear_toasts(&mut h);
+    select_row(&mut h, "Test Root");
+    assert!(
+        !has(&h, "Key: root"),
+        "the list from before the reopen is not reused"
+    );
+    assert!(has(&h, "Key: not in this workspace"));
 }
