@@ -806,6 +806,40 @@ mod tests {
     }
 
     #[test]
+    fn constrained_ca_fixtures() {
+        assert_eq!(
+            run_with_pool(
+                "leaf-nc-ok.pem",
+                &["int-nc.pem"],
+                Purpose::Any,
+                t("2026-06-01")
+            )
+            .verdict,
+            Verdict::Valid
+        );
+        let bad = run_with_pool(
+            "leaf-nc-excluded.pem",
+            &["int-nc.pem"],
+            Purpose::Any,
+            t("2026-06-01"),
+        );
+        assert_eq!(
+            expl(&bad, 0, CheckKind::NameConstraints),
+            "bad.example.test is in a subtree Rusty Constrained CA excludes."
+        );
+        let out = run_with_pool(
+            "leaf-nc-outside.pem",
+            &["int-nc.pem"],
+            Purpose::Any,
+            t("2026-06-01"),
+        );
+        assert_eq!(
+            expl(&out, 0, CheckKind::NameConstraints),
+            "api.example.org is outside the names Rusty Constrained CA permits."
+        );
+    }
+
+    #[test]
     fn policy_mapping_is_unsupported_never_valid() {
         let r = run_with_pool(
             "leaf-policymap.pem",
@@ -1235,18 +1269,41 @@ mod tests {
         }
     }
 
+    /// A DER TLV with a short or two-byte long length.
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let n = content.len();
+        let mut out = match n {
+            0..0x80 => vec![tag, n as u8],
+            0x80..0x100 => vec![tag, 0x81, n as u8],
+            _ => vec![tag, 0x82, (n >> 8) as u8, n as u8],
+        };
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// A nameConstraints value with one subtree: `which` is 0xa0 (permitted)
+    /// or 0xa1 (excluded), `base` an encoded GeneralName.
+    fn one_subtree(which: u8, base: &[u8]) -> Vec<u8> {
+        tlv(0x30, &tlv(which, &tlv(0x30, base)))
+    }
+
+    fn dns_subtree(which: u8, name: &str) -> Vec<u8> {
+        one_subtree(which, &tlv(0x82, name.as_bytes()))
+    }
+
     #[test]
-    fn name_constraints_in_force_are_unsupported() {
+    fn name_constraints_apply_below_the_ca() {
         let mut ca = int();
-        // permittedSubtrees: dNSName example.test
-        let mut nc = vec![0x30, 0x12, 0xa0, 0x10, 0x30, 0x0e, 0x82, 0x0c];
-        nc.extend_from_slice(b"example.test");
-        ca.extensions.push(ext(oids::NAME_CONSTRAINTS, true, &nc));
+        ca.extensions.push(ext(
+            oids::NAME_CONSTRAINTS,
+            true,
+            &dns_subtree(0xa0, "example.test"),
+        ));
         let r = run_under_int(ca, Purpose::Any);
-        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(r.verdict, Verdict::Valid, "{:#?}", r.certs);
         assert_eq!(
-            status(&r, 0, CheckKind::NameConstraints),
-            Status::Unsupported
+            expl(&r, 0, CheckKind::NameConstraints),
+            "All names are within Rusty Test Issuing CA's name constraints."
         );
         // The constraints apply below the CA, not to the CA itself.
         assert!(
@@ -1255,6 +1312,153 @@ mod tests {
                 .iter()
                 .all(|c| c.kind != CheckKind::NameConstraints)
         );
+
+        let mut ca = int();
+        ca.extensions.push(ext(
+            oids::NAME_CONSTRAINTS,
+            true,
+            &dns_subtree(0xa0, "example.org"),
+        ));
+        let r = run_under_int(ca, Purpose::Any);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(r.certs[0].badge(), CertBadge::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::NameConstraints),
+            "api.example.test is outside the names Rusty Test Issuing CA permits."
+        );
+    }
+
+    #[test]
+    fn anchor_name_constraints_bind_the_path() {
+        let mut root = Certificate::from_der(&fixture("root.pem")).unwrap();
+        root.extensions.push(ext(
+            oids::NAME_CONSTRAINTS,
+            true,
+            &dns_subtree(0xa1, "api.example.test"),
+        ));
+        let r = run_cert(leaf(), vec![Arc::new(root)]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::NameConstraints),
+            "api.example.test is in a subtree Rusty Test Root CA excludes."
+        );
+        // int.pem has no DNS names, so nothing constrains it.
+        assert!(
+            r.certs[1]
+                .checks
+                .iter()
+                .all(|c| c.kind != CheckKind::NameConstraints)
+        );
+
+        let mut root = Certificate::from_der(&fixture("root.pem")).unwrap();
+        root.extensions
+            .push(ext(oids::NAME_CONSTRAINTS, true, &[0x30, 0x02, 0xa0, 0x00]));
+        let r = run_cert(leaf(), vec![Arc::new(root)]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 2, CheckKind::NameConstraints),
+            "Rusty Test Root CA's name constraints extension can't be read, so the names below it can't be checked."
+        );
+    }
+
+    #[test]
+    fn self_issued_intermediate_skips_name_constraints() {
+        // root -> int (excludes its own name) -> CA with int's name and key -> leaf.
+        // RFC 5280 §6.1.3 b–c skips the self-issued CA, not the leaf.
+        let int_name = int().subject;
+        let mut constrained = int();
+        constrained.extensions.push(ext(
+            oids::NAME_CONSTRAINTS,
+            true,
+            &one_subtree(0xa1, &tlv(0xa4, &int_name.der)),
+        ));
+        let mut ca = Certificate::from_der(&fixture("int2.pem")).unwrap();
+        ca.spki = int().spki;
+        ca.subject = int_name.clone();
+        ca.der.push(9);
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
+        let pool = CertPool::new("bundle.pem", Vec::new());
+        let mut target = leaf();
+        target.issuer = int_name;
+        let input = input_with(Arc::new(target), &anchors, &pool, Purpose::Any);
+        let path = CandidatePath {
+            certs: vec![input.target.clone(), Arc::new(ca), Arc::new(constrained)],
+            sources: vec!["target".into(), "bundle.pem".into(), "bundle.pem".into()],
+            anchor: Some(cert("root.pem")),
+        };
+        let r = validate_path(&path, &input);
+        assert!(r.certs[1].cert.is_self_issued());
+        assert!(
+            r.certs[1]
+                .checks
+                .iter()
+                .all(|c| c.kind != CheckKind::NameConstraints)
+        );
+        assert_eq!(
+            expl(&r, 0, CheckKind::NameConstraints),
+            "All names are within Rusty Test Issuing CA's name constraints."
+        );
+        assert_eq!(r.verdict, Verdict::Valid, "{:#?}", r.certs);
+    }
+
+    #[test]
+    fn explicit_policy_on_the_path() {
+        let s = Setup::new(&["root.pem"], &["int.pem"]);
+        let mut input = s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01"));
+        let r = validate(&input);
+        assert!(
+            r.certs[0]
+                .checks
+                .iter()
+                .all(|c| c.kind != CheckKind::Policies)
+        );
+        // int.pem has no certificate policies, so no policy survives it.
+        input.policy.initial_explicit_policy = true;
+        let r = validate(&input);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Policies),
+            "No certificate policy is accepted by the whole path."
+        );
+
+        // With anyPolicy on the CA, the leaf's policy is accepted.
+        let mut ca = int();
+        // certificatePolicies: anyPolicy (2.5.29.32.0)
+        ca.extensions.push(ext(
+            oids::CERTIFICATE_POLICIES,
+            false,
+            &[0x30, 0x08, 0x30, 0x06, 0x06, 0x04, 0x55, 0x1d, 0x20, 0x00],
+        ));
+        let pool = CertPool::new("bundle.pem", vec![Arc::new(ca)]);
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
+        let mut input = input_with(cert("leaf.pem"), &anchors, &pool, Purpose::Any);
+        input.policy.initial_explicit_policy = true;
+        let r = validate(&input);
+        assert_eq!(r.verdict, Verdict::Valid, "{:#?}", r.certs);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Policies),
+            "Valid for policies: 2.23.140.1.2.2."
+        );
+        input.policy.initial_policy_set = Some(vec![ObjectIdentifier::new_unwrap("1.2.3.4")]);
+        assert_eq!(validate(&input).verdict, Verdict::Invalid);
+    }
+
+    #[test]
+    fn anchor_target_with_policy_mappings_reports_policies_once() {
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("int-policymap.pem")]);
+        let pool = CertPool::new("bundle.pem", Vec::new());
+        let mut input = input_with(cert("int-policymap.pem"), &anchors, &pool, Purpose::Any);
+        input.policy.initial_explicit_policy = true;
+        let r = validate(&input);
+        assert_eq!(r.certs.len(), 1);
+        let policies: Vec<&Check> = r.certs[0]
+            .checks
+            .iter()
+            .filter(|c| c.kind == CheckKind::Policies)
+            .collect();
+        assert_eq!(policies.len(), 1, "{policies:#?}");
+        assert_eq!(policies[0].status, Status::Unsupported);
+        assert_eq!(r.verdict, Verdict::Unsupported);
     }
 
     #[test]

@@ -25,8 +25,9 @@ use super::{
     ValidityState, Verdict, revocation,
 };
 
-/// Extensions the validator enforces (or, for the policy extensions, reports
-/// as Unsupported). Only these may be critical without a check of their own.
+/// Extensions the validator enforces (or, for policyMappings,
+/// policyConstraints and inhibitAnyPolicy, reports as Unsupported). Only
+/// these may be critical without a check of their own.
 const ENFORCED: [const_oid::ObjectIdentifier; 10] = [
     oids::BASIC_CONSTRAINTS,
     oids::KEY_USAGE,
@@ -131,6 +132,17 @@ pub(crate) fn validate_path_at(
         policy: PolicyState::new(&input.policy),
         policy_unsupported: false,
     };
+    // Like OpenSSL and Go, the anchor's own name constraints bind the path:
+    // ignoring them would pass names the root's owner ruled out.
+    // An anchor's unreadable constraints can't be ignored either.
+    let mut anchor_nc_unreadable = false;
+    if let Some(a) = anchor {
+        match a.name_constraints() {
+            Ok(Some(nc)) => state.names.add(&a.display_name(), &nc),
+            Ok(None) => {}
+            Err(_) => anchor_nc_unreadable = true,
+        }
+    }
 
     let mut reports = Vec::with_capacity(n + 1);
     for (i, (cert, source)) in chain.iter().enumerate() {
@@ -143,7 +155,10 @@ pub(crate) fn validate_path_at(
         };
         checks.push(validity_check(c, input.time));
 
-        if let Some(check) = state.names.check(c) {
+        // RFC 5280 §6.1.3 b–c skip self-issued certificates except the target.
+        if (i + 1 == n || !c.is_self_issued())
+            && let Some(check) = state.names.check(c)
+        {
             checks.push(check);
         }
         if !state.policy_unsupported {
@@ -205,14 +220,26 @@ pub(crate) fn validate_path_at(
                 ),
             ),
         ];
+        if anchor_nc_unreadable && n > 0 {
+            checks.push(Check::new(
+                CheckKind::NameConstraints,
+                Status::Fail,
+                format!(
+                    "{}'s name constraints extension can't be read, so the names below it can't be checked.",
+                    a.display_name()
+                ),
+            ));
+        }
         if n == 0 {
             // The target is itself an anchor: trusting it says nothing about
             // what it may be used for, so it still gets the target checks.
-            extension_checks(a, &mut checks);
+            let policy_unsupported = extension_checks(a, &mut checks);
             target_checks(a, input, &mut checks);
-            state.policy.apply(a.policies().ok().flatten().as_deref());
-            if let Some(check) = state.policy.finish() {
-                checks.push(check);
+            if !policy_unsupported {
+                state.policy.apply(a.policies().ok().flatten().as_deref());
+                if let Some(check) = state.policy.finish() {
+                    checks.push(check);
+                }
             }
         }
         reports.push(report(a, anchors_label, true, checks, None, input.time));
