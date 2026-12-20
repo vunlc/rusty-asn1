@@ -87,7 +87,7 @@ pub fn show(ui: &mut Ui) {
             });
             ui.separator();
             ui.add_space(8.0);
-            for block in parse(NOTICE) {
+            for (index, block) in parse(NOTICE).into_iter().enumerate() {
                 match block {
                     Block::Heading(text) => {
                         ui.label(RichText::new(text).strong().size(16.0));
@@ -100,7 +100,8 @@ pub fn show(ui: &mut Ui) {
                         let width = (ui.available_width() - 2.0 * 16.0 - 16.0).max(300.0);
                         let (first, second) = (width * 0.2, width * 0.27);
                         let last = width - first - second;
-                        Grid::new("notice_table")
+                        // One id per table: two grids with the same id clash.
+                        Grid::new(("notice_table", index))
                             .striped(true)
                             .spacing(vec2(16.0, 6.0))
                             .show(ui, |ui| {

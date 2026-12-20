@@ -3284,7 +3284,6 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "k256",
- "md-5",
  "p256",
  "p384",
  "p521",

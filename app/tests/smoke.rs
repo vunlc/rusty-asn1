@@ -231,3 +231,138 @@ fn milestone_smoke() {
     );
     assert!(!h2.state().tabs[0].is_dirty());
 }
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/pki-core/tests/data/fixtures")
+            .join(name),
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn has(h: &Harness, label: &str) -> bool {
+    h.query_all_by_label(label).next().is_some()
+}
+
+/// The last button with `label`: the document or screen button, not the sidebar item of the same name.
+fn click_last(h: &mut Harness, label: &str) {
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, label)
+        .last()
+        .unwrap_or_else(|| panic!("no button {label}"))
+        .click();
+    h.run();
+}
+
+#[test]
+fn milestone2_smoke() {
+    let config = tempfile::tempdir().unwrap();
+    let mut h = dir_harness(config.path().to_path_buf());
+    h.state_mut().clock = Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc(),
+    );
+    h.run();
+
+    // 1. Open a bundle, a PKCS#7 file, a CRL and a request: each offers its segment.
+    let files = [
+        ("bundle.pem", "Certificates"),
+        ("chain.p7b", "Certificates"),
+        ("int.crl", "CRL"),
+        ("req.csr", "Request"),
+    ];
+    for (name, _) in files {
+        h.state_mut().open_bytes(name.into(), fixture(name), None);
+        h.run();
+    }
+    assert_eq!(h.state().tabs.len(), 4);
+    for (i, (name, segment)) in files.iter().enumerate() {
+        h.state_mut().active = Some(i);
+        h.run();
+        assert!(
+            h.query_all_by_role_and_label(egui::accesskit::Role::Button, segment)
+                .next()
+                .is_some(),
+            "{name} has no {segment} segment"
+        );
+    }
+
+    // 2. Open in ASN.1 workbench selects the certificate's node.
+    h.state_mut().active = Some(1);
+    h.run();
+    click_last(&mut h, "Certificates");
+    h.query_all_by_label("Rusty Test Issuing CA")
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+    h.get_by_label("Open in ASN.1 workbench").click();
+    h.run();
+    let extracted = rusty_asn1::pki::extracted(h.state_mut(), 1).unwrap();
+    let offset = extracted
+        .items
+        .iter()
+        .find(|i| i.object.display_name() == "Rusty Test Issuing CA")
+        .unwrap()
+        .offset;
+    let tab = &h.state().tabs[1];
+    let id = tab.selected_id().expect("a node is selected");
+    assert_eq!(tab.doc.as_ref().unwrap().tree().node(id).start, offset);
+
+    // 3. The Certificates screen deduplicates: bundle.pem and chain.p7b hold the same three
+    // (the app counts all four tabs as open files).
+    // The sidebar item is the first button of that name; the document segment comes later.
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Certificates")
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+    assert_eq!(h.state().screen, Screen::Certificates);
+    assert!(has(&h, "3 certificates in 4 open files"));
+
+    // 4. Validate the leaf against root.pem, with the open CRL as revocation evidence.
+    let anchor = config.path().join("root.pem");
+    std::fs::write(&anchor, fixture("root.pem")).unwrap();
+    h.state_mut().settings.validate.trust = rusty_asn1::state::TrustPref::AnchorFile;
+    h.state_mut().settings.validate.anchor_file = Some(anchor);
+    h.state_mut().settings.validate.purpose = "tls-server".into();
+    h.state_mut().pki.validate.hostname = "api.example.test".into();
+    h.query_all_by_label("api.example.test")
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+    click_last(&mut h, "Validate");
+    assert_eq!(h.state().screen, Screen::Validate);
+    h.run();
+    assert!(has(&h, "Valid"));
+    assert!(has(
+        &h,
+        "Not revoked according to the CRL from Rusty Test Issuing CA issued 2025-06-01."
+    ));
+
+    // 5. Far in the future everything has expired.
+    h.state_mut().pki.validate.at_now = false;
+    h.state_mut().pki.validate.at_text = "2050-01-01".into();
+    h.run();
+    click_last(&mut h, "Validate");
+    assert!(has(&h, "Validation failed"));
+    assert!(!has(&h, "Valid"));
+
+    // 6. Export the report.
+    let report = config.path().join("report.txt");
+    rusty_asn1::pki::validate_view::export_report_to(h.state(), &report).unwrap();
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(text.starts_with("Rusty ASN.1 validation report"), "{text}");
+
+    // 7. Close every tab: the Certificates screen is empty.
+    while !h.state().tabs.is_empty() {
+        h.state_mut().close_tab(0);
+    }
+    h.state_mut().screen = Screen::Certificates;
+    h.run();
+    assert!(has(&h, "No certificates open"));
+}
