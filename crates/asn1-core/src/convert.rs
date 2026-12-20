@@ -1,7 +1,7 @@
 use base64ct::{Base64, Encoding};
 use thiserror::Error;
 
-use crate::input::{MAX_INPUT_BYTES, decode_base64, decode_hex, decode_pem};
+use crate::input::{Decoded, MAX_INPUT_BYTES, decode_base64, decode_hex, decode_pem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextEncoding {
@@ -108,13 +108,17 @@ pub fn decode_from(text: &str, fmt: &BinaryFormat) -> Result<Vec<u8>, ConvertErr
             if text.trim().is_empty() {
                 return Ok(Vec::new());
             }
-            decode_hex(text).ok_or(ConvertError::Invalid("hex"))
+            decode_hex(text)
+                .map(|mut b| std::mem::take(&mut *b))
+                .ok_or(ConvertError::Invalid("hex"))
         }
         BinaryFormat::Base64 => {
             if text.trim().is_empty() {
                 return Ok(Vec::new());
             }
-            decode_base64(text).ok_or(ConvertError::Invalid("Base64"))
+            decode_base64(text)
+                .map(|mut b| std::mem::take(&mut *b))
+                .ok_or(ConvertError::Invalid("Base64"))
         }
         BinaryFormat::Pem(_) => {
             // Only the first block is used, whatever its label.
@@ -124,7 +128,7 @@ pub fn decode_from(text: &str, fmt: &BinaryFormat) -> Result<Vec<u8>, ConvertErr
                 text[after..].find("-----").map(|j| &text[..after + j + 5])
             });
             decode_pem(first.unwrap_or(text))
-                .map(|d| d.bytes)
+                .map(|d| Decoded::from(d).bytes)
                 .map_err(|_| ConvertError::Invalid("PEM"))
         }
         BinaryFormat::Text(enc) => match enc {

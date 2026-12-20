@@ -103,7 +103,8 @@ impl Extracted {
 
 /// Decodes `raw` like an opened file (PEM, base64 or DER), then extracts.
 pub fn extract_input(raw: &[u8]) -> Result<Extracted, asn1_core::input::InputError> {
-    Ok(extract(&asn1_core::input::decode_input(raw)?.bytes))
+    // The input may hold a private key.
+    Ok(extract(&asn1_core::input::decode_input_secret(raw)?.bytes))
 }
 
 /// Walks the top-level elements of `der` and collects what it recognises.

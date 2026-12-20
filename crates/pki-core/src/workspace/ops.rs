@@ -190,9 +190,10 @@ enum Task {
 }
 
 impl ExportTask {
-    /// The exported bytes. `password` is needed by the formats that
-    /// encrypt, and ignored by the others.
-    pub fn run(self, password: Option<&str>) -> Result<Vec<u8>, WorkspaceError> {
+    /// The exported bytes, which may be a private key: wiped when dropped.
+    /// `password` is needed by the formats that encrypt, and ignored by the
+    /// others.
+    pub fn run(self, password: Option<&str>) -> Result<Zeroizing<Vec<u8>>, WorkspaceError> {
         self.run_with(password, PBES2_ITERATIONS)
     }
 
@@ -201,27 +202,34 @@ impl ExportTask {
         self,
         password: Option<&str>,
         iterations: u32,
-    ) -> Result<Vec<u8>, WorkspaceError> {
+    ) -> Result<Zeroizing<Vec<u8>>, WorkspaceError> {
         let password = match (&self.0, password) {
             (Task::Done(_), _) => "",
             (_, Some(p)) if !p.is_empty() => p,
             _ => return Err(refused(ENTER_PASSWORD)),
         };
         Ok(match self.0 {
-            Task::Done(mut bytes) => std::mem::take(&mut *bytes),
-            Task::EncryptedKey(key) => pem::encode(
-                "ENCRYPTED PRIVATE KEY",
-                &key.to_encrypted_pkcs8_der_with(password, iterations)?,
-            )
-            .into_bytes(),
+            Task::Done(bytes) => bytes,
+            Task::EncryptedKey(key) => Zeroizing::new(
+                pem::encode(
+                    "ENCRYPTED PRIVATE KEY",
+                    &key.to_encrypted_pkcs8_der_with(password, iterations)?,
+                )
+                .into_bytes(),
+            ),
             Task::Pkcs12 {
                 key,
                 chain,
                 name,
                 legacy,
-            } => {
-                pkcs12::write_pfx_with(key.as_deref(), &chain, &name, password, legacy, iterations)?
-            }
+            } => Zeroizing::new(pkcs12::write_pfx_with(
+                key.as_deref(),
+                &chain,
+                &name,
+                password,
+                legacy,
+                iterations,
+            )?),
         })
     }
 }
@@ -941,14 +949,14 @@ impl Workspace {
         chain
     }
 
-    /// The bytes of `id` in `format`. `password` is needed by the formats
-    /// that encrypt.
+    /// The bytes of `id` in `format`, wiped when dropped. `password` is
+    /// needed by the formats that encrypt.
     pub fn export(
         &self,
         id: &ItemId,
         format: ExportFormat,
         password: Option<&str>,
-    ) -> Result<Vec<u8>, WorkspaceError> {
+    ) -> Result<Zeroizing<Vec<u8>>, WorkspaceError> {
         self.export_with(id, format, password, PBES2_ITERATIONS)
     }
 
@@ -960,7 +968,7 @@ impl Workspace {
         format: ExportFormat,
         password: Option<&str>,
         iterations: u32,
-    ) -> Result<Vec<u8>, WorkspaceError> {
+    ) -> Result<Zeroizing<Vec<u8>>, WorkspaceError> {
         self.prepare_export(id, format)?
             .run_with(password, iterations)
     }
@@ -2586,7 +2594,9 @@ mod tests {
                 .unwrap();
         sendable(&task);
         let chain = p.ws.export(&p.leaf, ExportFormat::PemChain, None).unwrap();
-        assert_eq!(task.run(None).unwrap(), chain);
+        // Bytes that may be a private key are wiped when dropped.
+        let bytes: Zeroizing<Vec<u8>> = task.run(None).unwrap();
+        assert_eq!(bytes, chain);
         // A format that encrypts runs on another thread, after the workspace
         // is gone.
         let task =
@@ -2621,15 +2631,15 @@ mod tests {
         let blocks = parse_blocks(&pem).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].label, "CERTIFICATE");
-        assert_eq!(blocks[0].der, leaf.der);
+        assert_eq!(*blocks[0].der, leaf.der);
         assert_eq!(
-            p.ws.export(&p.leaf, ExportFormat::Der, None).unwrap(),
+            *p.ws.export(&p.leaf, ExportFormat::Der, None).unwrap(),
             leaf.der
         );
 
         let chain =
             parse_blocks(&p.ws.export(&p.leaf, ExportFormat::PemChain, None).unwrap()).unwrap();
-        let ders: Vec<_> = chain.iter().map(|b| b.der.clone()).collect();
+        let ders: Vec<_> = chain.iter().map(|b| b.der.to_vec()).collect();
         assert_eq!(ders, vec![leaf.der.clone(), root.der.clone()]);
 
         let p7b = p.ws.export(&p.leaf, ExportFormat::Pkcs7, None).unwrap();
@@ -2692,12 +2702,14 @@ mod tests {
         );
 
         assert_eq!(
-            p.ws.export(&p.leaf_key, ExportFormat::PublicKeyDer, None)
+            *p.ws
+                .export(&p.leaf_key, ExportFormat::PublicKeyDer, None)
                 .unwrap(),
             spki
         );
         assert_eq!(
-            p.ws.export(&p.leaf, ExportFormat::PublicKeyDer, None)
+            *p.ws
+                .export(&p.leaf, ExportFormat::PublicKeyDer, None)
                 .unwrap(),
             spki
         );
@@ -2708,7 +2720,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (public[0].label.as_str(), &public[0].der),
+            (public[0].label.as_str(), &*public[0].der),
             ("PUBLIC KEY", &spki)
         );
 

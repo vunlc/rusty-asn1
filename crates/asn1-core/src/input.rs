@@ -2,6 +2,7 @@
 
 use base64ct::{Base64, Encoding};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -20,6 +21,26 @@ pub struct Decoded {
     pub pem_labels: Vec<String>,
 }
 
+/// `Decoded` for input that may be a private key: its bytes are wiped when
+/// dropped, as is every buffer used to decode them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretDecoded {
+    pub bytes: Zeroizing<Vec<u8>>,
+    pub format: InputFormat,
+    pub pem_labels: Vec<String>,
+}
+
+impl From<SecretDecoded> for Decoded {
+    /// Moves the bytes out, without a copy; they are no longer wiped.
+    fn from(mut d: SecretDecoded) -> Decoded {
+        Decoded {
+            bytes: std::mem::take(&mut *d.bytes),
+            format: d.format,
+            pem_labels: d.pem_labels,
+        }
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum InputError {
     #[error("This file is {:.1} MB. Rusty ASN.1 opens files up to 16 MiB.", *.0 as f64 / (1024.0 * 1024.0))]
@@ -32,6 +53,12 @@ pub enum InputError {
 
 /// Decodes file bytes: DER as-is, otherwise as text (PEM, hex, Base64).
 pub fn decode_input(raw: &[u8]) -> Result<Decoded, InputError> {
+    decode_input_secret(raw).map(Decoded::from)
+}
+
+/// `decode_input` for bytes that may be a private key: the result, and every
+/// copy made on the way, is wiped when dropped.
+pub fn decode_input_secret(raw: &[u8]) -> Result<SecretDecoded, InputError> {
     if raw.len() > MAX_INPUT_BYTES {
         return Err(InputError::TooLarge(raw.len()));
     }
@@ -40,20 +67,25 @@ pub fn decode_input(raw: &[u8]) -> Result<Decoded, InputError> {
     }
     // Text first: a BOM, or valid UTF-8, that decodes as PEM/hex/Base64 is
     // text even when its ASCII bytes happen to parse as ASN.1.
-    let text = match text_from_bom(raw) {
-        Some(t) => t,
-        None => std::str::from_utf8(raw).ok().map(str::to_owned),
+    let utf16;
+    let text = match utf16_text(raw) {
+        Some(t) => {
+            utf16 = t;
+            utf16.as_ref().map(|t| t.as_str())
+        }
+        // UTF-8, with or without a BOM (`decode_text` drops it).
+        None => std::str::from_utf8(raw).ok(),
     };
     let mut text_err = InputError::NotRecognised;
-    if let Some(t) = &text {
-        match decode_text(t) {
+    if let Some(t) = text {
+        match decode_text_secret(t) {
             Ok(d) => return Ok(d),
             Err(e) => text_err = e,
         }
     }
     if crate::parse::is_plausible_der(raw) {
-        return Ok(Decoded {
-            bytes: raw.to_vec(),
+        return Ok(SecretDecoded {
+            bytes: Zeroizing::new(raw.to_vec()),
             format: InputFormat::Der,
             pem_labels: Vec::new(),
         });
@@ -61,37 +93,44 @@ pub fn decode_input(raw: &[u8]) -> Result<Decoded, InputError> {
     Err(text_err)
 }
 
-/// Decodes UTF-16 (either endianness) or UTF-8 text announced by a BOM.
-/// `None` when there is no BOM; `Some(None)` when the text is invalid.
-fn text_from_bom(raw: &[u8]) -> Option<Option<String>> {
-    let utf16 = |body: &[u8], le: bool| {
-        if !body.len().is_multiple_of(2) {
-            return None;
-        }
-        let units: Vec<u16> = body
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| {
-                if le {
-                    u16::from_le_bytes([c[0], c[1]])
-                } else {
-                    u16::from_be_bytes([c[0], c[1]])
-                }
-            })
-            .collect();
-        String::from_utf16(&units).ok()
+/// Decodes UTF-16 (either endianness) text announced by a BOM. `None` when
+/// there is no UTF-16 BOM; `Some(None)` when the text is invalid.
+fn utf16_text(raw: &[u8]) -> Option<Option<Zeroizing<String>>> {
+    let (body, le) = match raw {
+        [0xff, 0xfe, body @ ..] if !body.is_empty() => (body, true),
+        [0xfe, 0xff, body @ ..] if !body.is_empty() => (body, false),
+        _ => return None,
     };
-    match raw {
-        [0xff, 0xfe, body @ ..] if !body.is_empty() => Some(utf16(body, true)),
-        [0xfe, 0xff, body @ ..] if !body.is_empty() => Some(utf16(body, false)),
-        [0xef, 0xbb, 0xbf, ..] => Some(std::str::from_utf8(raw).ok().map(str::to_owned)),
-        _ => None,
+    if !body.len().is_multiple_of(2) {
+        return Some(None);
     }
+    let units = body.as_chunks::<2>().0.iter().map(|c| {
+        if le {
+            u16::from_le_bytes(*c)
+        } else {
+            u16::from_be_bytes(*c)
+        }
+    });
+    // A UTF-16 unit is at most 3 bytes of UTF-8, so the text never grows
+    // past this (which would leave unwiped copies).
+    let mut text = Zeroizing::new(String::with_capacity(body.len() / 2 * 3));
+    for c in char::decode_utf16(units) {
+        match c {
+            Ok(c) => text.push(c),
+            Err(_) => return Some(None),
+        }
+    }
+    Some(Some(text))
 }
 
 /// Decodes pasted text (PEM, hex or Base64); never treats input as DER.
 pub fn decode_text(text: &str) -> Result<Decoded, InputError> {
+    decode_text_secret(text).map(Decoded::from)
+}
+
+/// `decode_text` for text that may be a private key, as
+/// `decode_input_secret`.
+pub fn decode_text_secret(text: &str) -> Result<SecretDecoded, InputError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.len() > MAX_INPUT_BYTES {
         return Err(InputError::TooLarge(text.len()));
@@ -103,14 +142,14 @@ pub fn decode_text(text: &str) -> Result<Decoded, InputError> {
         return decode_pem(text);
     }
     if let Some(bytes) = decode_hex(text) {
-        return Ok(Decoded {
+        return Ok(SecretDecoded {
             bytes,
             format: InputFormat::Hex,
             pem_labels: Vec::new(),
         });
     }
     if let Some(bytes) = decode_base64(text) {
-        return Ok(Decoded {
+        return Ok(SecretDecoded {
             bytes,
             format: InputFormat::Base64,
             pem_labels: Vec::new(),
@@ -119,11 +158,12 @@ pub fn decode_text(text: &str) -> Result<Decoded, InputError> {
     Err(InputError::NotRecognised)
 }
 
-pub(crate) fn decode_pem(text: &str) -> Result<Decoded, InputError> {
+pub(crate) fn decode_pem(text: &str) -> Result<SecretDecoded, InputError> {
     const BEGIN: &str = "-----BEGIN ";
     const END: &str = "-----END ";
     const DASHES: &str = "-----";
-    let mut bytes = Vec::new();
+    // Every block decodes to at most 3/4 of its text: room for all of them.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(text.len() / 4 * 3 + 3));
     let mut labels = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find(BEGIN) {
@@ -133,7 +173,7 @@ pub(crate) fn decode_pem(text: &str) -> Result<Decoded, InputError> {
         let body_start = &after[label_end + DASHES.len()..];
         let body_end = body_start.find(END).ok_or(InputError::NotRecognised)?;
         let body = &body_start[..body_end];
-        bytes.extend(decode_base64(body).ok_or(InputError::NotRecognised)?);
+        bytes.extend_from_slice(&decode_base64(body).ok_or(InputError::NotRecognised)?);
         labels.push(label);
         let tail = &body_start[body_end + END.len()..];
         rest = tail.find(DASHES).map_or("", |i| &tail[i + DASHES.len()..]);
@@ -141,15 +181,17 @@ pub(crate) fn decode_pem(text: &str) -> Result<Decoded, InputError> {
     if labels.is_empty() {
         return Err(InputError::NotRecognised);
     }
-    Ok(Decoded {
+    Ok(SecretDecoded {
         bytes,
         format: InputFormat::Pem,
         pem_labels: labels,
     })
 }
 
-pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    let mut cleaned = String::with_capacity(text.len());
+/// Hex digits, with whitespace, `:` or `,` between bytes and optional `0x`
+/// prefixes. The buffers are sized up front and wiped when dropped.
+pub(crate) fn decode_hex(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut cleaned = Zeroizing::new(String::with_capacity(text.len()));
     // Split on separators so `0x` prefixes can be dropped per token.
     for token in text.split(|c: char| c.is_whitespace() || c == ':' || c == ',') {
         let token = token
@@ -161,15 +203,23 @@ pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
     if cleaned.is_empty() || !cleaned.len().is_multiple_of(2) {
         return None;
     }
-    hex::decode(&cleaned).ok()
+    let mut bytes = Zeroizing::new(vec![0u8; cleaned.len() / 2]);
+    hex::decode_to_slice(cleaned.as_bytes(), &mut bytes).ok()?;
+    Some(bytes)
 }
 
-pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+/// Base64 with any whitespace. The buffers are sized up front and wiped
+/// when dropped.
+pub(crate) fn decode_base64(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut cleaned = Zeroizing::new(String::with_capacity(text.len()));
+    cleaned.extend(text.chars().filter(|c| !c.is_whitespace()));
     if cleaned.is_empty() {
         return None;
     }
-    Base64::decode_vec(&cleaned).ok()
+    let mut bytes = Zeroizing::new(vec![0u8; cleaned.len() / 4 * 3 + 3]);
+    let len = Base64::decode(cleaned.as_bytes(), &mut bytes).ok()?.len();
+    bytes.truncate(len);
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -245,6 +295,43 @@ mod tests {
             assert!(decode_text(bad).is_err(), "{bad}");
         }
     }
+    /// FW-2: the secret variants are `Zeroizing` (this fails to compile
+    /// otherwise) and decode exactly as the plain ones do.
+    #[test]
+    fn secret_decoding_matches_and_is_wiped() {
+        let pem = "-----BEGIN A-----\nMAMCAQE=\n-----END A-----\n-----BEGIN B-----\nMAMCAQI=\n-----END B-----\n";
+        let utf16: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain("30 03 02 01 01".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let inputs: [&[u8]; 7] = [
+            pem.as_bytes(),
+            b"30 03 02 01 01",
+            b"0x30, 0x03, 0x02, 0x01, 0x01",
+            b"MAMCAQE=",
+            &[0x30, 3, 2, 1, 1],
+            &utf16,
+            b"\xef\xbb\xbf30 03 02 01 01",
+        ];
+        for raw in inputs {
+            let secret = decode_input_secret(raw).unwrap();
+            let bytes: &Zeroizing<Vec<u8>> = &secret.bytes;
+            let plain = decode_input(raw).unwrap();
+            assert_eq!(**bytes, plain.bytes, "{raw:?}");
+            assert_eq!(secret.format, plain.format);
+            assert_eq!(secret.pem_labels, plain.pem_labels);
+        }
+        for bad in [&b"MAMCAQ"[..], b"30 0", &[0xff, 0xfe, 0x00, 0xd8], b""] {
+            assert_eq!(
+                decode_input_secret(bad).err(),
+                decode_input(bad).err(),
+                "{bad:?}"
+            );
+        }
+        let text: Zeroizing<Vec<u8>> = decode_text_secret("02 01 2a").unwrap().bytes;
+        assert_eq!(*text, [2, 1, 0x2a]);
+    }
+
     #[test]
     fn decode_input_rejects_oversize() {
         let big = vec![0u8; MAX_INPUT_BYTES + 1];

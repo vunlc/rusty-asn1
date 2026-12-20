@@ -361,9 +361,7 @@ pub fn export_to(
         Err(e) => return finish_export(app, &name, path, private, Err(e.to_string())),
     };
     let run = |task: pki_core::workspace::ExportTask, password: Option<&str>| {
-        task.run(password)
-            .map(Zeroizing::new)
-            .map_err(|e| e.to_string())
+        task.run(password).map_err(|e| e.to_string())
     };
     if !format.needs_password() {
         let bytes = run(task, None);

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use asn1_core::input::{MAX_INPUT_BYTES, decode_input};
+use asn1_core::input::{MAX_INPUT_BYTES, decode_input_secret};
 use zeroize::Zeroizing;
 
 use crate::ber;
@@ -155,9 +155,10 @@ pub(crate) fn classify(raw: &[u8]) -> Result<Classified, KeyError> {
         }
         return Ok(out);
     }
-    // The file may be a key, so its decoded bytes are wiped when dropped.
-    let bytes = match decode_input(raw) {
-        Ok(decoded) => Zeroizing::new(decoded.bytes),
+    // The file may be a key, so its decoded bytes, and every copy made while
+    // decoding them, are wiped when dropped.
+    let bytes = match decode_input_secret(raw) {
+        Ok(decoded) => decoded.bytes,
         // BER that the DER sniffing in `decode_input` doesn't accept.
         Err(_) => match ber::to_der_zeroizing(raw) {
             Ok(der) => der,
@@ -214,7 +215,7 @@ fn classify_der(bytes: &[u8], out: &mut Classified) {
                 block: PemBlock {
                     label: "ENCRYPTED PRIVATE KEY".into(),
                     headers: Vec::new(),
-                    der: der.to_vec(),
+                    der: Zeroizing::new(der.to_vec()),
                 },
             });
             return;

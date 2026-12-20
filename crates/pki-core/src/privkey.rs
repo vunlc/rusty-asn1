@@ -850,7 +850,7 @@ mod tests {
         let block = pem::PemBlock {
             label: "x\\\u{202e}y".into(),
             headers: Vec::new(),
-            der: vec![0x30, 0x00],
+            der: vec![0x30, 0x00].into(),
         };
         assert_eq!(
             PrivateKey::from_pem_block(&block).unwrap_err().to_string(),
@@ -998,7 +998,11 @@ mod tests {
     }
 
     fn pem_der(name: &str) -> Vec<u8> {
-        pem::parse_blocks(&raw(name)).unwrap().remove(0).der
+        pem::parse_blocks(&raw(name))
+            .unwrap()
+            .remove(0)
+            .der
+            .to_vec()
     }
 
     #[test]
@@ -1018,7 +1022,7 @@ mod tests {
         let block = pem::PemBlock {
             label: "DSA PRIVATE KEY".into(),
             headers: vec![],
-            der: der.clone(),
+            der: der.clone().into(),
         };
         let parsed = PrivateKey::from_pem_block(&block).unwrap();
         assert_eq!(parsed.format, KeyFormat::DsaTraditional);
@@ -1045,7 +1049,7 @@ mod tests {
             let pem_text = key.storage_pem().unwrap();
             assert!(pem_text.starts_with("-----BEGIN PRIVATE KEY-----\n"));
             let blocks = pem::parse_blocks(pem_text.as_bytes()).unwrap();
-            assert_eq!(blocks[0].der, *der);
+            assert_eq!(blocks[0].der, der);
         }
     }
 
@@ -1278,7 +1282,7 @@ mod tests {
         let cert = pem::PemBlock {
             label: "CERTIFICATE".into(),
             headers: vec![],
-            der: vec![0x30, 0x00],
+            der: vec![0x30, 0x00].into(),
         };
         let e = PrivateKey::from_pem_block(&cert).unwrap_err();
         assert_eq!(
