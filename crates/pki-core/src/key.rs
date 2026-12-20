@@ -87,7 +87,7 @@ pub struct Spki {
     pub key: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DsaParams {
     pub p: Vec<u8>,
     pub q: Vec<u8>,

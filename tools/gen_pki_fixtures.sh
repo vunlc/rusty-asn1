@@ -230,6 +230,7 @@ sign nested-s3.pem 'Rusty Nested X2 CA' nested-s3.key crlsigner_ext 0x11 root.pe
 LAST=20250601000000Z
 
 # crl NAME CA.pem CAKEY NEXTUPDATE EXT_SECTION INDEX_FILE
+# LAST_UPDATE overrides the lastUpdate (thisUpdate) date.
 crl() {
     name=$1; ca=$2; cakey=$3; next=$4; sect=$5; idx=$6
     printf '01\n' > crlnumber
@@ -267,7 +268,7 @@ fullname = URI:http://crl.example.test/int.crl
 onlysomereasons = keyCompromise
 EOF
     "$O" ca -gencrl -config "ca-$name.cnf" -cert "$ca" -keyfile "$cakey" \
-        -crl_lastupdate "$LAST" -crl_nextupdate "$next" -out "$OUT/$name.crl"
+        -crl_lastupdate "${LAST_UPDATE:-$LAST}" -crl_nextupdate "$next" -out "$OUT/$name.crl"
 }
 
 : > empty.txt
@@ -287,6 +288,11 @@ crl signer-sub signer-sub.pem signer-sub.key $NA crl_plain "$W/empty.txt"
 crl int-by-nested-s1 nested-s1.pem nested-s1.key $NA crl_plain "$W/revoked.txt"
 crl nested-x1-by-s2 nested-s2.pem nested-s2.key $NA crl_plain "$W/empty.txt"
 crl nested-x2-by-s3 nested-s3.pem nested-s3.key $NA crl_plain "$W/empty.txt"
+# An older, empty CRL from the Issuing CA (issued before int-by-signer.crl,
+# which revokes leaf-revoked), and a root CRL that covers only CA
+# certificates, so not the CA:FALSE CRL signer.
+crl root-idp-ca-only root.pem root.key $NA idp_ca "$W/empty.txt"
+LAST_UPDATE=20250101000000Z crl int-empty-old int.pem int.key $NA crl_plain "$W/empty.txt"
 
 # ---- bundles, CSR -----------------------------------------------------------------
 
@@ -313,6 +319,9 @@ printf 'R\t%s\t%s,keyCompromise\t1001\tunknown\t%s\n' \
     -reqin ocsp-req-revoked.der -respout ocsp-revoked.der -ndays 36500 >/dev/null 2>&1
 "$O" ocsp -index ocsp-index.txt -rsigner ocsp-responder.pem -rkey ocsp.key -CA int.pem \
     -reqin ocsp-req.der -respout ocsp-delegated.der -ndays 36500 >/dev/null 2>&1
+# A good answer without nextUpdate (no -ndays): current for a day only.
+"$O" ocsp -index ocsp-index.txt -rsigner int.pem -rkey int.key -CA int.pem \
+    -reqin ocsp-req.der -respout ocsp-good-no-next.der >/dev/null 2>&1
 
 # ---- old dates, one self-signed certificate per signature algorithm ----------------------------
 
@@ -365,7 +374,8 @@ for f in root int leaf leaf-revoked leaf-critical-unknown int2 leaf2 int-policym
     cp "$f.pem" "$OUT/$f.pem"
 done
 for f in root.key int.key leaf.sha256 leaf.sha1 bundle.pem chain.p7b req.csr \
-    ocsp-req.der ocsp-good.der ocsp-revoked.der ocsp-delegated.der sig-p256-tampered.der; do
+    ocsp-req.der ocsp-good.der ocsp-good-no-next.der ocsp-revoked.der ocsp-delegated.der \
+    sig-p256-tampered.der; do
     cp "$f" "$OUT/$f"
 done
 # Responses from delegated responders that must be refused.

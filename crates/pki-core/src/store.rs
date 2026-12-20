@@ -1,8 +1,8 @@
 //! Where path building finds certificates: sources of intermediates and the
 //! set of trust anchors.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::cert::Certificate;
@@ -10,6 +10,20 @@ use crate::name::NameKey;
 
 /// A place path building can look for issuers. M3's workspace becomes one more
 /// source next to the pools built from open documents and fetched files.
+///
+/// # Contract
+///
+/// Every source, M3's workspace included, must keep two promises that
+/// validation relies on:
+///
+/// - [`issuers_of`](CertSource::issuers_of) depends only on `cert`'s issuer
+///   name: two certificates whose issuer names match (RFC 5280 §7.1) get the
+///   same answer. Path building shares one lookup by every certificate with
+///   a matching issuer name (`build::LookupCache`), and the separate CRL
+///   signer search caches its result by issuer name.
+/// - Within one validation it is deterministic: asked again, it gives the
+///   same certificates in the same order. So it must not change, or do I/O
+///   whose result may differ, while a validation runs; snapshot first.
 pub trait CertSource: Send + Sync {
     /// Where the certificates come from, shown next to each certificate of a path.
     fn label(&self) -> &str;
@@ -105,9 +119,19 @@ impl CertSource for CertPool {
 }
 
 /// The certificates the user trusts, deduplicated by SHA-256 fingerprint.
+///
+/// Some may be trusted for TLS only: the operating system's trust store
+/// lists roots trusted for websites, so its roots anchor only
+/// [`Purpose::TlsServer`], [`Purpose::TlsClient`] and [`Purpose::Any`].
+///
+/// [`Purpose::TlsServer`]: crate::validate::Purpose::TlsServer
+/// [`Purpose::TlsClient`]: crate::validate::Purpose::TlsClient
+/// [`Purpose::Any`]: crate::validate::Purpose::Any
 pub struct TrustAnchors {
     label: String,
     certs: Deduped,
+    /// Fingerprints of the anchors trusted for TLS only.
+    tls_only: HashSet<[u8; 32]>,
 }
 
 impl TrustAnchors {
@@ -115,7 +139,22 @@ impl TrustAnchors {
         TrustAnchors {
             label: label.into(),
             certs: Deduped::new(certs),
+            tls_only: HashSet::new(),
         }
+    }
+
+    /// Anchors trusted for TLS only, such as the OS trust store's roots.
+    pub fn new_tls_only(label: impl Into<String>, certs: Vec<Arc<Certificate>>) -> Self {
+        let tls_only = certs.iter().map(|c| c.fingerprint_sha256()).collect();
+        TrustAnchors {
+            tls_only,
+            ..TrustAnchors::new(label, certs)
+        }
+    }
+
+    /// Whether `cert` is an anchor trusted for TLS only.
+    pub fn is_tls_only(&self, cert: &Certificate) -> bool {
+        self.tls_only.contains(&cert.fingerprint_sha256())
     }
 
     pub fn label(&self) -> &str {
@@ -142,13 +181,32 @@ impl TrustAnchors {
     }
 
     /// Both sets of anchors under a new label: `self`'s first, then those of
-    /// `other` that are not already present.
+    /// `other` that are not already present. An anchor is trusted for TLS
+    /// only when every set that has it says so.
     pub fn merge(self, other: TrustAnchors, label: String) -> TrustAnchors {
+        let in_both = |fp: &[u8; 32], set: &TrustAnchors| set.get(fp).is_some();
+        let mut tls_only: HashSet<[u8; 32]> = self
+            .tls_only
+            .iter()
+            .filter(|fp| !in_both(fp, &other) || other.tls_only.contains(*fp))
+            .copied()
+            .collect();
+        tls_only.extend(
+            other
+                .tls_only
+                .iter()
+                .filter(|fp| !in_both(fp, &self))
+                .copied(),
+        );
         let mut certs = self.certs;
         for cert in other.certs.certs {
             certs.push(cert);
         }
-        TrustAnchors { label, certs }
+        TrustAnchors {
+            label,
+            certs,
+            tls_only,
+        }
     }
 }
 
@@ -266,5 +324,24 @@ mod tests {
             ["Rusty Test Root CA", "Rusty Test Issuing CA", "Old 1950"]
         );
         assert!(m.contains(&c("old-1950.pem")));
+        assert!(!m.is_tls_only(&c("root.pem")));
+    }
+
+    #[test]
+    fn tls_only_anchors_stay_tls_only_unless_also_chosen() {
+        let os = || TrustAnchors::new_tls_only("OS trust store", vec![c("root.pem"), c("int.pem")]);
+        assert!(os().is_tls_only(&c("root.pem")));
+        assert!(!TrustAnchors::new("t", vec![c("root.pem")]).is_tls_only(&c("root.pem")));
+        // A root the user also chose in a file is trusted for every purpose,
+        // whichever side of the merge it is on.
+        let file = || TrustAnchors::new("anchors.pem", vec![c("int.pem"), c("old-1950.pem")]);
+        for m in [
+            os().merge(file(), "both".into()),
+            file().merge(os(), "both".into()),
+        ] {
+            assert!(m.is_tls_only(&c("root.pem")));
+            assert!(!m.is_tls_only(&c("int.pem")));
+            assert!(!m.is_tls_only(&c("old-1950.pem")));
+        }
     }
 }

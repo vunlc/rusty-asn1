@@ -16,7 +16,7 @@ use x509_cert::certificate::Rfc5280;
 use x509_cert::serial_number::SerialNumber;
 use x509_ocsp::{
     CertId, CertStatus, OcspGeneralizedTime, OcspRequest, OcspResponse, OcspResponseStatus,
-    Request, ResponseData, TbsRequest, Version,
+    Request, ResponseData, SingleResponse, TbsRequest, Version,
 };
 
 use crate::alg::read_algorithm;
@@ -38,8 +38,33 @@ pub enum OcspStatus {
     Unknown,
 }
 
+/// A checked answer and the period it is current for.
+#[derive(Debug, Clone)]
+pub struct OcspAnswer {
+    pub status: OcspStatus,
+    pub this_update: DateTime<Utc>,
+    pub next_update: Option<DateTime<Utc>>,
+}
+
 /// How far thisUpdate and nextUpdate may be off the validation time.
 const CLOCK_SKEW: Duration = Duration::minutes(5);
+
+/// How long an answer without nextUpdate stays current after its
+/// thisUpdate. Requests carry no nonce and travel over plain HTTP, so an
+/// answer that never expires could be replayed for ever (final review I1).
+const NO_NEXT_UPDATE_LIFETIME: Duration = Duration::hours(24);
+
+/// Whether an answer issued at `this_update`, to be replaced by
+/// `next_update`, is current at `time`, give or take [`CLOCK_SKEW`]. Without
+/// a nextUpdate it is current for [`NO_NEXT_UPDATE_LIFETIME`].
+pub(crate) fn is_current(
+    this_update: DateTime<Utc>,
+    next_update: Option<DateTime<Utc>>,
+    time: DateTime<Utc>,
+) -> bool {
+    let until = next_update.unwrap_or(this_update + NO_NEXT_UPDATE_LIFETIME);
+    this_update <= time + CLOCK_SKEW && time - CLOCK_SKEW <= until
+}
 
 /// At most this many certificates in a response are tried as the responder.
 const MAX_RESPONDER_CERTS: usize = 8;
@@ -60,8 +85,9 @@ fn serial_tlv(cert: &Certificate) -> Vec<u8> {
     out
 }
 
-/// The OCSP request for `cert`, or `None` when its serial number is too long
-/// for the request types (more than 21 bytes).
+/// An unsigned OCSP request without a nonce for `cert`, issued by `issuer`,
+/// with a SHA-1 CertID, or `None` when its serial number is too long for the
+/// request types (more than 21 bytes).
 pub(crate) fn try_build_request(cert: &Certificate, issuer: &Certificate) -> Option<Vec<u8>> {
     let serial_number = SerialNumber::<Rfc5280>::from_der(&serial_tlv(cert)).ok()?;
     let req_cert = CertId {
@@ -86,12 +112,6 @@ pub(crate) fn try_build_request(cert: &Certificate, issuer: &Certificate) -> Opt
         optional_signature: None,
     };
     request.to_der().ok()
-}
-
-/// An unsigned OCSP request without a nonce for `cert`, issued by `issuer`,
-/// with a SHA-1 CertID. Empty if the serial number is too long to encode.
-pub fn build_request(cert: &Certificate, issuer: &Certificate) -> Vec<u8> {
-    try_build_request(cert, issuer).unwrap_or_default()
 }
 
 fn status_name(status: OcspResponseStatus) -> &'static str {
@@ -219,13 +239,31 @@ fn delegated_signer(
         })
 }
 
+/// The answer about `cert` of `issuer` among `responses`. When several
+/// answer about it, a revocation wins, then "unknown", so a response that
+/// contradicts itself never reads as good (final review M2).
+fn single_for<'a>(
+    responses: &'a [SingleResponse],
+    cert: &Certificate,
+    issuer: &Certificate,
+) -> Option<&'a SingleResponse> {
+    responses
+        .iter()
+        .filter(|s| cert_id_matches(&s.cert_id, cert, issuer))
+        .min_by_key(|s| match s.cert_status {
+            CertStatus::Revoked(_) => 0,
+            CertStatus::Unknown(_) => 1,
+            CertStatus::Good(_) => 2,
+        })
+}
+
 /// Checks an OCSPResponse about `cert`, issued by `issuer`, at `time`.
 pub fn check_response(
     der: &[u8],
     cert: &Certificate,
     issuer: &Certificate,
     time: DateTime<Utc>,
-) -> Result<OcspStatus, String> {
+) -> Result<OcspAnswer, String> {
     let response = OcspResponse::from_der(der).map_err(|_| unreadable())?;
     if response.response_status != OcspResponseStatus::Successful {
         return Err(format!(
@@ -254,10 +292,7 @@ pub fn check_response(
             "The OCSP response has a critical extension Rusty ASN.1 doesn't understand.".into(),
         );
     }
-    let single = data
-        .responses
-        .iter()
-        .find(|s| cert_id_matches(&s.cert_id, cert, issuer))
+    let single = single_for(&data.responses, cert, issuer)
         .ok_or_else(|| "The OCSP response is about another certificate.".to_string())?;
     if single
         .single_extensions
@@ -271,10 +306,10 @@ pub fn check_response(
     }
     let this_update = to_chrono(&single.this_update)?;
     let next_update = single.next_update.as_ref().map(to_chrono).transpose()?;
-    if this_update > time + CLOCK_SKEW || next_update.is_some_and(|n| n < time - CLOCK_SKEW) {
+    if !is_current(this_update, next_update, time) {
         return Err("The OCSP response is out of date.".into());
     }
-    Ok(match &single.cert_status {
+    let status = match &single.cert_status {
         CertStatus::Good(_) => OcspStatus::Good,
         CertStatus::Unknown(_) => OcspStatus::Unknown,
         CertStatus::Revoked(info) => OcspStatus::Revoked {
@@ -283,6 +318,11 @@ pub fn check_response(
                 .revocation_reason
                 .and_then(|r| RevocationReason::from_code(r as u8)),
         },
+    };
+    Ok(OcspAnswer {
+        status,
+        this_update,
+        next_update,
     })
 }
 
@@ -299,6 +339,16 @@ mod tests {
         std::fs::read(fixture_path(name)).unwrap()
     }
 
+    /// [`check_response`]'s status alone.
+    fn check_status(
+        der: &[u8],
+        cert: &Certificate,
+        issuer: &Certificate,
+        time: DateTime<Utc>,
+    ) -> Result<OcspStatus, String> {
+        check_response(der, cert, issuer, time).map(|a| a.status)
+    }
+
     fn t(day: &str) -> DateTime<Utc> {
         format!("{day}T00:00:00Z").parse().unwrap()
     }
@@ -306,7 +356,7 @@ mod tests {
     #[test]
     fn ocsp_request_matches_openssl() {
         assert_eq!(
-            build_request(&cert("leaf.pem"), &cert("int.pem")),
+            try_build_request(&cert("leaf.pem"), &cert("int.pem")).unwrap(),
             raw("ocsp-req.der")
         );
     }
@@ -315,7 +365,7 @@ mod tests {
     fn ocsp_responses() {
         let t = t("2040-01-01");
         assert!(matches!(
-            check_response(
+            check_status(
                 &raw("ocsp-good.der"),
                 &cert("leaf.pem"),
                 &cert("int.pem"),
@@ -324,7 +374,7 @@ mod tests {
             Ok(OcspStatus::Good)
         ));
         assert!(matches!(
-            check_response(
+            check_status(
                 &raw("ocsp-revoked.der"),
                 &cert("leaf-revoked.pem"),
                 &cert("int.pem"),
@@ -333,7 +383,7 @@ mod tests {
             Ok(OcspStatus::Revoked { .. })
         ));
         assert!(matches!(
-            check_response(
+            check_status(
                 &raw("ocsp-delegated.der"),
                 &cert("leaf.pem"),
                 &cert("int.pem"),
@@ -342,7 +392,7 @@ mod tests {
             Ok(OcspStatus::Good)
         ));
         assert!(
-            check_response(
+            check_status(
                 &raw("ocsp-good.der"),
                 &cert("leaf-revoked.pem"),
                 &cert("int.pem"),
@@ -355,7 +405,7 @@ mod tests {
     #[test]
     fn ocsp_responses_that_dont_count() {
         let (leaf, int) = (cert("leaf.pem"), cert("int.pem"));
-        let check = |der: &[u8], time| check_response(der, &leaf, &int, time);
+        let check = |der: &[u8], time| check_status(der, &leaf, &int, time);
         // Before thisUpdate (2026-12-19, from the clock when generated).
         assert_eq!(
             check(&raw("ocsp-good.der"), t("2026-06-01")).unwrap_err(),
@@ -373,7 +423,7 @@ mod tests {
         ));
         // Checked against another issuer.
         assert!(
-            check_response(
+            check_status(
                 &raw("ocsp-good.der"),
                 &leaf,
                 &cert("root.pem"),
@@ -415,7 +465,7 @@ mod tests {
 
     #[test]
     fn revoked_details() {
-        let r = check_response(
+        let r = check_status(
             &raw("ocsp-revoked.der"),
             &cert("leaf-revoked.pem"),
             &cert("int.pem"),
@@ -440,7 +490,7 @@ mod tests {
             ("ocsp-responder-othername.der", "issued under another name"),
         ] {
             assert_eq!(
-                check_response(
+                check_status(
                     &raw(fixture),
                     &cert("leaf.pem"),
                     &cert("int.pem"),
@@ -451,5 +501,74 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    #[test]
+    fn an_answer_without_next_update_is_current_for_a_day() {
+        // thisUpdate comes from the clock when the fixture was made
+        // (2026-12-20), and there is no nextUpdate: years later it can't
+        // show the certificate is good (final review I1).
+        let (leaf, int) = (cert("leaf.pem"), cert("int.pem"));
+        let der = raw("ocsp-good-no-next.der");
+        assert_eq!(
+            check_status(&der, &leaf, &int, t("2040-01-01")).unwrap_err(),
+            "The OCSP response is out of date."
+        );
+        let answer = check_response(&der, &leaf, &int, t("2026-12-21")).unwrap();
+        assert!(answer.next_update.is_none());
+        let day_later = answer.this_update + Duration::hours(24);
+        assert!(matches!(
+            check_status(&der, &leaf, &int, day_later),
+            Ok(OcspStatus::Good)
+        ));
+        assert!(check_status(&der, &leaf, &int, day_later + Duration::minutes(6)).is_err());
+    }
+
+    #[test]
+    fn currency_rules() {
+        let at = t("2026-06-01");
+        let h = Duration::hours;
+        // Within [thisUpdate, nextUpdate], with five minutes' skew each way.
+        assert!(is_current(at - h(1), Some(at + h(1)), at));
+        assert!(is_current(at + Duration::minutes(5), Some(at + h(1)), at));
+        assert!(!is_current(at + Duration::minutes(6), Some(at + h(1)), at));
+        assert!(is_current(at - h(2), Some(at - Duration::minutes(5)), at));
+        assert!(!is_current(at - h(2), Some(at - Duration::minutes(6)), at));
+        // No nextUpdate: a day from thisUpdate.
+        assert!(is_current(at - h(24), None, at));
+        assert!(!is_current(at - h(25), None, at));
+    }
+
+    /// The SingleResponses of a fixture response.
+    fn singles(name: &str) -> Vec<SingleResponse> {
+        let response = OcspResponse::from_der(&raw(name)).unwrap();
+        let inner = response.response_bytes.unwrap().response;
+        let signed = read_basic(inner.as_bytes()).unwrap();
+        ResponseData::from_der(signed.tbs).unwrap().responses
+    }
+
+    #[test]
+    fn a_response_that_contradicts_itself_is_never_good() {
+        // Final review M2: two answers about the same certificate, good and
+        // revoked, in either order.
+        let (leaf, int) = (cert("leaf.pem"), cert("int.pem"));
+        let good = singles("ocsp-good.der").remove(0);
+        let mut revoked = good.clone();
+        revoked.cert_status = singles("ocsp-revoked.der").remove(0).cert_status;
+        let mut unknown = good.clone();
+        unknown.cert_status = CertStatus::Unknown(der::asn1::Null);
+        for responses in [
+            vec![good.clone(), revoked.clone()],
+            vec![revoked.clone(), good.clone()],
+            vec![good.clone(), unknown.clone(), revoked.clone()],
+        ] {
+            let chosen = single_for(&responses, &leaf, &int).unwrap();
+            assert!(matches!(chosen.cert_status, CertStatus::Revoked(_)));
+        }
+        let responses = [good.clone(), unknown];
+        let chosen = single_for(&responses, &leaf, &int).unwrap();
+        assert!(matches!(chosen.cert_status, CertStatus::Unknown(_)));
+        let responses = [good];
+        assert!(single_for(&responses, &cert("leaf-revoked.pem"), &int).is_none());
     }
 }

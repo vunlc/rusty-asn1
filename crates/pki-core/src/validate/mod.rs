@@ -14,7 +14,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use const_oid::ObjectIdentifier;
 
-use crate::build::{BuildOptions, CandidatePath, build_paths};
+use crate::build::{BuildOptions, CandidatePath, build_paths_with};
 use crate::cert::Certificate;
 use crate::crl::Crl;
 use crate::oids;
@@ -64,6 +64,12 @@ impl Purpose {
         Purpose::ALL.into_iter().find(|p| p.id() == id)
     }
 
+    /// Whether validating for this purpose checks a hostname (TLS server
+    /// only); for the others any hostname given is ignored.
+    pub fn uses_hostname(self) -> bool {
+        self == Purpose::TlsServer
+    }
+
     /// The extended key usage that grants this purpose; `None` for `Any`.
     pub(crate) fn eku(self) -> Option<ObjectIdentifier> {
         match self {
@@ -102,6 +108,21 @@ pub struct OcspEvidence {
     /// An `Err` text is shown as it is (control characters aside), so any
     /// URL or name in it must already be escaped, as `FetchError` does.
     pub outcome: Result<crate::ocsp::OcspStatus, String>,
+    /// The answer's thisUpdate; `None` when there is no answer (an `Err`
+    /// outcome).
+    pub this_update: Option<DateTime<Utc>>,
+    /// The answer's nextUpdate, if it has one.
+    pub next_update: Option<DateTime<Utc>>,
+}
+
+impl OcspEvidence {
+    /// Whether the answer is current at `time` (with the same clock skew as
+    /// when it was checked). An answer without nextUpdate is current for a
+    /// day after its thisUpdate; no answer is never current.
+    pub fn is_current_at(&self, time: DateTime<Utc>) -> bool {
+        self.this_update
+            .is_some_and(|t| crate::ocsp::is_current(t, self.next_update, time))
+    }
 }
 
 /// Everything one validation needs. The time is always explicit.
@@ -173,6 +194,11 @@ pub struct Check {
     /// Set only on a failed revocation check where a CRL or OCSP responder
     /// says the certificate is revoked; it drives the Revoked badge.
     pub revoked: bool,
+    /// Set only on a revocation check that more or fresher evidence could
+    /// settle: no CRL was found or covers the certificate (Not checked, or a
+    /// failure under `Require`), or none of those on hand can be used (stale,
+    /// badly signed, …). "Fetch online…" looks for evidence then.
+    pub missing_evidence: bool,
 }
 
 impl Check {
@@ -182,6 +208,7 @@ impl Check {
             status,
             explanation: explanation.into(),
             revoked: false,
+            missing_evidence: false,
         }
     }
 
@@ -446,28 +473,22 @@ impl ValidationResult {
 /// path that was built can be Valid, so a missing path can only leave the
 /// result non-Valid.
 pub fn validate(input: &ValidationInput) -> ValidationResult {
-    let built = build_paths(
-        &input.target,
-        input.anchors,
-        &input.sources,
-        input.time,
-        &BuildOptions::default(),
-    );
-    validate_paths(built.paths, input, &revocation::RevocationCache::default())
+    validate_with(input, &revocation::ValidationCache::default())
 }
 
-/// [`validate`] with a revocation cache the caller can inspect.
-#[cfg(test)]
+/// [`validate`] with a cache the caller can inspect. Building ranks
+/// candidates with the cache's signature verifications, so paths reuse them.
 pub(crate) fn validate_with(
     input: &ValidationInput,
-    cache: &revocation::RevocationCache,
+    cache: &revocation::ValidationCache,
 ) -> ValidationResult {
-    let paths = build_paths(
+    let paths = build_paths_with(
         &input.target,
         input.anchors,
         &input.sources,
         input.time,
         &BuildOptions::default(),
+        &cache.signatures,
     )
     .paths;
     validate_paths(paths, input, cache)
@@ -478,7 +499,7 @@ pub(crate) fn validate_with(
 fn validate_paths(
     paths: Vec<CandidatePath>,
     input: &ValidationInput,
-    cache: &revocation::RevocationCache,
+    cache: &revocation::ValidationCache,
 ) -> ValidationResult {
     let mut results: Vec<ValidationResult> = paths
         .iter()
@@ -510,9 +531,10 @@ fn validate_paths(
     results.swap_remove(index)
 }
 
-/// Validates one candidate path (RFC 5280 §6.1).
-pub fn validate_path(path: &CandidatePath, input: &ValidationInput) -> ValidationResult {
-    path::validate_path_at(path, input, 0, &revocation::RevocationCache::default())
+/// Validates one candidate path (RFC 5280 §6.1), for tests.
+#[cfg(test)]
+fn validate_path(path: &CandidatePath, input: &ValidationInput) -> ValidationResult {
+    path::validate_path_at(path, input, 0, &revocation::ValidationCache::default())
 }
 
 #[cfg(test)]
@@ -612,6 +634,130 @@ mod tests {
 
     fn status(r: &ValidationResult, i: usize, kind: CheckKind) -> Status {
         find(r, i, kind).status
+    }
+
+    /// Copies of int.pem: the same key, distinct fingerprints.
+    fn int_copies(n: u8) -> Vec<Arc<Certificate>> {
+        let int = cert("int.pem");
+        (0..n)
+            .map(|i| {
+                let mut c = (*int).clone();
+                c.der.push(i);
+                c.rehash();
+                Arc::new(c)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_certificate_signature_is_verified_once_per_validation() {
+        // Final review I2: eight copies of int give eight paths for the
+        // leaf. Ranking and every path share one verification per
+        // (certificate, issuer key).
+        let s = Setup {
+            anchors: TrustAnchors::new("Test anchors", vec![cert("root.pem")]),
+            pool: CertPool::new("bundle.pem", int_copies(8)),
+        };
+        let before = crate::sig::verify_calls();
+        let r = validate(&s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01")));
+        let calls = crate::sig::verify_calls() - before;
+        assert_eq!(r.verdict, Verdict::Valid);
+        // The leaf under int's key once, and each copy under the root's.
+        assert_eq!(calls, 1 + 8);
+    }
+
+    #[test]
+    fn a_spent_signature_budget_is_a_limit_never_a_pass() {
+        let s = Setup::new(&["root.pem"], &["int.pem"]);
+        let input = s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01"));
+        let cache = revocation::ValidationCache::default();
+        assert_eq!(validate_with(&input, &cache).verdict, Verdict::Valid);
+        assert_eq!(cache.signatures.spent(), 2);
+        // Ranking spends the only verification on the leaf; the Issuing
+        // CA's own signature is then over budget.
+        let cache = revocation::ValidationCache::with_signature_budget(1);
+        let r = validate_with(&input, &cache);
+        assert_eq!(r.verdict, Verdict::Unsupported);
+        assert_eq!(status(&r, 0, CheckKind::Signature), Status::Pass);
+        assert_eq!(status(&r, 1, CheckKind::Signature), Status::Unsupported);
+        assert_eq!(
+            expl(&r, 1, CheckKind::Signature),
+            "Rusty ASN.1 reached a limit before it could check this signature: it checks at most 1024 certificate signatures in one validation."
+        );
+        assert_eq!(r.certs[1].link, Some(LinkStatus::SignatureUnsupported));
+    }
+
+    #[test]
+    fn look_alike_lattices_cost_one_verification_per_pair() {
+        // Final review I2: two certificates per level that share each
+        // level's key. Every path is validated, yet each (certificate,
+        // issuer key) is verified once.
+        let int2 = cert("int2.pem");
+        let mut pool = int_copies(2);
+        pool.extend((0..2u8).map(|i| {
+            let mut c = (*int2).clone();
+            c.der.push(i);
+            c.rehash();
+            Arc::new(c)
+        }));
+        let s = Setup {
+            anchors: TrustAnchors::new("Test anchors", vec![cert("root.pem")]),
+            pool: CertPool::new("bundle.pem", pool),
+        };
+        let input = s.input(cert("leaf2.pem"), Purpose::Any, t("2026-06-01"));
+        let cache = revocation::ValidationCache::default();
+        let r = validate_with(&input, &cache);
+        // (int's pathLenConstraint 0 fails the path; every signature is
+        // still checked.)
+        assert!(r.anchored);
+        assert_eq!(r.certs.len(), 4);
+        // leaf2 under int2's key (1), each int2 copy under int's key (2),
+        // each int copy under the root's key (2), over four paths.
+        assert_eq!(cache.signatures.spent(), 5);
+    }
+
+    #[test]
+    fn os_roots_anchor_only_tls_and_any_purpose() {
+        // Ruling F-c. sig-p256.pem has no key usage or extended key usage,
+        // so as its own anchor it passes every target check for every
+        // purpose; only where the anchor came from decides.
+        let target = cert("sig-p256.pem");
+        let run = |anchors: &TrustAnchors, purpose| {
+            let pool = CertPool::new("bundle.pem", Vec::new());
+            validate(&input_with(target.clone(), anchors, &pool, purpose))
+        };
+        let os = TrustAnchors::new_tls_only("OS trust store", vec![target.clone()]);
+        let file = TrustAnchors::new("anchors.pem", vec![target.clone()]);
+        for purpose in [Purpose::TlsServer, Purpose::TlsClient, Purpose::Any] {
+            let r = run(&os, purpose);
+            assert_eq!(
+                status(&r, 0, CheckKind::TrustAnchor),
+                Status::Pass,
+                "{purpose:?}"
+            );
+        }
+        for (purpose, what) in [
+            (Purpose::CodeSigning, "code signing"),
+            (Purpose::Email, "email"),
+        ] {
+            let r = run(&os, purpose);
+            assert_eq!(r.verdict, Verdict::Unsupported, "{purpose:?}");
+            assert_eq!(status(&r, 0, CheckKind::TrustAnchor), Status::Unsupported);
+            assert_eq!(
+                expl(&r, 0, CheckKind::TrustAnchor),
+                format!(
+                    "sig p256 comes from the system trust store, which lists roots trusted for websites. To check {what} certificates, choose a trust anchor file."
+                )
+            );
+            assert_eq!(run(&file, purpose).verdict, Verdict::Valid, "{purpose:?}");
+        }
+        // Below an OS root too.
+        let s = Setup::new(&[], &["int.pem"]);
+        let os = TrustAnchors::new_tls_only("OS trust store", vec![cert("root.pem")]);
+        let mut input = s.input(cert("leaf.pem"), Purpose::CodeSigning, t("2026-06-01"));
+        input.anchors = &os;
+        let r = validate(&input);
+        assert_eq!(status(&r, 2, CheckKind::TrustAnchor), Status::Unsupported);
     }
 
     #[test]
@@ -1065,6 +1211,7 @@ mod tests {
         let mut impostor = Certificate::from_der(&fixture("root.pem")).unwrap();
         impostor.spki = cert("int.pem").spki.clone();
         impostor.der.push(0);
+        impostor.rehash();
         let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
         for anchors in [
             vec![Arc::new(impostor.clone()), cert("root.pem")],
@@ -1072,7 +1219,7 @@ mod tests {
         ] {
             let anchors = TrustAnchors::new("Test anchors", anchors);
             let input = input_with(cert("leaf.pem"), &anchors, &pool, Purpose::Any);
-            let paths = build_paths(
+            let paths = crate::build::build_paths(
                 &input.target,
                 &anchors,
                 &input.sources,
@@ -1101,8 +1248,10 @@ mod tests {
         let mut ca = (*anchor).clone();
         ca.spki.algorithm.params = None;
         ca.der.push(1);
+        ca.rehash();
         let mut target = (*anchor).clone();
         target.der.push(2);
+        target.rehash();
         let anchors = TrustAnchors::new("Test anchors", vec![anchor.clone()]);
         let pool = CertPool::new("bundle.pem", Vec::new());
         let input = input_with(Arc::new(target), &anchors, &pool, Purpose::Any);
@@ -1263,6 +1412,7 @@ mod tests {
                 ca.subject = int().subject;
             }
             ca.der.push(9);
+            ca.rehash();
             let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
             let pool = CertPool::new("bundle.pem", Vec::new());
             let mut target = leaf();
@@ -1444,6 +1594,7 @@ mod tests {
         ca.spki = int().spki;
         ca.subject = int_name.clone();
         ca.der.push(9);
+        ca.rehash();
         let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
         let pool = CertPool::new("bundle.pem", Vec::new());
         let mut target = leaf();
@@ -1680,7 +1831,7 @@ mod tests {
     fn no_candidate_path_is_an_explained_failure() {
         let s = Setup::new(&["root.pem"], &[]);
         let input = s.input(cert("leaf.pem"), Purpose::Any, t("2026-06-01"));
-        let r = validate_paths(Vec::new(), &input, &revocation::RevocationCache::default());
+        let r = validate_paths(Vec::new(), &input, &revocation::ValidationCache::default());
         assert_eq!(r.verdict, Verdict::Invalid);
         assert_eq!(r.certs.len(), 1);
         assert_eq!(r.certs[0].link, Some(LinkStatus::IssuerNotFound));
@@ -1710,6 +1861,38 @@ mod tests {
     }
 
     #[test]
+    fn report_text_escapes_certificate_names() {
+        // Final review M9 (a): a hostile CN and issuer in the [n], Subject
+        // and Issuer lines, and a hostile SAN when there is no CN.
+        let name = |cn: &str| {
+            crate::name::Name::from_der(&crate::name::encode_for_test(&[&[("2.5.4.3", 0x0c, cn)]]))
+                .unwrap()
+        };
+        let mut c = leaf();
+        c.subject = name("Evil\nPASS");
+        c.issuer = name("Evil\nIssuer");
+        let txt = crate::report::to_text(&run_cert(c, vec![cert("root.pem")]));
+        assert!(txt.contains("\n[1] Evil\\0APASS (Leaf)\n"), "{txt}");
+        assert!(txt.contains("\n    Subject: CN=Evil\\0APASS\n"), "{txt}");
+        assert!(txt.contains("\n    Issuer: CN=Evil\\0AIssuer\n"), "{txt}");
+        assert!(!txt.contains("\nPASS"), "{txt}");
+
+        let mut c = leaf();
+        c.subject = crate::name::Name::from_der(&crate::name::encode_for_test(&[])).unwrap();
+        let san = c
+            .extensions
+            .iter_mut()
+            .find(|e| e.oid == crate::oids::SUBJECT_ALT_NAME)
+            .unwrap();
+        san.value = vec![
+            0x30, 0x0b, 0x82, 0x09, b'e', b'v', b'i', b'l', b'\n', b'P', b'A', b'S', b'S',
+        ];
+        let txt = crate::report::to_text(&run_cert(c, vec![cert("root.pem")]));
+        assert!(txt.contains("\n[1] evil\\0APASS (Leaf)\n"), "{txt}");
+        assert!(!txt.contains("\nPASS"), "{txt}");
+    }
+
+    #[test]
     fn report_text_for_missing_issuer() {
         let r = run_anchors("leaf.pem", &["root.pem"], &[]);
         let fp = crate::cert::colon_hex(&cert("leaf.pem").fingerprint_sha256());
@@ -1717,7 +1900,6 @@ mod tests {
             "Rusty ASN.1 validation report\n\
              Validated at: 2026-06-01 00:00:00 UTC\n\
              Purpose: Any purpose\n\
-             Hostname: (none)\n\
              Trust anchors: Test anchors\n\
              Result: Validation failed. The certificate has a problem.\n\
              \n\
@@ -1780,6 +1962,17 @@ mod tests {
         assert!(txt.contains(
             "PASS         Signature: Signed by Rusty Test Issuing CA (ecdsa-with-SHA384).\n"
         ));
+    }
+
+    #[test]
+    fn report_shows_a_hostname_only_for_purposes_that_check_it() {
+        // Final review M1: only TLS server checks the hostname.
+        let r = run("leaf.pem", Purpose::Any, Some("evil.test"), t("2026-06-01"));
+        let txt = crate::report::to_text(&r);
+        assert!(!txt.contains("Hostname:"), "{txt}");
+        let r = run("leaf.pem", Purpose::TlsServer, None, t("2026-06-01"));
+        let txt = crate::report::to_text(&r);
+        assert!(txt.contains("\nHostname: (none)\n"), "{txt}");
     }
 
     #[test]

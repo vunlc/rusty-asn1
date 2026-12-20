@@ -14,22 +14,23 @@ use const_oid::ObjectIdentifier;
 
 use crate::build::{
     BuildLimit, BuildOptions, DEFAULT_MAX_DEPTH, DEFAULT_MAX_PATHS, DEFAULT_MAX_STEPS,
-    DEFAULT_MAX_VERIFICATIONS, build_paths,
+    DEFAULT_MAX_VERIFICATIONS, build_paths_with,
 };
 use crate::cert::Certificate;
 use crate::crl::{Crl, RevocationReason};
 use crate::ext::{GeneralName, Idp, ext_name};
 use crate::key::{DsaParams, Spki};
-use crate::name::{NameKey, sanitize_controls, sanitize_text};
+use crate::name::{Name, NameKey, sanitize_controls, sanitize_text};
 use crate::ocsp::OcspStatus;
 use crate::oids;
-use crate::sig::{self, SigOutcome};
+use crate::sig::{self, SigOutcome, SignatureCache};
 use crate::store::TrustAnchors;
 use crate::time;
 
 use super::path::validate_path_at;
 use super::{
-    Check, CheckKind, PolicyInput, Purpose, RevocationMode, Status, ValidationInput, Verdict,
+    Check, CheckKind, PolicyInput, Purpose, RevocationMode, Status, ValidationInput,
+    ValidationResult, Verdict,
 };
 
 /// Key usage bit for cRLSign.
@@ -50,6 +51,12 @@ const MAX_SIGNER_DEPTH: u8 = 2;
 /// validates only as Unsupported.
 const SIGNER_PATH_UNSUPPORTED: &str =
     "is signed by a separate CRL signing certificate whose path uses features";
+
+/// Completes "The CRL from {issuer} …" when the CRL's separate signer is
+/// genuine (its key verifies the CRL) but its own revocation status can't be
+/// established.
+const SIGNER_STATUS_UNKNOWN: &str =
+    "relies on a separate CRL signing certificate that may itself be revoked";
 
 /// Work caps for one validation (all its paths and CRL signer validations).
 /// Hitting one fails closed: the CRLs left unchecked make the result
@@ -86,11 +93,12 @@ pub(crate) enum Scope {
 /// The CRL's issuing distribution point extension can't be decoded.
 struct UnreadableIdp;
 
-/// Whether `crl` covers `cert`. A CRL whose issuing distribution point can't
-/// be read is reported as unsupported here; [`check`] goes through
-/// `scope_of` instead, which keeps that case apart as an unusable CRL.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn crl_scope(crl: &Crl, cert: &Certificate) -> Scope {
+/// Whether `crl` covers `cert`, for tests. A CRL whose issuing distribution
+/// point can't be read is reported as unsupported here; [`check`] goes
+/// through `scope_of` instead, which keeps that case apart as an unusable
+/// CRL.
+#[cfg(test)]
+fn crl_scope(crl: &Crl, cert: &Certificate) -> Scope {
     scope_of(crl, &distribution_point_names(cert), is_ca(cert)).unwrap_or(Scope::Unsupported(
         "has an issuing distribution point extension that can't be read",
     ))
@@ -213,7 +221,7 @@ pub(crate) fn check(
     input: &ValidationInput,
     anchor: Option<&Arc<Certificate>>,
     depth: u8,
-    cache: &RevocationCache,
+    cache: &ValidationCache,
 ) -> Check {
     let result = |status, text: String| Check::new(CheckKind::Revocation, status, text);
     if input.revocation == RevocationMode::Off {
@@ -223,7 +231,9 @@ pub(crate) fn check(
     // Step 2: OCSP answers for this certificate, checked against this
     // issuer's key; answers checked against any other key don't count. A
     // revocation from any responder settles it. A good answer still lets a
-    // usable CRL that lists the certificate overrule it (step 5).
+    // usable CRL that lists the certificate overrule it (step 5), and counts
+    // only while it is current at the validation time (ruling F-f): it was
+    // judged when fetched, perhaps for another time.
     let mut ocsp_note = None;
     let mut ocsp_good = None;
     if !input.ocsp.is_empty() {
@@ -242,6 +252,11 @@ pub(crate) fn check(
                         time::display(*at),
                         reason_text(*reason)
                     ));
+                }
+                Ok(_) if !e.is_current_at(input.time) => {
+                    ocsp_note.get_or_insert_with(|| {
+                        "its answer is out of date at the validation time".to_string()
+                    });
                 }
                 Ok(OcspStatus::Good) => {
                     ocsp_good.get_or_insert(url);
@@ -324,7 +339,7 @@ pub(crate) fn check(
         depth,
         cache,
     };
-    for crl in input.crls.iter().filter(|c| c.issuer.matches(n)) {
+    for crl in cache.crls_from(&input.crls, n) {
         from_issuer = true;
         if !seen.insert(crl.fingerprint_sha256()) {
             continue;
@@ -402,10 +417,7 @@ pub(crate) fn check(
     if let Some(reason) = unsupported {
         return result(
             Status::Unsupported,
-            format!(
-                "The CRL from {} {reason}, which Rusty ASN.1 can't check.",
-                n.display()
-            ),
+            format!("The CRL from {issuer_label} {reason}, which Rusty ASN.1 can't check."),
         );
     }
     if !limits.is_empty() {
@@ -421,14 +433,21 @@ pub(crate) fn check(
         );
     }
     if !unusable.is_empty() {
-        return result(
-            Status::Fail,
-            format!(
-                "The CRL from {issuer_label} can't be used: {}.",
-                unusable.join("; ")
-            ),
-        );
+        // A fresh CRL could replace a stale or damaged one.
+        return Check {
+            missing_evidence: true,
+            ..result(
+                Status::Fail,
+                format!(
+                    "The CRL from {issuer_label} can't be used: {}.",
+                    unusable.join("; ")
+                ),
+            )
+        };
     }
+    // A CRL fetched for the certificate could settle it, unless every CRL
+    // on hand was issued after it expired.
+    let missing_evidence = issued_late.is_empty();
     let missing = if !issued_late.is_empty() {
         format!(
             "every CRL from {issuer_label} was issued after this certificate expired, so it may no longer list it"
@@ -447,7 +466,10 @@ pub(crate) fn check(
             " The OCSP responder couldn't confirm it either: {note}."
         ));
     }
-    result(status, text)
+    Check {
+        missing_evidence,
+        ..result(status, text)
+    }
 }
 
 fn capitalise(s: &str) -> String {
@@ -496,13 +518,13 @@ fn verified_revocation(
     issuer_key: &Spki,
     issuer_dsa: Option<&DsaParams>,
     input: &ValidationInput,
-    cache: &RevocationCache,
+    cache: &ValidationCache,
 ) -> Overrule {
     let mut earliest: Option<&crate::crl::CrlEntry> = None;
     let mut cut_short = None;
     let mut checked = 0;
     let mut seen = HashSet::new();
-    for crl in input.crls.iter().filter(|c| c.issuer.matches(&cert.issuer)) {
+    for crl in cache.crls_from(&input.crls, &cert.issuer) {
         let Some(entry) = crl.find(&cert.serial) else {
             continue;
         };
@@ -575,6 +597,9 @@ type IssuerSignedKey = (Fingerprint, Fingerprint);
 /// part of the key: deeper searches are cut off sooner.
 type SeparateSignerKey = (Fingerprint, NameKey, Fingerprint, u8);
 
+/// Positions in a validation's CRL list, by issuer match key.
+type CrlIndex = HashMap<NameKey, Vec<usize>>;
+
 /// A work limit that cut a CRL's judgement short.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Limit {
@@ -630,6 +655,12 @@ enum SignerSearch {
     Found,
     /// No valid signer, but one whose path is Unsupported.
     PathUnsupported,
+    /// No valid signer, but one whose key verifies the CRL and whose path
+    /// fails only because its own revocation status (or that of a CA above
+    /// it) couldn't be established: a genuine signer of unknown status.
+    /// Like `PathUnsupported` it blocks a pass; it is never cached and never
+    /// read as `NotFound` (ruling F-e).
+    StatusUnknown,
     /// Every eligible candidate was tried and none validates.
     NotFound,
     /// The search stopped at a limit. Never cached.
@@ -645,11 +676,14 @@ enum Problem {
     Capped(Limit),
 }
 
-/// Work shared by every revocation check of one validation: across its
-/// candidate paths and the validation of separate CRL signers. CRLs are
-/// keyed by fingerprint, so a CRL offered twice is checked once.
+/// Work shared by one validation: across path building, its candidate paths
+/// and the validation of separate CRL signers. CRLs are keyed by
+/// fingerprint, so a CRL offered twice is checked once; certificate
+/// signatures by (certificate, issuer key, DSA parameters).
 #[derive(Default)]
-pub(crate) struct RevocationCache {
+pub(crate) struct ValidationCache {
+    /// Certificate signature verifications, and their budget (ruling F-h).
+    pub(crate) signatures: SignatureCache,
     /// Rule (a): whether the issuer's key verifies the CRL, per (CRL,
     /// issuer certificate) fingerprints.
     issuer_signed: RefCell<HashMap<IssuerSignedKey, bool>>,
@@ -662,9 +696,65 @@ pub(crate) struct RevocationCache {
     /// CRLs dropped at the signer depth cap while a signer was on offer
     /// (see [`at_depth_cap`]).
     depth_drops: Cell<usize>,
+    /// The validation's CRLs by issuer name, as (CRL count, positions by
+    /// issuer match key), built on first use: one cache serves one
+    /// validation, whose CRLs (shared with its CRL signers' validations)
+    /// don't change (final review M11).
+    crl_index: RefCell<Option<(usize, CrlIndex)>>,
+    /// CRLs looked at while looking for those of an issuer, for tests.
+    #[cfg(test)]
+    crls_visited: Cell<usize>,
 }
 
-impl RevocationCache {
+impl ValidationCache {
+    /// The CRLs in `crls` whose issuer matches `issuer`, in their order,
+    /// found through the issuer-name index rather than by scanning.
+    fn crls_from<'i>(&self, crls: &'i [Arc<Crl>], issuer: &Name) -> Vec<&'i Arc<Crl>> {
+        let mut index = self.crl_index.borrow_mut();
+        if index.as_ref().is_none_or(|(n, _)| *n != crls.len()) {
+            let mut by_issuer = CrlIndex::new();
+            for (i, c) in crls.iter().enumerate() {
+                by_issuer.entry(c.issuer.match_key()).or_default().push(i);
+            }
+            *index = Some((crls.len(), by_issuer));
+        }
+        let Some((_, by_issuer)) = index.as_ref() else {
+            return Vec::new();
+        };
+        // The index only narrows the search; `matches` still decides.
+        by_issuer
+            .get(&issuer.match_key())
+            .into_iter()
+            .flatten()
+            .map(|&i| &crls[i])
+            .filter(|c| {
+                self.visit();
+                c.issuer.matches(issuer)
+            })
+            .collect()
+    }
+
+    /// Counts one CRL looked at (tests only).
+    fn visit(&self) {
+        #[cfg(test)]
+        self.crls_visited.set(self.crls_visited.get() + 1);
+    }
+
+    /// CRLs looked at so far while looking for those of an issuer.
+    #[cfg(test)]
+    pub(crate) fn crls_visited(&self) -> usize {
+        self.crls_visited.get()
+    }
+
+    /// A cache whose certificate signature budget is `budget`.
+    #[cfg(test)]
+    pub(crate) fn with_signature_budget(budget: usize) -> Self {
+        ValidationCache {
+            signatures: SignatureCache::with_budget(budget),
+            ..Default::default()
+        }
+    }
+
     /// CRL signature verifications performed so far.
     #[cfg(test)]
     pub(crate) fn signature_checks(&self) -> usize {
@@ -703,7 +793,7 @@ struct SigningContext<'a> {
     input: &'a ValidationInput<'a>,
     anchor: Option<&'a Arc<Certificate>>,
     depth: u8,
-    cache: &'a RevocationCache,
+    cache: &'a ValidationCache,
 }
 
 /// Whether a CRL that covers the certificate can be used, and if not, why.
@@ -717,8 +807,11 @@ fn usability(crl: &Crl, signer: &SigningContext) -> Result<(), Problem> {
         SignerSearch::Found => Ok(()),
         SignerSearch::Capped(limit) => Err(Problem::Capped(limit)),
         SignerSearch::PathUnsupported => Err(Problem::Unsupported(SIGNER_PATH_UNSUPPORTED)),
+        SignerSearch::StatusUnknown => Err(Problem::Unsupported(SIGNER_STATUS_UNKNOWN)),
+        // Either no key verified it, or every signer whose key did is itself
+        // invalid (expired, revoked, badly signed, …).
         SignerSearch::NotFound => Err(Problem::Unusable(format!(
-            "its signature doesn't verify with {}'s key or any CRL signing certificate that chains to the same trust anchor",
+            "it isn't signed by {} or by a valid CRL signing certificate that chains to the same trust anchor",
             signer.label
         ))),
     }
@@ -826,8 +919,9 @@ fn separate_signer(crl: &Crl, s: &SigningContext) -> SignerSearch {
         return v;
     }
     let found = find_separate_signer(crl, s, anchor);
-    // A search cut short says nothing about the candidates it skipped.
-    if !matches!(found, SignerSearch::Capped(_)) {
+    // A search cut short says nothing about the candidates it skipped, and a
+    // signer of unknown status is never remembered (ruling F-e).
+    if !matches!(found, SignerSearch::Capped(_) | SignerSearch::StatusUnknown) {
         s.cache.separate_signer.borrow_mut().insert(key, found);
     }
     found
@@ -877,16 +971,30 @@ fn signer_candidates(crl: &Crl, s: &SigningContext) -> Vec<Arc<Certificate>> {
     candidates
 }
 
+/// Whether a signer's path failed only on revocation checks that found no
+/// revocation: its status couldn't be established. Outside input (a forged
+/// CRL, an incomplete CRL set) can cause that, so it must never make a
+/// genuine signer count as "not found" (ruling F-e). Anything else that
+/// fails, an actual revocation included, can't be induced by adding inputs.
+fn fails_only_for_unknown_status(result: &ValidationResult) -> bool {
+    let mut fails = result
+        .certs
+        .iter()
+        .flat_map(|r| &r.checks)
+        .filter(|c| c.status == Status::Fail)
+        .peekable();
+    fails.peek().is_some() && fails.all(|c| c.kind == CheckKind::Revocation && !c.revoked)
+}
+
+/// Invariant: adding certificates or CRLs can turn a pass into a failure or
+/// "can't be checked", never a failure into a pass. So a candidate whose key
+/// verifies the CRL is `NotFound` only when its path fails for a reason no
+/// added input can cause.
 fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>) -> SignerSearch {
     let input = s.input;
     let mut unsupported = false;
-    let not_found = |unsupported| {
-        if unsupported {
-            SignerSearch::PathUnsupported
-        } else {
-            SignerSearch::NotFound
-        }
-    };
+    // A genuine signer whose own revocation status is unknown.
+    let mut status_unknown = false;
     let candidates = signer_candidates(crl, s);
     let truncated = candidates.len() > MAX_SIGNERS;
     // The first limit a signer's path build hit.
@@ -917,23 +1025,27 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
             revocation: input.revocation,
             policy: PolicyInput::default(),
         };
-        let built = build_paths(
+        let built = build_paths_with(
             &candidate,
             &anchors,
             &input.sources,
             input.time,
             &BuildOptions::default(),
+            &s.cache.signatures,
         );
         for path in built.paths.iter().filter(|p| p.anchor.is_some()) {
             let drops = s.cache.depth_drops.get();
-            let verdict = validate_path_at(path, &signer_input, s.depth + 1, s.cache).verdict;
-            if verdict != Verdict::Valid && s.cache.depth_drops.get() != drops {
+            let result = validate_path_at(path, &signer_input, s.depth + 1, s.cache);
+            if result.verdict != Verdict::Valid && s.cache.depth_drops.get() != drops {
                 // A CRL dropped at the depth cap may be why it failed.
                 depth_cut = true;
             }
-            match verdict {
+            match result.verdict {
                 Verdict::Valid => return SignerSearch::Found,
                 Verdict::Unsupported => unsupported = true,
+                Verdict::Invalid if fails_only_for_unknown_status(&result) => {
+                    status_unknown = true;
+                }
                 Verdict::Invalid => {}
             }
         }
@@ -950,7 +1062,13 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
     if let Some(limit) = paths_cut {
         return SignerSearch::Capped(Limit::SignerPaths(limit));
     }
-    not_found(unsupported)
+    if status_unknown {
+        SignerSearch::StatusUnknown
+    } else if unsupported {
+        SignerSearch::PathUnsupported
+    } else {
+        SignerSearch::NotFound
+    }
 }
 
 #[cfg(test)]
@@ -1161,7 +1279,7 @@ mod tests {
     }
 
     const INT_URL: &str = "http://crl.example.test/int.crl";
-    const UNUSABLE_SIG: &str = "The CRL from Rusty Test Issuing CA can't be used: its signature doesn't verify with Rusty Test Issuing CA's key or any CRL signing certificate that chains to the same trust anchor.";
+    const UNUSABLE_SIG: &str = "The CRL from Rusty Test Issuing CA can't be used: it isn't signed by Rusty Test Issuing CA or by a valid CRL signing certificate that chains to the same trust anchor.";
 
     // ----- the brief's tests -----
 
@@ -1321,7 +1439,7 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Unsupported);
         assert_eq!(
             expl(&r, 0, CheckKind::Revocation),
-            "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US covers only some revocation reasons, which Rusty ASN.1 can't check."
+            "The CRL from Rusty Test Issuing CA covers only some revocation reasons, which Rusty ASN.1 can't check."
         );
     }
 
@@ -1489,12 +1607,16 @@ mod tests {
     // ----- OCSP evidence -----
 
     /// OCSP evidence for `c`, checked against the Issuing CA's key.
+    /// An answer about `c` from int, current from 2025 to 2045.
     fn ocsp_for(c: &Certificate, url: &str, outcome: Result<OcspStatus, String>) -> OcspEvidence {
+        let answered = outcome.is_ok();
         OcspEvidence {
             url: url.to_string(),
             cert_sha256: c.fingerprint_sha256(),
             issuer_spki_sha256: cert("int.pem").spki.sha256(),
             outcome,
+            this_update: answered.then(|| t("2025-01-01")),
+            next_update: answered.then(|| t("2045-01-01")),
         }
     }
 
@@ -1802,19 +1924,28 @@ mod tests {
         let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
         let pool = CertPool::new("bundle.pem", vec![int.clone()]);
         let input = input_for(&anchors, &pool, vec![reasons], RevocationMode::Require);
-        let c = check(
-            &leaf,
-            &int.spki,
-            Some(&int),
-            None,
-            &input,
-            Some(&cert("root.pem")),
-            0,
-            &RevocationCache::default(),
-        );
+        let run = |issuer| {
+            check(
+                &leaf,
+                &int.spki,
+                issuer,
+                None,
+                &input,
+                Some(&cert("root.pem")),
+                0,
+                &ValidationCache::default(),
+            )
+        };
+        // Named like every other revocation sentence (final review M12):
+        // by the issuer certificate's name, or else the escaped issuer DN.
+        let c = run(Some(&int));
         assert_eq!(c.status, Status::Unsupported);
         assert_eq!(
             c.explanation,
+            "The CRL from Rusty Test Issuing CA covers only some revocation reasons, which Rusty ASN.1 can't check."
+        );
+        assert_eq!(
+            run(None).explanation,
             "The CRL from CN=Evil\\0ACA covers only some revocation reasons, which Rusty ASN.1 can't check."
         );
     }
@@ -2216,14 +2347,16 @@ mod tests {
         assert_eq!(expl(&r, 0, CheckKind::Revocation), UNUSABLE_SIG);
 
         // Under Require its own revocation must be checked too: without the
-        // root's CRL it doesn't validate, so its CRL can't be used.
+        // root's CRL its status is unknown, so its CRL can't be relied on,
+        // and that is never a pass (ruling F-e).
         let r = signer_run(
             "leaf.pem",
             vec![cert("int.pem"), cert("int-crlsigner.pem")],
             &["int-by-signer.crl"],
             RevocationMode::Require,
         );
-        assert_eq!(expl(&r, 0, CheckKind::Revocation), UNUSABLE_SIG);
+        assert_eq!(expl(&r, 0, CheckKind::Revocation), SIGNER_STATUS);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
         let r = signer_run(
             "leaf.pem",
             vec![cert("int.pem"), cert("int-crlsigner.pem")],
@@ -2242,6 +2375,7 @@ mod tests {
                 let mut c = (*cert("int2.pem")).clone();
                 c.subject = int.subject.clone();
                 c.der.push(i); // a distinct fingerprint
+                c.rehash();
                 Arc::new(c)
             })
             .collect()
@@ -2271,7 +2405,7 @@ mod tests {
                 &input,
                 Some(&root),
                 0,
-                &RevocationCache::default(),
+                &ValidationCache::default(),
             )
             .explanation
         };
@@ -2316,7 +2450,7 @@ mod tests {
         assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
         assert_eq!(
             expl(&r, 0, CheckKind::Revocation),
-            "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US is signed by a separate CRL signing certificate whose path uses features, which Rusty ASN.1 can't check."
+            "The CRL from Rusty Test Issuing CA is signed by a separate CRL signing certificate whose path uses features, which Rusty ASN.1 can't check."
         );
     }
 
@@ -2526,12 +2660,12 @@ mod tests {
         target: &str,
         pool: Vec<Arc<Certificate>>,
         crls: Vec<Crl>,
-    ) -> (ValidationResult, RevocationCache) {
+    ) -> (ValidationResult, ValidationCache) {
         let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
         let pool = CertPool::new("bundle.pem", pool);
         let mut input = input_for(&anchors, &pool, crls, RevocationMode::Require);
         input.target = cert(target);
-        let cache = RevocationCache::default();
+        let cache = ValidationCache::default();
         let r = crate::validate::validate_with(&input, &cache);
         (r, cache)
     }
@@ -2658,7 +2792,7 @@ mod tests {
             &input,
             Some(&root),
             0,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         assert_eq!(at0.status, Status::Fail);
         assert_eq!(
@@ -2675,7 +2809,7 @@ mod tests {
             &input,
             Some(&root),
             1,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         assert_eq!(at1.explanation, at0.explanation);
         let at_cap = check(
@@ -2686,7 +2820,7 @@ mod tests {
             &input,
             Some(&root),
             MAX_SIGNER_DEPTH,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         // A signer is on offer but can't be followed: a limit, never a pass.
         assert_eq!(at_cap.status, Status::Unsupported);
@@ -2703,7 +2837,7 @@ mod tests {
             &input,
             None,
             0,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         assert_eq!(none.explanation, UNUSABLE_SIG);
         // Without the issuer's certificate, its key alone is never enough.
@@ -2722,12 +2856,12 @@ mod tests {
             ),
             Some(&root),
             MAX_SIGNER_DEPTH,
-            &RevocationCache::default(),
+            &ValidationCache::default(),
         );
         assert_eq!(missing.status, Status::Fail);
         assert_eq!(
             missing.explanation,
-            "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US can't be used: its signature doesn't verify with CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US's key or any CRL signing certificate that chains to the same trust anchor."
+            "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US can't be used: it isn't signed by CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US or by a valid CRL signing certificate that chains to the same trust anchor."
         );
     }
 
@@ -2820,7 +2954,7 @@ mod tests {
             RevocationMode::Require,
         );
         input.time = t("2025-07-01");
-        let cache = RevocationCache::default();
+        let cache = ValidationCache::default();
         cache.signature_checks.set(MAX_CRL_SIGNATURE_CHECKS - 1);
         let c = check(
             &leaf,
@@ -2897,7 +3031,7 @@ mod tests {
             "http://ocsp.example.test",
             Ok(OcspStatus::Good),
         )];
-        let cache = RevocationCache::default();
+        let cache = ValidationCache::default();
         cache.signature_checks.set(MAX_CRL_SIGNATURE_CHECKS);
         let c = check(
             &leaf,
@@ -2965,6 +3099,7 @@ mod tests {
                     .retain(|e| e.oid != oids::SUBJECT_KEY_IDENTIFIER);
                 c.extensions.push(ski.clone());
                 c.der.extend(i.to_be_bytes());
+                c.rehash();
                 Arc::new(c)
             })
             .collect()
@@ -3012,6 +3147,7 @@ mod tests {
                         (*with_cert_ext(&sub, oids::KEY_USAGE, true, &[0x03, 0x02, 0x01, 0x02]))
                             .clone();
                     c.der.extend(i.to_be_bytes());
+                    c.rehash();
                     Arc::new(c)
                 })
                 .collect()
@@ -3081,5 +3217,200 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ----- a signer whose own status is unknown never lets a pass through (ruling F-e) -----
+
+    /// leaf-revoked at 2026-06-01, with int and the separate CRL signer
+    /// int-crlsigner (CA:FALSE, under the root) on offer. int-by-signer.crl
+    /// revokes the leaf; int-empty-old.crl is an older, genuine, empty CRL
+    /// from int itself.
+    fn signer_status_run(extra: Vec<Crl>, mode: RevocationMode) -> ValidationResult {
+        let mut crls = vec![crl("int-by-signer.crl"), crl("int-empty-old.crl")];
+        crls.extend(extra);
+        run_with(
+            cert("leaf-revoked.pem"),
+            vec![cert("int.pem"), cert("int-crlsigner.pem")],
+            crls,
+            Vec::new(),
+            mode,
+            "2026-06-01",
+        )
+    }
+
+    const SIGNER_STATUS: &str = "The CRL from Rusty Test Issuing CA relies on a separate CRL signing certificate that may itself be revoked, which Rusty ASN.1 can't check.";
+
+    #[test]
+    fn a_forged_crl_against_the_signer_never_hides_a_revocation() {
+        // Final review C1, reproduction 1 (BestEffort, attacker-built): one
+        // unsigned CRL "from the root", limited to end-entity certificates,
+        // covers the CA:FALSE signer but not int. It makes the signer's own
+        // revocation check fail, which once dropped the revoking CRL, so the
+        // replayed older CRL passed the leaf.
+        let junk = reencode(&with_crl_ext(
+            crl("root.crl"),
+            oids::ISSUING_DISTRIBUTION_POINT,
+            true,
+            &[0x30, 0x03, 0x81, 0x01, 0xff],
+        ));
+        let r = signer_status_run(Vec::new(), RevocationMode::BestEffort);
+        assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
+        let r = signer_status_run(vec![junk], RevocationMode::BestEffort);
+        let e = expl(&r, 0, CheckKind::Revocation);
+        assert_ne!(r.verdict, Verdict::Valid, "{e}");
+        assert_eq!(
+            status(&r, 0, CheckKind::Revocation),
+            Status::Unsupported,
+            "{e}"
+        );
+        assert_eq!(e, SIGNER_STATUS);
+    }
+
+    #[test]
+    fn a_signer_whose_revocation_cant_be_shown_blocks_a_pass() {
+        // Final review C1, reproduction 2 (Require, no attacker): the root's
+        // genuine CRL covers only CA certificates, so the signer's own
+        // revocation can't be shown under Require.
+        for extra in [vec![crl("root-idp-ca-only.crl")], Vec::new()] {
+            let with_old = signer_status_run(extra.clone(), RevocationMode::Require);
+            let e = expl(&with_old, 0, CheckKind::Revocation);
+            assert_ne!(with_old.verdict, Verdict::Valid, "{e}");
+            assert_eq!(e, SIGNER_STATUS);
+            // Without the older CRL: the signer's key did verify the CRL, so
+            // the text never says its signature doesn't.
+            let alone = run_with(
+                cert("leaf-revoked.pem"),
+                vec![cert("int.pem"), cert("int-crlsigner.pem")],
+                [vec![crl("int-by-signer.crl")], extra].concat(),
+                Vec::new(),
+                RevocationMode::Require,
+                "2026-06-01",
+            );
+            assert_ne!(alone.verdict, Verdict::Valid);
+            assert_eq!(expl(&alone, 0, CheckKind::Revocation), SIGNER_STATUS);
+        }
+    }
+
+    // ----- an OCSP answer counts only while it is current (ruling F-f) -----
+
+    /// A good answer about `c` from int, current from `this_update` to
+    /// `next_update`.
+    fn ocsp_between(
+        c: &Certificate,
+        this_update: DateTime<Utc>,
+        next_update: Option<DateTime<Utc>>,
+    ) -> OcspEvidence {
+        let mut e = ocsp_for(c, "http://ocsp.example.test", Ok(OcspStatus::Good));
+        e.this_update = Some(this_update);
+        e.next_update = next_update;
+        e
+    }
+
+    const OCSP_OUT_OF_DATE: &str = "Not checked: no CRL from Rusty Test Issuing CA was found. The OCSP responder couldn't confirm it either: its answer is out of date at the validation time.";
+
+    #[test]
+    fn a_good_ocsp_answer_counts_only_while_current() {
+        // Final review C2: judged good at T1 (2026-05-01, next update a
+        // week later), then reused at T2 = 2026-06-01. The CRL from int has
+        // gone stale too, so only the old answer could make it pass.
+        let leaf = cert("leaf.pem");
+        let at = |ocsp: OcspEvidence, crls: &[&str], mode| {
+            run_with(
+                leaf.clone(),
+                vec![cert("int.pem")],
+                crls.iter().map(|f| crl(f)).collect(),
+                vec![ocsp],
+                mode,
+                "2026-06-01",
+            )
+        };
+        let old = ocsp_between(&leaf, t("2026-05-01"), Some(t("2026-05-08")));
+        for mode in [RevocationMode::Require, RevocationMode::BestEffort] {
+            let r = at(old.clone(), &["int-stale.crl", "root.crl"], mode);
+            assert_ne!(r.verdict, Verdict::Valid, "{mode:?}");
+            assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Fail);
+        }
+        let r = at(old.clone(), &["root.crl"], RevocationMode::BestEffort);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::NotChecked);
+        assert_eq!(expl(&r, 0, CheckKind::Revocation), OCSP_OUT_OF_DATE);
+        // An answer from after the validation time doesn't count either.
+        let later = ocsp_between(&leaf, t("2026-06-02"), Some(t("2026-06-09")));
+        let r = at(later, &["root.crl"], RevocationMode::BestEffort);
+        assert_eq!(expl(&r, 0, CheckKind::Revocation), OCSP_OUT_OF_DATE);
+        // One current at the validation time still passes.
+        let current = ocsp_between(&leaf, t("2026-05-30"), Some(t("2026-06-06")));
+        let r = at(current, &["root.crl"], RevocationMode::Require);
+        assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Pass);
+        // A revocation stands whatever its answer's age: ignoring it could
+        // only turn a failure into a pass.
+        let mut revoked = old;
+        revoked.outcome = Ok(OcspStatus::Revoked {
+            time: t("2026-05-01"),
+            reason: None,
+        });
+        let r = at(revoked, &["root.crl"], RevocationMode::BestEffort);
+        assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
+    }
+
+    #[test]
+    fn an_ocsp_answer_without_next_update_counts_for_a_day() {
+        // Final review I1, in both modes.
+        let leaf = cert("leaf.pem");
+        let at = |this_update: &str, mode| {
+            let ocsp = ocsp_between(&leaf, this_update.parse().unwrap(), None);
+            run_with(
+                leaf.clone(),
+                vec![cert("int.pem")],
+                vec![crl("root.crl")],
+                vec![ocsp],
+                mode,
+                "2026-06-01",
+            )
+        };
+        for mode in [RevocationMode::Require, RevocationMode::BestEffort] {
+            let day_old = at("2026-05-31T00:00:00Z", mode);
+            assert_eq!(status(&day_old, 0, CheckKind::Revocation), Status::Pass);
+            // Never a pass: Not checked under BestEffort, a failure under
+            // Require.
+            let older = at("2026-05-30T23:00:00Z", mode);
+            let expected = match mode {
+                RevocationMode::Require => Status::Fail,
+                _ => Status::NotChecked,
+            };
+            assert_eq!(status(&older, 0, CheckKind::Revocation), expected);
+            assert!(
+                expl(&older, 0, CheckKind::Revocation)
+                    .ends_with("its answer is out of date at the validation time."),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn crls_are_found_by_issuer_name_not_by_scanning() {
+        // Final review M11: many CRLs from other issuers cost nothing per
+        // certificate checked.
+        let mut others = Vec::new();
+        for i in 0..200u32 {
+            let mut c = crl("int.crl");
+            c.issuer = crate::name::Name::from_der(&crate::name::encode_for_test(&[&[(
+                "2.5.4.3",
+                0x0c,
+                &format!("Other CA {i}"),
+            )]]))
+            .unwrap();
+            others.push(reencode(&c));
+        }
+        others.push(crl("int.crl"));
+        others.push(crl("root.crl"));
+        let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        let mut input = input_for(&anchors, &pool, others, RevocationMode::Require);
+        input.target = cert("leaf.pem");
+        let cache = ValidationCache::default();
+        let r = crate::validate::validate_with(&input, &cache);
+        assert_eq!(r.verdict, Verdict::Valid);
+        // One CRL from each of the two issuers checked.
+        assert!(cache.crls_visited() <= 4, "{}", cache.crls_visited());
     }
 }

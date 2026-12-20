@@ -28,17 +28,23 @@ fn role(index: usize, count: usize, report: &CertReport) -> &'static str {
 
 /// The whole result as text, leaf first. Text taken from certificates, and
 /// the source and anchor labels (file names, URLs), is escaped; the report
-/// ends with a newline.
+/// ends with a newline. The hostname is shown only for a purpose that
+/// checks it.
 pub fn to_text(result: &ValidationResult) -> String {
-    let host = result
-        .hostname
-        .as_deref()
-        .map_or_else(|| "(none)".to_string(), sanitize_text);
+    let host = if result.purpose.uses_hostname() {
+        let host = result
+            .hostname
+            .as_deref()
+            .map_or_else(|| "(none)".to_string(), sanitize_text);
+        format!("Hostname: {host}\n")
+    } else {
+        String::new()
+    };
     let mut out = format!(
         "Rusty ASN.1 validation report\n\
          Validated at: {}\n\
          Purpose: {}\n\
-         Hostname: {host}\n\
+         {host}\
          Trust anchors: {}\n\
          Result: {}. {}\n",
         time::display(result.time),

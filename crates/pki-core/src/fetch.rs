@@ -474,16 +474,28 @@ pub struct Fetched {
     pub crls: Vec<Arc<Crl>>,
     pub ocsp: Vec<OcspEvidence>,
     pub log: Vec<FetchLogEntry>,
-    /// Requests that went out to the network.
+    /// Requests the latest [`validate_online`] call sent to the network.
     sent: usize,
+    /// The CRLs each CRL URL (escaped) gave at its latest fetch.
+    crls_by_url: HashMap<String, Vec<Arc<Crl>>>,
 }
 
 impl Fetched {
-    /// How many requests actually went out to the network. URLs refused
-    /// before any I/O (https://, other schemes, local hosts) and calls to
-    /// [`OfflineFetcher`] count 0.
+    /// How many requests the latest [`validate_online`] call actually sent
+    /// to the network (ruling P5). URLs refused before any I/O (https://,
+    /// other schemes, local hosts) and calls to [`OfflineFetcher`] count 0.
     pub fn requests(&self) -> usize {
         self.sent
+    }
+
+    /// Whether the CRL URL `shown` (escaped) gave a CRL that is still
+    /// current at `time`. A CRL without nextUpdate never counts as current
+    /// here, so it is fetched again when asked.
+    fn crl_current(&self, shown: &str, time: chrono::DateTime<chrono::Utc>) -> bool {
+        self.crls_by_url.get(shown).is_some_and(|crls| {
+            crls.iter()
+                .any(|c| c.next_update.is_some_and(|next| time <= next))
+        })
     }
 }
 
@@ -491,21 +503,34 @@ const NOT_CERTIFICATES: &str = "The response has no certificates in it.";
 const NOT_A_CRL: &str = "The response isn't a CRL.";
 
 /// One [`validate_online`] call: what has been fetched and what may still be.
+///
+/// Certificates fetched by an earlier call aren't fetched again. CRLs and
+/// OCSP answers are, when what an earlier call got isn't current at the
+/// validation time (ruling F-g). Within one call nothing is asked twice.
 struct Session<'a> {
     fetcher: &'a dyn Fetcher,
     out: Fetched,
-    /// Escaped URLs already fetched for certificates or CRLs.
+    /// Escaped URLs fetched by earlier calls.
+    before: HashSet<String>,
+    /// Escaped URLs fetched by this call, for certificates or CRLs.
     tried: HashSet<String>,
+    /// (URL, certificate, issuer key) pairs this call asked an OCSP
+    /// responder about.
+    asked: HashSet<(String, [u8; 32], [u8; 32])>,
     /// Requests this call may still send.
     budget: usize,
 }
 
 impl<'a> Session<'a> {
     fn new(fetcher: &'a dyn Fetcher, already: &Fetched) -> Self {
+        let mut out = already.clone();
+        out.sent = 0;
         Session {
             fetcher,
-            out: already.clone(),
-            tried: already.log.iter().map(|e| e.url.clone()).collect(),
+            out,
+            before: already.log.iter().map(|e| e.url.clone()).collect(),
+            tried: HashSet::new(),
+            asked: HashSet::new(),
             budget: MAX_FETCHES,
         }
     }
@@ -530,10 +555,11 @@ impl<'a> Session<'a> {
         Some(call(self.fetcher).map_err(|e| e.to_string()))
     }
 
-    /// GETs `url` unless it was tried before or the budget is spent.
-    fn get(&mut self, url: &str) -> Option<(String, Result<Vec<u8>, String>)> {
+    /// GETs `url` unless this call already did, an earlier call did and
+    /// `refresh` is false, or the budget is spent.
+    fn get(&mut self, url: &str, refresh: bool) -> Option<(String, Result<Vec<u8>, String>)> {
         let shown = sanitize_text(url);
-        if self.tried.contains(&shown) {
+        if self.tried.contains(&shown) || (!refresh && self.before.contains(&shown)) {
             return None;
         }
         let body = self.send(url, |f| f.get(url))?;
@@ -542,7 +568,7 @@ impl<'a> Session<'a> {
     }
 
     fn fetch_ca_issuers(&mut self, url: &str) {
-        let Some((shown, body)) = self.get(url) else {
+        let Some((shown, body)) = self.get(url, false) else {
             return;
         };
         let outcome = body.and_then(|bytes| {
@@ -569,10 +595,14 @@ impl<'a> Session<'a> {
         });
     }
 
-    fn fetch_crl(&mut self, url: &str) {
-        let Some((shown, body)) = self.get(url) else {
+    /// Fetches the CRL at `url` unless what it gave before is current at
+    /// `time`.
+    fn fetch_crl(&mut self, url: &str, time: chrono::DateTime<chrono::Utc>) {
+        let refresh = !self.out.crl_current(&sanitize_text(url), time);
+        let Some((shown, body)) = self.get(url, refresh) else {
             return;
         };
+        let mut got = Vec::new();
         let outcome = body.and_then(|bytes| {
             let crls: Vec<_> = extract_input(&bytes)
                 .map_err(|_| NOT_A_CRL.to_string())?
@@ -590,17 +620,20 @@ impl<'a> Session<'a> {
                 }
                 many => format!("Got {} CRLs", many.len()),
             };
+            got.clone_from(&crls);
             self.out.crls.extend(crls);
             Ok(text)
         });
+        self.out.crls_by_url.insert(shown.clone(), got);
         self.out.log.push(FetchLogEntry {
             url: shown,
             outcome,
         });
     }
 
-    /// Asks the responder at `url` about `cert`, issued by `issuer`, unless it
-    /// has already answered about this pair.
+    /// Asks the responder at `url` about `cert`, issued by `issuer`, unless
+    /// this call already did, or an answer about this pair is current at
+    /// `time`. A new answer replaces the old ones for the pair.
     fn fetch_ocsp(
         &mut self,
         url: &str,
@@ -610,12 +643,19 @@ impl<'a> Session<'a> {
     ) {
         let cert_sha256 = cert.fingerprint_sha256();
         let issuer_spki_sha256 = issuer.spki.sha256();
-        let asked = self.out.ocsp.iter().any(|e| {
+        let same_pair = |e: &OcspEvidence| {
             e.url == url
                 && e.cert_sha256 == cert_sha256
                 && e.issuer_spki_sha256 == issuer_spki_sha256
-        });
-        if asked {
+        };
+        let key = (url.to_string(), cert_sha256, issuer_spki_sha256);
+        if self.asked.contains(&key)
+            || self
+                .out
+                .ocsp
+                .iter()
+                .any(|e| same_pair(e) && e.is_current_at(time))
+        {
             return;
         }
         let outcome = match ocsp::try_build_request(cert, issuer) {
@@ -628,23 +668,34 @@ impl<'a> Session<'a> {
                 else {
                     return;
                 };
+                self.asked.insert(key);
                 body.and_then(|body| ocsp::check_response(&body, cert, issuer, time))
             }
         };
         self.out.log.push(FetchLogEntry {
             url: sanitize_text(url),
             outcome: match &outcome {
-                Ok(OcspStatus::Good) => Ok("OCSP: good".to_string()),
-                Ok(OcspStatus::Revoked { .. }) => Ok("OCSP: revoked".to_string()),
-                Ok(OcspStatus::Unknown) => Ok("OCSP: unknown".to_string()),
+                Ok(a) => Ok(match a.status {
+                    OcspStatus::Good => "OCSP: good",
+                    OcspStatus::Revoked { .. } => "OCSP: revoked",
+                    OcspStatus::Unknown => "OCSP: unknown",
+                }
+                .to_string()),
                 Err(e) => Err(e.clone()),
             },
         });
+        let (this_update, next_update) = match &outcome {
+            Ok(a) => (Some(a.this_update), a.next_update),
+            Err(_) => (None, None),
+        };
+        self.out.ocsp.retain(|e| !same_pair(e));
         self.out.ocsp.push(OcspEvidence {
             url: url.to_string(),
             cert_sha256,
             issuer_spki_sha256,
-            outcome,
+            outcome: outcome.map(|a| a.status),
+            this_update,
+            next_update,
         });
     }
 
@@ -665,7 +716,7 @@ impl<'a> Session<'a> {
                 }
                 let cert = &report.cert;
                 for url in crl_urls(cert) {
-                    self.fetch_crl(&url);
+                    self.fetch_crl(&url, input.time);
                 }
                 if let Some(issuer) = result.certs.get(i + 1) {
                     for url in access_urls(cert, &AccessMethod::Ocsp) {
@@ -713,12 +764,12 @@ fn crl_urls(cert: &Certificate) -> Vec<String> {
         .collect()
 }
 
-/// Whether the revocation check wasn't done, or failed only for want of a CRL.
+/// Whether the revocation check wasn't done, or failed only for want of a
+/// CRL ([`crate::validate::Check::missing_evidence`]).
 fn lacks_revocation_evidence(report: &CertReport) -> bool {
     report.checks.iter().any(|c| {
         c.kind == CheckKind::Revocation
-            && (c.status == Status::NotChecked
-                || (c.status == Status::Fail && c.explanation.starts_with("No CRL")))
+            && (c.status == Status::NotChecked || (c.status == Status::Fail && c.missing_evidence))
     })
 }
 
@@ -744,7 +795,9 @@ fn validate_with(input: &ValidationInput, fetched: &Fetched) -> ValidationResult
 /// Validates, fetches missing issuers (AIA caIssuers), CRLs and OCSP answers,
 /// and validates again, for up to [`MAX_ROUNDS`] rounds or until a round has
 /// nothing new to fetch. Returns the final result and everything fetched,
-/// `already` included. URLs in `already.log` aren't fetched again.
+/// `already` included. Certificate URLs in `already.log` aren't fetched
+/// again; CRLs and OCSP answers in `already` are, when they aren't current
+/// at `input.time`.
 pub fn validate_online(
     input: &ValidationInput,
     fetcher: &dyn Fetcher,
@@ -771,7 +824,9 @@ mod tests {
     use super::*;
     use crate::store::{CertPool, TrustAnchors};
     use crate::test_util::{fixture, fixture_path};
-    use crate::validate::{CertBadge, CheckKind, PolicyInput, Purpose, RevocationMode, Verdict};
+    use crate::validate::{
+        CertBadge, Check, CheckKind, PolicyInput, Purpose, RevocationMode, Verdict,
+    };
 
     fn cert(name: &str) -> Arc<Certificate> {
         Arc::new(Certificate::from_der(&fixture(name)).unwrap())
@@ -1115,6 +1170,129 @@ mod tests {
     }
 
     #[test]
+    fn crl_fetching_follows_the_typed_marker_not_the_wording() {
+        // Final review M8: whether a failed revocation check wants a CRL is
+        // carried by the check itself, not read from its explanation.
+        let report = |status, text: &str, missing| CertReport {
+            cert: cert("leaf.pem"),
+            source: "target".into(),
+            is_anchor: false,
+            checks: vec![Check {
+                missing_evidence: missing,
+                ..Check::new(CheckKind::Revocation, status, text)
+            }],
+            link: None,
+            validity: crate::validate::ValidityState::Current,
+        };
+        assert!(!lacks_revocation_evidence(&report(
+            Status::Fail,
+            "No CRL from Rusty Test Issuing CA was found.",
+            false
+        )));
+        assert!(lacks_revocation_evidence(&report(
+            Status::Fail,
+            "Reworded: nothing from Rusty Test Issuing CA.",
+            true
+        )));
+        assert!(lacks_revocation_evidence(&report(
+            Status::NotChecked,
+            "Not checked: no CRL from Rusty Test Issuing CA was found.",
+            false
+        )));
+        assert!(!lacks_revocation_evidence(&report(
+            Status::Pass,
+            "Not revoked according to the CRL from Rusty Test Issuing CA issued 2025-06-01.",
+            false
+        )));
+    }
+
+    const INT_CRL_URL: &str = "http://crl.example.test/int.crl";
+    const ROOT_CRL_URL: &str = "http://crl.example.test/root.crl";
+
+    #[test]
+    fn fetching_again_refreshes_crls_that_are_out_of_date() {
+        // Final review I3, ruling F-g. At T1 (2025-07-01) int-stale.crl is
+        // current; at T2 (2026-06-01) it has expired, so fetching again asks
+        // for the CRL again although its URL was fetched before.
+        let anchors = root_anchors();
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        let mut input = input("leaf.pem", &anchors, vec![&pool]);
+        input.time = t("2025-07-01");
+        let f = map(
+            &[
+                (INT_CRL_URL, raw("int-stale.crl")),
+                (ROOT_CRL_URL, raw("root.crl")),
+            ],
+            &[],
+        );
+        let (r, first) = validate_online(&input, &f, &Fetched::default());
+        assert_eq!(r.verdict, Verdict::Valid);
+        assert!(first.requests() > 0);
+
+        // The same time again: everything is current, so nothing is asked.
+        let none = map(&[], &[]);
+        let (r, same) = validate_online(&input, &none, &first);
+        assert_eq!(r.verdict, Verdict::Valid);
+        assert!(none.requests.lock().unwrap().is_empty());
+        assert_eq!(same.requests(), 0);
+
+        // Later: the CRL is stale, so it is fetched again; the server now
+        // has a current one.
+        input.time = t("2026-06-01");
+        let g = map(&[(INT_CRL_URL, raw("int.crl"))], &[]);
+        let (r, later) = validate_online(&input, &g, &first);
+        let asked = g.requests.lock().unwrap().clone();
+        assert!(asked.contains(&INT_CRL_URL.to_string()), "{asked:?}");
+        assert!(!asked.contains(&ROOT_CRL_URL.to_string()), "{asked:?}");
+        assert_eq!(
+            r.verdict,
+            Verdict::Valid,
+            "{}",
+            expl(&r, 0, CheckKind::Revocation)
+        );
+        // Only this call's requests are counted.
+        assert_eq!(later.requests(), asked.len());
+    }
+
+    #[test]
+    fn fetching_again_asks_again_for_ocsp_answers_that_are_out_of_date() {
+        // Final review C2/I3: an answer judged at 2040 is not current at
+        // 2026-06-01 (before its thisUpdate), so the pair is asked again.
+        let anchors = root_anchors();
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        let mut input = input("leaf.pem", &anchors, vec![&pool]);
+        let f = map(&[], &[(OCSP_URL, raw("ocsp-good.der"))]);
+        let (r, first) = validate_online(&input, &f, &Fetched::default());
+        assert_eq!(
+            expl(&r, 0, CheckKind::Revocation),
+            "Not revoked according to the OCSP responder at http://ocsp.example.test."
+        );
+        input.time = t("2026-06-01");
+        let g = map(&[], &[(OCSP_URL, raw("ocsp-good.der"))]);
+        let (r, later) = validate_online(&input, &g, &first);
+        let asked = g.requests.lock().unwrap().clone();
+        assert_eq!(
+            asked.iter().filter(|u| *u == OCSP_URL).count(),
+            1,
+            "{asked:?}"
+        );
+        assert_ne!(status_of(&r, 0), Status::Pass);
+        // The new answer replaces the old one for the same pair.
+        assert_eq!(later.ocsp.len(), 1);
+        assert!(later.ocsp[0].outcome.is_err());
+        assert_eq!(later.requests(), asked.len());
+    }
+
+    fn status_of(r: &ValidationResult, i: usize) -> Status {
+        r.certs[i]
+            .checks
+            .iter()
+            .find(|c| c.kind == CheckKind::Revocation)
+            .unwrap()
+            .status
+    }
+
+    #[test]
     fn requests_count_only_sent_requests() {
         // Ruling P5: an https:// caIssuers URL is refused before any I/O.
         let f = map(&[], &[]);
@@ -1140,7 +1318,8 @@ mod tests {
         assert!(!fetched.log.is_empty());
         assert_eq!(fetched.requests(), 0);
 
-        // Requests that reach a fetcher count, and add up across runs.
+        // Requests that reach a fetcher count, for the latest call only
+        // (T19 #4).
         let f = map(&[(CA_URL, raw("int.pem"))], &[]);
         let (_, first) = validate_online(&input, &f, &Fetched::default());
         assert_eq!(first.requests(), f.requests.lock().unwrap().len());
@@ -1149,7 +1328,8 @@ mod tests {
         let mut again = first.clone();
         again.ocsp.clear();
         let (_, second) = validate_online(&input, &g, &again);
-        assert_eq!(second.requests(), first.requests() + 1);
+        assert!(second.requests() > 0);
+        assert_eq!(second.requests(), g.requests.lock().unwrap().len());
     }
 
     #[test]
@@ -1280,12 +1460,15 @@ mod tests {
         assert_eq!(fetched.ocsp.len(), 1);
         assert_eq!(fetched.requests(), fetched.log.len());
 
-        // Nothing is fetched twice: a second run with what was fetched asks for nothing.
+        // A second run with what was fetched asks again only for what isn't
+        // current: the CRL that wasn't there (needed for the Issuing CA). The
+        // certificate and the current OCSP answer aren't asked for again.
         let again = map(&[], &[]);
         let (r2, fetched2) = validate_online(&input, &again, &fetched);
         assert_eq!(r2.verdict, Verdict::Valid);
-        assert!(again.requests.lock().unwrap().is_empty());
-        assert_eq!(fetched2.log.len(), fetched.log.len());
+        assert_eq!(*again.requests.lock().unwrap(), [ROOT_CRL_URL]);
+        assert_eq!(fetched2.requests(), 1);
+        assert_eq!(fetched2.ocsp.len(), 1);
     }
 
     #[test]
