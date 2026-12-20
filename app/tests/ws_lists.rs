@@ -652,3 +652,59 @@ fn requests_and_crls_sort_by_the_raw_name() {
     h.run();
     assert!(y_of(&h, "a~") < y_of(&h, &shown));
 }
+
+/// FW-7: a same-key CA whose subject only matches Test Root's (other case) is one issuer with it: the
+/// Generate CRL panel's records show the leaf's revocation for either CA.
+#[test]
+fn a_same_key_twin_shows_the_same_revocations() {
+    use pki_core::spec::subject::{SubjectInput, SubjectRow};
+    use pki_core::workspace::{IssueInput, IssueSubjectKey};
+    let mut h = harness();
+    let (root_key, root, _, leaf) = with_ca_and_leaf(&mut h);
+    let now = h.state().now();
+    let ca = builtin_templates()
+        .into_iter()
+        .find(|t| t.name == "CA")
+        .unwrap();
+    let ws = h.state_mut().ws.open.as_mut().unwrap();
+    let twin = ws
+        .issue(
+            &IssueInput {
+                name: "a twin".into(),
+                from: IssueSubjectKey::Key(root_key),
+                subject: SubjectInput::Rows(vec![SubjectRow::new("CN", "test root")]),
+                extensions: ca.extensions,
+                validity: ca.validity,
+                start: now,
+                signer: None,
+                hash: None,
+                serial: None,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(ws.issuer_of(&leaf), Some(twin), "the twin sorts first");
+    ws.revoke(&leaf, RevocationReason::KeyCompromise, now)
+        .unwrap();
+    let serial: String = ws
+        .cert(&leaf)
+        .unwrap()
+        .cert
+        .serial
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let shown = serial.trim_start_matches('0').to_string();
+    h.state_mut().screen = Screen::Crls;
+    h.run();
+    click_last(&mut h, "Generate CRL…");
+    for ca in [root, twin] {
+        h.state_mut().ws.crls.generate.as_mut().unwrap().ca = Some(ca);
+        h.run();
+        assert!(!has(&h, "Nothing is revoked by this CA yet."), "{ca:?}");
+        assert!(
+            h.query_all_by_label_contains(&shown).next().is_some(),
+            "the records of {ca:?} show serial {shown}"
+        );
+    }
+}

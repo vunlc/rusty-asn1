@@ -6,7 +6,7 @@
 //! a new file, then named in `workspace.json`, then picked up by a rescan.
 //! A failure before the metadata is saved leaves nothing behind.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -269,6 +269,13 @@ fn item_name(name: &str) -> Result<&str, WorkspaceError> {
 fn strip_zeros(serial: &[u8]) -> &[u8] {
     let start = serial.iter().position(|&b| b != 0).unwrap_or(serial.len());
     &serial[start..]
+}
+
+/// Whether `ca` and a CA certificate with `subject` and `spki` are one
+/// issuer as far as revocation goes: the same public key (however encoded)
+/// and subjects that match as RFC 5280 compares names.
+fn same_issuer(ca: &Certificate, subject: &crate::name::Name, spki: &Spki) -> bool {
+    ca.spki.same_key(spki) && ca.subject.matches(subject)
 }
 
 /// Whether a stored hex serial is `serial`.
@@ -658,15 +665,71 @@ impl Workspace {
             })
     }
 
-    /// The revocation recorded for `cert` by its issuer.
-    pub fn revocation(&self, cert: &ItemId) -> Option<&Revocation> {
-        let (ca, serial) = self.ca_and_serial(cert).ok()?;
-        self.meta
-            .cas
-            .get(&ca)?
-            .revoked
+    /// The revocation recorded for `cert` by its issuer: by any CA that is
+    /// one issuer with it (`same_issuer_ids`), as any of their CRLs lists it.
+    pub fn revocation(&self, cert: &ItemId) -> Option<Revocation> {
+        let c = &self.cert(cert)?.cert;
+        let issuer = self.linked_issuer(cert).ok()?;
+        self.revocations_by(issuer)
+            .into_iter()
+            .find(|r| same_serial(&r.serial, &c.serial))
+    }
+
+    /// The revocations recorded by `ca` and every CA that is one issuer with
+    /// it (`same_issuer_ids`): what its next CRL lists from `workspace.json`.
+    /// Each serial once, with its earliest date and that record's reason.
+    pub fn revocations_by(&self, ca: &Certificate) -> Vec<Revocation> {
+        self.records_of(&self.same_issuer_ids(ca))
+    }
+
+    /// The `ca_id`s of the CAs that are one issuer with `ca` as far as
+    /// revocation goes: CAs with the same public key (however encoded) and a
+    /// subject that matches `ca`'s as RFC 5280 compares names. A CRL from any
+    /// of them is a CRL for the certificates of all of them, so each one's
+    /// CRLs list all their revocations. The set is `ca`'s own id, those of
+    /// the workspace certificates that qualify, and the CA of every CRL such
+    /// a CA generated here (its certificate may be gone; its records stay).
+    pub(crate) fn same_issuer_ids(&self, ca: &Certificate) -> BTreeSet<String> {
+        let mut ids = BTreeSet::from([ca_id(ca)]);
+        ids.extend(
+            self.certs
+                .iter()
+                .filter(|w| same_issuer(ca, &w.cert.subject, &w.cert.spki))
+                .map(|w| ca_id(&w.cert)),
+        );
+        ids.extend(
+            self.crls_signed_by(ca)
+                .into_iter()
+                .filter_map(|c| self.generated_by(c)),
+        );
+        ids
+    }
+
+    /// The revocation records of the CAs `ids`, each serial once with its
+    /// earliest date (and that record's reason).
+    fn records_of(&self, ids: &BTreeSet<String>) -> Vec<Revocation> {
+        let mut out: Vec<Revocation> = Vec::new();
+        let mut at: HashMap<Vec<u8>, usize> = HashMap::new();
+        let records = ids
             .iter()
-            .find(|r| same_serial(&r.serial, &serial))
+            .filter_map(|id| self.meta.cas.get(id))
+            .flat_map(|state| &state.revoked);
+        for r in records {
+            // An unreadable serial is kept on its own: generate_crl refuses it.
+            let key = hex::decode(&r.serial).map_or_else(
+                |_| r.serial.as_bytes().to_vec(),
+                |s| strip_zeros(&s).to_vec(),
+            );
+            match at.get(&key) {
+                Some(&i) if out[i].date <= r.date => {}
+                Some(&i) => out[i] = r.clone(),
+                None => {
+                    at.insert(key, out.len());
+                    out.push(r.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Records a revocation with the issuing CA, for its next CRL.
@@ -693,29 +756,34 @@ impl Workspace {
         self.commit_meta(meta)
     }
 
+    /// Takes `cert`'s revocation back: from the records of every CA that is
+    /// one issuer with its issuer (`same_issuer_ids`), so no CRL from any of
+    /// them lists it again.
     pub fn unrevoke(&mut self, cert: &ItemId) -> Result<(), WorkspaceError> {
-        let (ca, serial) = self.ca_and_serial(cert)?;
+        let (_, serial) = self.ca_and_serial(cert)?;
+        let ids = self.same_issuer_ids(self.linked_issuer(cert)?);
         let mut meta = self.meta.clone();
-        let revoked = meta.cas.get_mut(&ca).map(|state| &mut state.revoked);
-        let Some((revoked, at)) = revoked.and_then(|revoked| {
-            let at = revoked
-                .iter()
-                .position(|r| same_serial(&r.serial, &serial))?;
-            Some((revoked, at))
-        }) else {
+        let mut removed = false;
+        for id in &ids {
+            if let Some(state) = meta.cas.get_mut(id) {
+                let before = state.revoked.len();
+                state.revoked.retain(|r| !same_serial(&r.serial, &serial));
+                removed |= state.revoked.len() != before;
+            }
+        }
+        if !removed {
             return Err(refused(format!("{} isn't revoked.", self.shown(cert))));
-        };
-        revoked.remove(at);
+        }
         self.commit_meta(meta)
     }
 
     /// A CRL from `ca` listing its revocations, valid from `now` for
     /// `next_update_days`. The CA's CRLs here are every CRL its key signed
     /// under a matching issuer name, whichever certificate the scan linked
-    /// it to. The new CRL lists the revocations in `workspace.json` and every
-    /// revocation in those CRLs this CA didn't generate (imported ones, and
-    /// those of another CA certificate with the same key), each serial once
-    /// with its earliest date. Its number is one above both the CA's counter
+    /// it to. The new CRL lists the revocations in `workspace.json` of `ca`
+    /// and of every CA that is one issuer with it (`same_issuer_ids`), and
+    /// every revocation in those CRLs none of these CAs generated (imported
+    /// ones), each serial once with its earliest date. Its number is one above both the CA's counter
     /// and every CRL number of those CRLs, so it never ties with or falls
     /// below one of them.
     pub fn generate_crl(
@@ -734,15 +802,21 @@ impl Workspace {
         let key = self.cert_key(ca).ok_or_else(|| self.no_ca_key(ca))?;
         let ca_key = ca_id(&ca_cert);
         let mut state = self.meta.cas.get(&ca_key).cloned().unwrap_or_default();
-        let recorded = state
-            .revoked
+        let same_issuer = self.same_issuer_ids(&ca_cert);
+        let recorded = self
+            .records_of(&same_issuer)
             .iter()
             .map(revoked_entry)
             .collect::<Result<Vec<_>, _>>()?;
         let linked = self.crls_signed_by(&ca_cert);
+        // A CRL these CAs generated lists their records, read above: an
+        // Unrevoke must not come back from it.
         let imported = linked
             .iter()
-            .filter(|c| self.generated_by(c).as_ref() != Some(&ca_key))
+            .filter(|c| {
+                self.generated_by(c)
+                    .is_none_or(|ca| !same_issuer.contains(&ca))
+            })
             .flat_map(|c| c.crl.entries.iter())
             // removeFromCRL (delta CRLs) takes a revocation back: it isn't one.
             .filter(|e| e.reason() != Some(RevocationReason::RemoveFromCrl))
@@ -806,7 +880,7 @@ impl Workspace {
             .filter(|c| {
                 // The linked certificate's key verified it already.
                 let linked = c.issuer.and_then(|id| self.cert(&id));
-                linked.is_some_and(|w| w.cert.spki.der == ca.spki.der)
+                linked.is_some_and(|w| same_issuer(ca, &c.crl.issuer, &w.cert.spki))
                     || SignedData::of_crl(&c.crl).verified_by(&ca.spki)
             })
             .collect()
@@ -1207,31 +1281,33 @@ impl Workspace {
         self.cert(cert)?.key.and_then(|k| self.ready_key(&k))
     }
 
-    /// The `ca_id` of the CA that issued `cert`, and `cert`'s serial. That
-    /// CA is the one whose subject is exactly `cert`'s issuer name (the same
-    /// DER) and whose key verifies `cert`'s signature: the CA whose CRLs and
-    /// records list it. A same-key twin whose subject only matches (another
-    /// case or encoding) may be the certificate the scan linked; only when no
-    /// workspace certificate has that exact identity is the linked one used.
-    fn ca_and_serial(&self, cert: &ItemId) -> Result<(String, Vec<u8>), WorkspaceError> {
-        let c = &self.cert(cert).ok_or_else(not_here)?.cert;
+    /// The certificate the scan linked as `cert`'s issuer: its subject
+    /// matches `cert`'s issuer name and its key verifies `cert`.
+    fn linked_issuer(&self, cert: &ItemId) -> Result<&Certificate, WorkspaceError> {
         let issuer = self.issuer_of(cert).ok_or_else(|| {
             refused(format!(
                 "The CA that issued {} isn't in this workspace.",
                 self.shown(cert)
             ))
         })?;
-        let linked = &self.cert(&issuer).ok_or_else(not_here)?.cert;
+        Ok(&self.cert(&issuer).ok_or_else(not_here)?.cert)
+    }
+
+    /// The `ca_id` a revocation of `cert` is filed under, and `cert`'s
+    /// serial. That CA is the one whose subject is exactly `cert`'s issuer
+    /// name (the same DER) and whose key verifies `cert`'s signature; when no
+    /// workspace certificate is exactly that, the one the scan linked. Any CA
+    /// that is one issuer with it lists the revocation too
+    /// (`same_issuer_ids`).
+    fn ca_and_serial(&self, cert: &ItemId) -> Result<(String, Vec<u8>), WorkspaceError> {
+        let c = &self.cert(cert).ok_or_else(not_here)?.cert;
         // `linked`'s key verified `cert`'s signature.
+        let linked = self.linked_issuer(cert)?;
         let exact = self
             .certs
             .iter()
-            .any(|w| w.cert.subject.der == c.issuer.der && w.cert.spki.der == linked.spki.der);
-        let ca = if exact {
-            meta::ca_id_of(&c.issuer.der, &linked.spki.der)
-        } else {
-            ca_id(linked)
-        };
+            .find(|w| w.cert.subject.der == c.issuer.der && w.cert.spki.same_key(&linked.spki));
+        let ca = exact.map_or_else(|| ca_id(linked), |w| ca_id(&w.cert));
         Ok((ca, c.serial.clone()))
     }
 
@@ -1247,10 +1323,9 @@ impl Workspace {
     ) -> Result<(), WorkspaceError> {
         let serial = strip_zeros(&new.serial);
         let revoked = self
-            .meta
-            .cas
-            .get(&ca_id(ca))
-            .is_some_and(|state| state.revoked.iter().any(|r| same_serial(&r.serial, serial)));
+            .revocations_by(ca)
+            .iter()
+            .any(|r| same_serial(&r.serial, serial));
         let taken = revoked
             || self.certs.iter().any(|c| {
                 c.cert.issuer.matches(&new.issuer) && strip_zeros(&c.cert.serial) == serial
@@ -1925,6 +2000,180 @@ mod tests {
         p.ws.unrevoke(&p.leaf).unwrap();
         assert!(!listed(&p));
         assert!(p.ws.revocation(&p.leaf).is_none());
+    }
+
+    /// A self-signed CA `name` on Test Root's key whose subject is `cn` (matching "Test Root" in
+    /// another case: another DER), trusted.
+    fn same_key_twin(p: &mut Pki, name: &str, cn: &str) -> ItemId {
+        let twin =
+            p.ws.issue(
+                &issue_input(name, IssueSubjectKey::Key(p.root_key), cn, "CA", None),
+                t(),
+            )
+            .unwrap();
+        p.ws.set_trusted(&twin, true).unwrap();
+        twin
+    }
+
+    /// Whether `ca`'s records (the CRLs screen's list) hold `serial`.
+    fn lists(p: &Pki, ca: &ItemId, serial: &[u8]) -> bool {
+        p.ws.revocations_by(&p.cert(ca))
+            .iter()
+            .any(|r| same_serial(&r.serial, serial))
+    }
+
+    /// FW-7: CAs with one key and matching names are one issuer for revocation. For both file
+    /// orders, revoking while Test Root or the twin is linked, and a CRL from either CA: the CRL
+    /// lists the leaf, it validates as Revoked, and both CAs' records show it; after Unrevoke and a
+    /// new CRL from each CA, neither lists it and the leaf is Valid.
+    #[test]
+    fn cas_sharing_a_key_and_name_share_their_revocations() {
+        for twin_first in [true, false] {
+            for revoke_with_twin in [false, true] {
+                for crl_from_twin in [false, true] {
+                    let case = format!(
+                        "twin first {twin_first}, revoked with the twin here {revoke_with_twin}, \
+                         CRL from the twin {crl_from_twin}"
+                    );
+                    let mut p = pki();
+                    let name = if twin_first { "a twin" } else { "z twin" };
+                    let serial = p.cert(&p.leaf).serial.clone();
+                    let mut twin = None;
+                    if revoke_with_twin {
+                        twin = Some(same_key_twin(&mut p, name, "test root"));
+                    }
+                    let linked = p.ws.issuer_of(&p.leaf);
+                    p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+                        .unwrap();
+                    let twin = twin.unwrap_or_else(|| same_key_twin(&mut p, name, "test root"));
+                    let expect_linked = if revoke_with_twin && twin_first {
+                        twin
+                    } else {
+                        p.root
+                    };
+                    assert_eq!(linked, Some(expect_linked), "{case}");
+                    assert!(p.ws.revocation(&p.leaf).is_some(), "{case}: the pill");
+                    for ca in [p.root, twin] {
+                        assert!(lists(&p, &ca, &serial), "{case}: records of {ca:?}");
+                    }
+                    let from = if crl_from_twin { twin } else { p.root };
+                    let crl = p.ws.generate_crl(&from, 30, None, t()).unwrap();
+                    assert!(
+                        p.ws.crl(&crl).unwrap().crl.find(&serial).is_some(),
+                        "{case}: the CRL lists the leaf"
+                    );
+                    assert_eq!(
+                        leaf_badge(&p),
+                        crate::validate::CertBadge::Revoked,
+                        "{case}"
+                    );
+
+                    p.ws.unrevoke(&p.leaf).unwrap();
+                    assert!(p.ws.revocation(&p.leaf).is_none(), "{case}");
+                    for ca in [p.root, twin] {
+                        assert!(!lists(&p, &ca, &serial), "{case}: records of {ca:?}");
+                        let crl = p.ws.generate_crl(&ca, 30, None, t()).unwrap();
+                        assert!(
+                            p.ws.crl(&crl).unwrap().crl.find(&serial).is_none(),
+                            "{case}: a new CRL from {ca:?} omits the leaf"
+                        );
+                    }
+                    assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Valid, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The FW-6 re-review's probe: with the twin first, the revocation is filed under Test Root,
+    /// and a CRL from the twin (the CA the scan linked) still lists the leaf.
+    #[test]
+    fn a_crl_from_the_linked_twin_lists_a_revocation_filed_under_test_root() {
+        let mut p = pki();
+        let twin = same_key_twin(&mut p, "a twin", "test root");
+        assert_eq!(p.ws.issuer_of(&p.leaf), Some(twin));
+        let serial = p.cert(&p.leaf).serial.clone();
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        let crl = p.ws.generate_crl(&twin, 30, None, t()).unwrap();
+        assert!(p.ws.crl(&crl).unwrap().crl.find(&serial).is_some());
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+        assert!(p.ws.revocation(&p.leaf).is_some());
+    }
+
+    /// The scan-link fallback: neither same-key CA has the leaf's exact issuer DER (Test Root is
+    /// gone). The record goes to the linked one; a CRL from the other lists it, and Unrevoke takes it
+    /// back from both.
+    #[test]
+    fn without_the_exact_issuer_same_key_cas_still_share_revocations() {
+        let mut p = pki();
+        let first = same_key_twin(&mut p, "a twin", "test root");
+        let second = same_key_twin(&mut p, "b twin", "TEST ROOT");
+        p.ws.delete(&p.root).unwrap();
+        assert_eq!(p.ws.issuer_of(&p.leaf), Some(first));
+        let serial = p.cert(&p.leaf).serial.clone();
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        assert!(p.ws.meta.cas.contains_key(&ca_id(&p.cert(&first))));
+        let crl = p.ws.generate_crl(&second, 30, None, t()).unwrap();
+        assert!(p.ws.crl(&crl).unwrap().crl.find(&serial).is_some());
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Revoked);
+        p.ws.unrevoke(&p.leaf).unwrap();
+        for ca in [first, second] {
+            assert!(!lists(&p, &ca, &serial));
+            p.ws.generate_crl(&ca, 30, None, t()).unwrap();
+        }
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Valid);
+    }
+
+    /// Two records of one serial under same-key CAs list once, with the earliest date and its reason,
+    /// and Unrevoke removes both.
+    #[test]
+    fn same_issuer_records_merge_by_serial() {
+        let mut p = pki();
+        let twin = same_key_twin(&mut p, "a twin", "test root");
+        let serial = hex::encode(&p.cert(&p.leaf).serial);
+        let record = |date, reason: &str| Revocation {
+            serial: serial.clone(),
+            date,
+            reason: reason.into(),
+            invalidity_date: None,
+        };
+        let mut meta = p.ws.meta.clone();
+        let later = t() + Duration::hours(2);
+        meta.cas
+            .entry(ca_id(&p.cert(&p.root)))
+            .or_default()
+            .revoked
+            .push(record(later, "superseded"));
+        meta.cas
+            .entry(ca_id(&p.cert(&twin)))
+            .or_default()
+            .revoked
+            .push(record(t(), "keyCompromise"));
+        p.ws.commit_meta(meta).unwrap();
+        for ca in [p.root, twin] {
+            let all = p.ws.revocations_by(&p.cert(&ca));
+            assert_eq!(all.len(), 1);
+            assert_eq!(
+                (all[0].date, all[0].reason.as_str()),
+                (t(), "keyCompromise")
+            );
+        }
+        let crl = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        let w = p.ws.crl(&crl).unwrap();
+        assert_eq!(w.crl.entries.len(), 1);
+        assert_eq!(
+            w.crl.entries[0].reason(),
+            Some(RevocationReason::KeyCompromise)
+        );
+        // Unrevoke takes back both records: neither CA's next CRL lists it.
+        p.ws.unrevoke(&p.leaf).unwrap();
+        for ca in [p.root, twin] {
+            assert!(p.ws.revocations_by(&p.cert(&ca)).is_empty());
+            let crl = p.ws.generate_crl(&ca, 30, None, t()).unwrap();
+            assert!(p.ws.crl(&crl).unwrap().crl.entries.is_empty());
+        }
+        assert_eq!(leaf_badge(&p), crate::validate::CertBadge::Valid);
     }
 
     /// With one CA (and its renewal, the same CA), Unrevoke and a new CRL still make the leaf valid.

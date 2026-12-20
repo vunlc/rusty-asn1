@@ -18,7 +18,7 @@ use pki_core::cert::Certificate;
 use pki_core::crl::RevocationReason;
 use pki_core::escape_text;
 use pki_core::source::{Item, PkiObject};
-use pki_core::workspace::{ItemId, KeyState, Workspace, WsCrl, ca_id};
+use pki_core::workspace::{ItemId, KeyState, Workspace, WsCrl};
 
 const DETAIL_WIDTH: f32 = 480.0;
 const PANEL_WIDTH: f32 = 440.0;
@@ -522,19 +522,17 @@ fn trimmed(serial: &str) -> &str {
     serial.trim_start_matches('0')
 }
 
-/// The CA's revocation records, with the certificate's name where it is in the workspace.
+/// The CA's revocation records, with the certificate's name where it is in the workspace. They include
+/// those of every CA with the same key and a matching name (pki-core's `revocations_by`): its CRLs list
+/// them all.
 fn records(ui: &mut Ui, ws: &Workspace, ca: &Certificate) {
     ui.label(crate::pki::detail::semibold("Revoked certificates", 15.0));
     ui.add_space(4.0);
-    let Some(state) = ws
-        .meta
-        .cas
-        .get(&ca_id(ca))
-        .filter(|s| !s.revoked.is_empty())
-    else {
+    let revoked = ws.revocations_by(ca);
+    if revoked.is_empty() {
         ui.label(weak(ui, "Nothing is revoked by this CA yet."));
         return;
-    };
+    }
     TableBuilder::new(ui)
         .id_salt("crl_records")
         .striped(true)
@@ -551,8 +549,8 @@ fn records(ui: &mut Ui, ws: &Workspace, ca: &Certificate) {
             }
         })
         .body(|body| {
-            body.rows(24.0, state.revoked.len(), |mut row| {
-                let record = &state.revoked[row.index()];
+            body.rows(24.0, revoked.len(), |mut row| {
+                let record = &revoked[row.index()];
                 let name = ws
                     .certs
                     .iter()

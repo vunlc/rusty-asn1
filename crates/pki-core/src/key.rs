@@ -184,6 +184,21 @@ impl Spki {
     pub fn sha256(&self) -> [u8; 32] {
         sha2::Sha256::digest(&self.der).into()
     }
+
+    /// Whether `other` is the same public key, however its
+    /// SubjectPublicKeyInfo is encoded: the same algorithm OID and key BIT
+    /// STRING, with the same parameters, where absent parameters and NULL
+    /// are the same (RSA keys are written both ways).
+    pub fn same_key(&self, other: &Spki) -> bool {
+        const NULL: &[u8] = &[0x05, 0x00];
+        fn params(s: &Spki) -> Option<&[u8]> {
+            s.algorithm.params.as_deref().filter(|p| *p != NULL)
+        }
+        self.der == other.der
+            || (self.algorithm.oid == other.algorithm.oid
+                && self.key == other.key
+                && params(self) == params(other))
+    }
 }
 
 fn rsa_modulus_bits(key: &[u8]) -> Option<usize> {
@@ -234,6 +249,32 @@ mod tests {
             spki("sig-brainpool384.pem").describe(),
             "EC brainpoolP384r1"
         );
+    }
+
+    /// The same key with its RSA parameters NULL or absent (another SPKI encoding) is the same key;
+    /// another key, algorithm or curve isn't.
+    #[test]
+    fn same_key_ignores_the_spki_encoding() {
+        let rsa = spki("root.pem");
+        assert_eq!(rsa.algorithm.params.as_deref(), Some(&[0x05, 0x00][..]));
+        let mut absent = rsa.clone();
+        absent.algorithm.params = None;
+        absent.der = vec![0x30, 0x00];
+        assert!(rsa.same_key(&absent) && absent.same_key(&rsa));
+        let mut other = absent.clone();
+        *other.key.last_mut().unwrap() ^= 1;
+        assert!(!rsa.same_key(&other));
+        let ec = spki("int.pem");
+        let mut curve = ec.clone();
+        curve.der = vec![0x30, 0x00];
+        assert!(ec.same_key(&curve));
+        curve.algorithm.params = None;
+        assert!(!ec.same_key(&curve), "the curve is part of the key");
+        let mut alg = ec.clone();
+        alg.der = vec![0x30, 0x00];
+        alg.algorithm.oid = rsa.algorithm.oid;
+        assert!(!ec.same_key(&alg));
+        assert!(!rsa.same_key(&ec));
     }
 
     #[test]
