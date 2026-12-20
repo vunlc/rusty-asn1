@@ -169,9 +169,14 @@ pub fn handle_action(app: &mut RustyApp, tab_uid: u64, action: detail::DetailAct
             detail::open_in_workbench(app, tab_uid, offset);
         }
         detail::DetailAction::Validate { item } => {
-            validate_view::set_target_from_tab(app, tab_uid, item);
-            app.screen = crate::app::Screen::Validate;
-            validate_view::run(app);
+            // When nothing could be set, the previous target must not be validated in its place.
+            match validate_view::set_target_from_tab(app, tab_uid, item) {
+                Ok(()) => {
+                    app.screen = crate::app::Screen::Validate;
+                    validate_view::run(app);
+                }
+                Err(e) => app.toast(e),
+            }
         }
     }
 }

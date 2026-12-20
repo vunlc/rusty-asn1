@@ -691,3 +691,99 @@ fn a_stale_result_is_refused_in_the_same_frame() {
     assert!(validate_view::export_report_to(h.state(), &out).is_err());
     assert!(!out.exists());
 }
+
+/// leaf.pem and int.pem open in tabs, the leaf's tab the target, validated against root.pem: Valid.
+fn validated_from_tab() -> egui_kittest::Harness<'static, RustyApp> {
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap().keep();
+    let anchor = dir.join("root.pem");
+    std::fs::write(&anchor, fixture("root.pem")).unwrap();
+    {
+        let app = h.state_mut();
+        app.settings.validate.trust = TrustPref::AnchorFile;
+        app.settings.validate.anchor_file = Some(anchor);
+        app.settings.validate.purpose = "tls-server".into();
+        app.clock = Some(t("2026-06-01"));
+        app.open_bytes("leaf.pem".into(), fixture("leaf.pem"), None);
+        app.open_bytes("int.pem".into(), fixture("int.pem"), None);
+        let uid = app.tabs[0].uid;
+        validate_view::set_target_from_tab(app, uid, 0).unwrap();
+        app.pki.validate.hostname = "api.example.test".into();
+        app.screen = Screen::Validate;
+    }
+    h.run();
+    click_validate(&mut h);
+    assert_eq!(
+        h.state().pki.validate.result.as_ref().map(|r| r.verdict),
+        Some(pki_core::validate::Verdict::Valid)
+    );
+    h
+}
+
+/// Put `bytes` (PEM or DER) in the first tab, as an edit would.
+fn replace_first_tab(h: &mut egui_kittest::Harness<'static, RustyApp>, bytes: &[u8]) {
+    let der = asn1_core::input::decode_input(bytes).unwrap().bytes;
+    let tab = &mut h.state_mut().tabs[0];
+    tab.doc = Some(asn1_core::document::Document::from_bytes(der).unwrap());
+    tab.doc_changed();
+}
+
+#[test]
+fn a_tab_that_no_longer_holds_a_certificate_is_not_validated() {
+    let mut h = validated_from_tab();
+    replace_first_tab(&mut h, &fixture("req.csr"));
+    h.run();
+    assert!(h.state().pki.validate.result.is_none());
+    assert!(has(
+        &h,
+        "Its document has changed; Validate checks it as it is now."
+    ));
+    click_validate(&mut h);
+    assert!(h.state().pki.validate.result.is_none());
+    assert!(!has(&h, "Valid"));
+    assert!(
+        h.query_all_by_label_contains("no longer holds a certificate")
+            .next()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_closed_target_tab_is_not_validated() {
+    let mut h = validated_from_tab();
+    h.state_mut().close_tab(0);
+    h.run();
+    assert!(has(&h, "Its document is no longer open."));
+    click_validate(&mut h);
+    assert!(h.state().pki.validate.result.is_none());
+    assert!(
+        h.query_all_by_label_contains("is no longer open")
+            .next()
+            .is_some()
+    );
+}
+
+#[test]
+fn an_edited_target_tab_is_validated_as_it_is_now() {
+    let mut h = validated_from_tab();
+    // The tab now holds the intermediate instead of the leaf: that is what gets checked.
+    replace_first_tab(&mut h, &fixture("int.pem"));
+    h.run();
+    click_validate(&mut h);
+    let result = h.state().pki.validate.result.as_ref().unwrap();
+    assert_eq!(result.certs[0].cert.display_name(), "Rusty Test Issuing CA");
+}
+
+#[test]
+fn a_validate_click_whose_target_cant_be_set_runs_nothing() {
+    let mut h = validated_from_tab();
+    h.state_mut().pki.validate.result = None;
+    rusty_asn1::pki::handle_action(
+        h.state_mut(),
+        u64::MAX,
+        rusty_asn1::pki::detail::DetailAction::Validate { item: 0 },
+    );
+    // The previous target is not validated in its place.
+    assert!(h.state().pki.validate.result.is_none());
+    assert!(!h.state().toasts.is_empty());
+}

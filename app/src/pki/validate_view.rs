@@ -39,7 +39,10 @@ pub struct Target {
     pub extracted: Arc<Extracted>,
     /// An index into `extracted.items`.
     pub leaf: usize,
+    /// The tab the target was taken from, if any, and the generation of its document then. A tab
+    /// edited since is read again before the next validation.
     pub tab_uid: Option<u64>,
+    pub tab_generation: u64,
 }
 
 /// A validation, when it was made and whether the time asked for was "now".
@@ -62,6 +65,9 @@ pub struct ValidateState {
     pub pending: Option<Pending>,
     /// Why the OS trust store couldn't be used; shown in place of a result.
     pub roots_error: Option<String>,
+    /// Why the target couldn't be validated (its tab was closed or no longer holds a certificate);
+    /// shown in place of a result.
+    pub target_error: Option<String>,
     /// Counts every replacement of `fetched`, so a new fetch result always makes old results stale.
     fetch_generation: u64,
     /// Whether `result` was made for the current time (not a chosen date).
@@ -86,6 +92,7 @@ impl Default for ValidateState {
             validated_at: None,
             pending: None,
             roots_error: None,
+            target_error: None,
             fetch_generation: 0,
             result_at_now: true,
             result_key: None,
@@ -206,6 +213,7 @@ pub fn set_target_from_bytes(app: &mut RustyApp, name: String, raw: &[u8]) -> Re
             extracted: Arc::new(extracted),
             leaf,
             tab_uid: None,
+            tab_generation: 0,
         },
     );
     Ok(())
@@ -218,28 +226,34 @@ fn set_target(app: &mut RustyApp, target: Target) {
     st.validated_at = None;
     st.at_error = None;
     st.roots_error = None;
+    st.target_error = None;
     set_fetched(st, Fetched::default());
     st.pending = None;
 }
 
-/// Make the item of an open tab the thing to validate.
-pub fn set_target_from_tab(app: &mut RustyApp, tab_uid: u64, item: usize) {
+const TAB_GONE: &str = "That document is no longer open.";
+
+/// Make the item of an open tab the thing to validate. When `item` isn't a certificate, the tab's
+/// leaf is chosen. Nothing changes when the tab is gone or holds no certificate.
+pub fn set_target_from_tab(app: &mut RustyApp, tab_uid: u64, item: usize) -> Result<(), String> {
     let Some(index) = app.tabs.iter().position(|t| t.uid == tab_uid) else {
-        return;
+        return Err(TAB_GONE.to_string());
     };
+    let name = app.tabs[index].name.clone();
+    let no_certificates = || format!("\"{}\" has no certificates to validate.", shown(&name));
     let Some(extracted) = super::extracted(app, index) else {
-        return;
+        return Err(no_certificates());
     };
     let certs = certificates_of(&extracted);
     let leaf = if certs.iter().any(|(i, _)| *i == item) {
         item
     } else if certs.is_empty() {
-        return;
+        return Err(no_certificates());
     } else {
         let only: Vec<Arc<Certificate>> = certs.iter().map(|(_, c)| c.clone()).collect();
         certs[choose_leaf(&only)].0
     };
-    let name = app.tabs[index].name.clone();
+    let tab_generation = app.tabs[index].doc_generation;
     set_target(
         app,
         Target {
@@ -247,8 +261,54 @@ pub fn set_target_from_tab(app: &mut RustyApp, tab_uid: u64, item: usize) {
             extracted,
             leaf,
             tab_uid: Some(tab_uid),
+            tab_generation,
         },
     );
+    Ok(())
+}
+
+/// Read a target taken from a tab again when the tab was edited since, so what is validated is
+/// what the tab holds now: the same certificate if it is still there, else the tab's leaf. Fails,
+/// with the reason, when the tab was closed or no longer holds a certificate.
+fn refresh_target(app: &mut RustyApp) -> Result<(), String> {
+    let Some(target) = app.pki.validate.target.clone() else {
+        return Ok(());
+    };
+    let Some(uid) = target.tab_uid else {
+        return Ok(());
+    };
+    let Some(index) = app.tabs.iter().position(|t| t.uid == uid) else {
+        return Err(format!(
+            "\"{}\" is no longer open. Choose a certificate again.",
+            shown(&target.name)
+        ));
+    };
+    if app.tabs[index].doc_generation == target.tab_generation {
+        return Ok(());
+    }
+    let name = app.tabs[index].name.clone();
+    let certs = super::extracted(app, index)
+        .map(|e| certificates_of(&e))
+        .unwrap_or_default();
+    if certs.is_empty() {
+        return Err(format!(
+            "\"{}\" no longer holds a certificate. Choose one again.",
+            shown(&name)
+        ));
+    }
+    let was = match &target.extracted.items[target.leaf].object {
+        PkiObject::Certificate(c) => Some(c.fingerprint_sha256()),
+        _ => None,
+    };
+    let same = certs
+        .iter()
+        .find(|(_, c)| Some(c.fingerprint_sha256()) == was)
+        .map(|(i, _)| *i);
+    let item = same.unwrap_or_else(|| {
+        let only: Vec<Arc<Certificate>> = certs.iter().map(|(_, c)| c.clone()).collect();
+        certs[choose_leaf(&only)].0
+    });
+    set_target_from_tab(app, uid, item)
 }
 
 fn file_name(path: &Path) -> String {
@@ -463,7 +523,13 @@ fn prepare(app: &mut RustyApp, with_fetched: bool) -> Prep {
 /// Validate the target with the screen's settings. Reading the OS trust store, if it is needed and
 /// not yet read, happens first, in the background.
 pub fn run(app: &mut RustyApp) {
+    // The target is read again before the inputs are noted, so the key matches what is validated.
+    let refreshed = refresh_target(app);
     begin(app);
+    if let Err(e) = refreshed {
+        app.pki.validate.target_error = Some(e);
+        return;
+    }
     match prepare(app, true) {
         Prep::Stop => {}
         Prep::NeedRoots => {
@@ -492,7 +558,12 @@ pub fn fetch_online(app: &mut RustyApp) {
     if app.pki.validate.pending.is_some() {
         return;
     }
+    let refreshed = refresh_target(app);
     begin(app);
+    if let Err(e) = refreshed {
+        app.pki.validate.target_error = Some(e);
+        return;
+    }
     let Prep::Ready(p) = prepare(app, false) else {
         return;
     };
@@ -511,6 +582,7 @@ fn clear_result(st: &mut ValidateState) {
     st.validated_at = None;
     st.result_key = None;
     st.roots_error = None;
+    st.target_error = None;
     st.pending = None;
 }
 
@@ -651,6 +723,20 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     {
         clear_result(&mut st);
     }
+    // A target taken from a tab that changed since: the header says so until it is validated again.
+    let tab_note = st
+        .target
+        .as_ref()
+        .and_then(|t| Some((t.tab_uid?, t.tab_generation)))
+        .and_then(
+            |(uid, generation)| match app.tabs.iter().find(|t| t.uid == uid) {
+                None => Some("Its document is no longer open."),
+                Some(tab) if tab.doc_generation != generation => {
+                    Some("Its document has changed; Validate checks it as it is now.")
+                }
+                Some(_) => None,
+            },
+        );
     egui::CentralPanel::default().show(ui, |ui| match (&st.target, &st.result) {
         (Some(target), _) if st.pending.is_some() => {
             ui.add_space(12.0);
@@ -670,11 +756,14 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
             ui.add_space(12.0);
             ui.label(semibold(shown(&target.name), 18.0));
             ui.label(target.extracted.items[target.leaf].object.display_name());
+            if let Some(note) = tab_note {
+                ui.label(RichText::new(note).color(ui.visuals().weak_text_color()));
+            }
             ui.horizontal(|ui| {
                 target_buttons(ui, app, "Change…", &mut actions);
             });
             ui.add_space(8.0);
-            match &st.roots_error {
+            match st.target_error.as_ref().or(st.roots_error.as_ref()) {
                 Some(text) => {
                     ui.label(RichText::new(text).color(Palette::PATINA.crimson));
                 }
@@ -721,7 +810,11 @@ fn apply(app: &mut RustyApp, action: Action) {
                 }
             }
         }
-        Action::FromTab(uid, item) => set_target_from_tab(app, uid, item),
+        Action::FromTab(uid, item) => {
+            if let Err(e) = set_target_from_tab(app, uid, item) {
+                app.toast(e);
+            }
+        }
         Action::ChooseAnchorFile => {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
                 let loaded = crate::app::read_capped(&path)
@@ -1348,7 +1441,7 @@ mod tests {
         h.state_mut()
             .open_bytes("bundle.pem".into(), fixture_bytes("bundle.pem"), None);
         let uid = h.state().tabs[0].uid;
-        set_target_from_tab(h.state_mut(), uid, 0);
+        set_target_from_tab(h.state_mut(), uid, 0).unwrap();
         h.state_mut().screen = crate::app::Screen::Validate;
         h.state_mut().pki.validate.hostname = "api.example.test".into();
         run(h.state_mut());
