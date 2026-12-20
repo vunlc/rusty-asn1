@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 
 use super::meta::{ItemMeta, Meta, Revocation, ca_id};
 use super::{
-    ItemId, KeyState, NOT_HERE, SignedData, Slot, Workspace, WorkspaceError, cert_name,
-    delete_file, name_or_dn, save_meta, slug, write_new,
+    ItemId, KeyState, NOT_HERE, SignedData, Slot, Workspace, WorkspaceError, delete_file,
+    name_or_dn, save_meta, slug, write_new,
 };
 use crate::alg::{SigHash, sig_hash_of};
 use crate::cert::{Certificate, colon_hex};
@@ -612,7 +612,7 @@ impl Workspace {
                 certs
                     .iter()
                     .find(|(c, _)| c.spki.der == spki.der)
-                    .map(|(c, n)| n.clone().unwrap_or_else(|| cert_name(c)))
+                    .map(|(c, n)| n.clone().unwrap_or_else(|| c.display_name_raw()))
             });
             let id = key_id(key, pem.as_bytes());
             pending.push(Pending {
@@ -629,7 +629,7 @@ impl Workspace {
             pending.push(self.pending(
                 ItemId(cert.fingerprint_sha256()),
                 "certs",
-                name.clone().unwrap_or_else(|| cert_name(cert)),
+                name.clone().unwrap_or_else(|| cert.display_name_raw()),
                 pem::encode("CERTIFICATE", &cert.der),
                 name.clone(),
             ));
