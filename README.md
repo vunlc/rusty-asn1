@@ -4,8 +4,6 @@ A desktop workbench for viewing, editing and converting ASN.1 (BER/DER) data, wr
 
 ![The certificate tree with the hex view and details pane](app/tests/snapshots/tree_certificate.png)
 
-The design deck for the interface is in [`docs/design/ui-ux/`](docs/design/ui-ux/README.md).
-
 ## Features
 
 ### Milestone 1: the ASN.1 workbench
@@ -161,6 +159,15 @@ cargo run --release -p rusty-asn1 -- [file]
 ```
 
 The optional `file` opens in a tab at start-up.
+
+### macOS app bundle
+
+```
+tools/build_macos_app.sh             # this Mac's architecture
+tools/build_macos_app.sh --universal # Apple silicon + Intel (needs both Rust targets)
+```
+
+This writes `target/bundle/macos/Rusty ASN.1.app`, ad-hoc signed, so it runs on the Mac that built it. To give it to other people, sign it with a Developer ID (`SIGN_IDENTITY="Developer ID Application: …"`) and notarise it, or macOS will block it after download. `--out DIR` chooses another folder, and `BUNDLE_ID` sets the bundle identifier. Run `tools/build_macos_app.sh --help` for details.
 
 ## Test
 
