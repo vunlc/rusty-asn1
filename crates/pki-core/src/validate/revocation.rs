@@ -429,7 +429,8 @@ fn usability(crl: &Crl, signer: &SigningContext) -> Result<(), String> {
 }
 
 fn verify(crl: &Crl, key: &Spki, dsa: Option<&DsaParams>) -> bool {
-    sig::verify(&crl.signature_alg, crl.tbs(), &crl.signature, key, dsa) == SigOutcome::Valid
+    crl.signature_unused_bits == 0
+        && sig::verify(&crl.signature_alg, crl.tbs(), &crl.signature, key, dsa) == SigOutcome::Valid
 }
 
 /// Rule (b): a certificate named like the CRL's issuer, allowed to sign CRLs,

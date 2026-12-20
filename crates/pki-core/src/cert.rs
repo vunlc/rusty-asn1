@@ -43,16 +43,28 @@ pub(crate) fn top_sequence(der: &[u8]) -> Result<Tlv<'_>, ParseError> {
     Ok(seq)
 }
 
-/// Reads a signature BIT STRING, which must have no unused bits.
-pub(crate) fn read_signature(tlv: &Tlv) -> Result<Vec<u8>, ParseError> {
-    let (unused, bytes) = der_util::bit_string(tlv)?;
-    if unused != 0 {
-        return Err(ParseError {
-            what: "DER data",
-            detail: "its signature has unused bits".into(),
-        });
+/// Reads a signature BIT STRING: its bytes and its unused-bits count.
+///
+/// A signature with unused bits is malformed, but it is read so that the
+/// object can still be shown; every signature check on it fails. Unlike
+/// [`der_util::bit_string`], the padding bits aren't required to be zero,
+/// since the value is never interpreted bit by bit.
+pub(crate) fn read_signature(tlv: &Tlv) -> Result<(Vec<u8>, u8), ParseError> {
+    let err = |detail: &str| ParseError {
+        what: "DER data",
+        detail: detail.into(),
+    };
+    if tlv.tag != 0x03 {
+        return Err(err("a BIT STRING was expected"));
     }
-    Ok(bytes.to_vec())
+    let (&unused, bytes) = tlv
+        .value
+        .split_first()
+        .ok_or_else(|| err("a BIT STRING is empty"))?;
+    if unused > 7 || (bytes.is_empty() && unused != 0) {
+        return Err(err("a BIT STRING has an invalid unused-bits count"));
+    }
+    Ok((bytes.to_vec(), unused))
 }
 
 /// One X.509 extension. `value` is the content of the extnValue OCTET STRING.
@@ -146,6 +158,9 @@ pub struct Certificate {
     pub extensions: Vec<Extension>,
     pub signature_alg: AlgorithmId,
     pub signature: Vec<u8>,
+    /// The signature BIT STRING's unused-bits count. Anything but 0 is a
+    /// malformed signature that never verifies.
+    pub signature_unused_bits: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +196,7 @@ fn parse_certificate(der: &[u8]) -> Result<Certificate, ParseError> {
     let mut o = DerReader::sub(&outer);
     let tbs = o.read_tag(0x30)?;
     let signature_alg = read_algorithm(&o.read_tag(0x30)?)?;
-    let signature = read_signature(&o.read()?)?;
+    let (signature, signature_unused_bits) = read_signature(&o.read()?)?;
     o.expect_end()?;
 
     let mut t = DerReader::sub(&tbs);
@@ -239,6 +254,7 @@ fn parse_certificate(der: &[u8]) -> Result<Certificate, ParseError> {
         extensions,
         signature_alg,
         signature,
+        signature_unused_bits,
     })
 }
 

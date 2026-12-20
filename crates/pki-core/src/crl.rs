@@ -109,6 +109,9 @@ pub struct Crl {
     pub extensions: Vec<Extension>,
     pub signature_alg: AlgorithmId,
     pub signature: Vec<u8>,
+    /// The signature BIT STRING's unused-bits count. Anything but 0 is a
+    /// malformed signature that never verifies.
+    pub signature_unused_bits: u8,
     /// Entry indices sorted by serial bytes, for `find`.
     index: Vec<u32>,
     /// Per entry, how many redundant leading serial bytes to skip (at most 63).
@@ -150,7 +153,7 @@ fn parse_crl(der: &[u8]) -> Result<Crl, ParseError> {
     let mut o = DerReader::sub(&outer);
     let tbs = o.read_tag(0x30)?;
     let signature_alg = read_algorithm(&o.read_tag(0x30)?)?;
-    let signature = read_signature(&o.read()?)?;
+    let (signature, signature_unused_bits) = read_signature(&o.read()?)?;
     o.expect_end()?;
 
     let mut t = DerReader::sub(&tbs);
@@ -222,6 +225,7 @@ fn parse_crl(der: &[u8]) -> Result<Crl, ParseError> {
         extensions,
         signature_alg,
         signature,
+        signature_unused_bits,
         index,
         skips,
         indirect_entries,

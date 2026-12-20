@@ -28,6 +28,9 @@ pub struct Csr {
     pub attributes: Vec<Attribute>,
     pub signature_alg: AlgorithmId,
     pub signature: Vec<u8>,
+    /// The signature BIT STRING's unused-bits count. Anything but 0 is a
+    /// malformed signature that never verifies.
+    pub signature_unused_bits: u8,
 }
 
 /// Reads the attribute SET, returning each attribute with its value TLVs.
@@ -55,7 +58,7 @@ fn parse_csr(der: &[u8]) -> Result<Csr, ParseError> {
     let mut o = DerReader::sub(&outer);
     let info = o.read_tag(0x30)?;
     let signature_alg = read_algorithm(&o.read_tag(0x30)?)?;
-    let signature = read_signature(&o.read()?)?;
+    let (signature, signature_unused_bits) = read_signature(&o.read()?)?;
     o.expect_end()?;
 
     let mut t = DerReader::sub(&info);
@@ -107,6 +110,7 @@ fn parse_csr(der: &[u8]) -> Result<Csr, ParseError> {
         attributes,
         signature_alg,
         signature,
+        signature_unused_bits,
     })
 }
 
@@ -122,6 +126,9 @@ impl Csr {
 
     /// Checks the request's signature with the key it contains.
     pub fn verify_self_signature(&self) -> SigOutcome {
+        if self.signature_unused_bits != 0 {
+            return SigOutcome::Invalid;
+        }
         sig::verify(
             &self.signature_alg,
             self.info(),

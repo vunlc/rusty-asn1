@@ -374,6 +374,15 @@ fn signature_check(
             LinkStatus::SignatureInvalid,
         );
     }
+    if c.signature_unused_bits != 0 {
+        return (
+            check(
+                Status::Fail,
+                "The signature is malformed: its BIT STRING has unused bits.".into(),
+            ),
+            LinkStatus::SignatureInvalid,
+        );
+    }
     if matches!(key.kind(), KeyKind::Unknown { .. }) {
         return (
             check(

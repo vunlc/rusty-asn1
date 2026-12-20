@@ -1245,6 +1245,19 @@ mod tests {
     }
 
     #[test]
+    fn signature_with_unused_bits_fails() {
+        let mut c = leaf();
+        c.signature_unused_bits = 1;
+        let r = run_cert(c, vec![cert("root.pem")]);
+        assert_eq!(r.verdict, Verdict::Invalid);
+        assert_eq!(
+            expl(&r, 0, CheckKind::Signature),
+            "The signature is malformed: its BIT STRING has unused bits."
+        );
+        assert_eq!(r.certs[0].link, Some(LinkStatus::SignatureInvalid));
+    }
+
+    #[test]
     fn v1_intermediate_is_rejected() {
         let mut v1 = int();
         v1.version = 1;

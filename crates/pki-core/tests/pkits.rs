@@ -18,18 +18,17 @@ use pki_core::validate::{
 /// non-critical mismatches, so fixing the validator means deleting entries.
 /// A false Valid is never listed here: it always fails the test.
 const KNOWN_MISMATCHES: &[&str] = &[
-    // The parser rejects a signature BIT STRING with unused bits, so the
-    // case can't be validated at all (see KNOWN_PARSE_FAILURES).
-    "4.1.2 [-]",
-    "4.1.6 [-]",
-    "4.4.4 [-]",
     // The CRL's signing key belongs to the self-issued sibling of a CA in the
     // path (same subject, different key); the CRL signer search misses it.
     "4.6.17 [-]",
     "4.9.6 [-]",
     "4.12.7 [-]",
     "4.12.9 [-]",
-    // Reported Invalid ("Uses Policy mappings") where PKITS says valid.
+    // PKITS expects Unsupported (policy mapping). The verdict is Invalid
+    // because of a separate failure of the same kind as 4.6.17 above: the
+    // subCA's CRL is signed by its issuer's other key (self-issued key
+    // rollover), which the CRL signer search misses. The report's first
+    // non-pass line is the Unsupported "Uses Policy mappings" check.
     "4.11.7 [-]",
 ];
 
@@ -181,11 +180,7 @@ fn pkits_all_cases() {
 /// Files the parser rejects although they are well-formed PKITS data. Same
 /// contract as `KNOWN_MISMATCHES`: the test asserts this is exactly the set of
 /// parse failures.
-const KNOWN_PARSE_FAILURES: &[&str] = &[
-    "certs/BadSignedCACert.crt",
-    "certs/InvalidDSASignatureTest6EE.crt",
-    "crls/BadCRLSignatureCACRL.crl",
-];
+const KNOWN_PARSE_FAILURES: &[&str] = &[];
 
 #[test]
 fn pkits_all_files_parse() {
