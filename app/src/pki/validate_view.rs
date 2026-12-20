@@ -518,9 +518,11 @@ fn prepare(app: &mut RustyApp, with_fetched: bool) -> Prep {
         .filter(|(i, _)| *i != target.leaf)
         .map(|(_, c)| c)
         .collect();
-    let open_docs: Vec<Arc<Certificate>> = cert_list::collect(app)
+    let open_docs: Vec<Arc<Certificate>> = cert_list::collect_open_documents(app)
         .into_iter()
-        .filter(|l| Some(l.tab_uid) != target.tab_uid)
+        .filter(|l| {
+            matches!(l.origin, cert_list::CertOrigin::Tab { uid, .. } if Some(uid) != target.tab_uid)
+        })
         .map(|l| l.cert)
         .collect();
     let mut pools = vec![
@@ -1011,14 +1013,20 @@ fn target_buttons(ui: &mut Ui, app: &mut RustyApp, open_label: &str, actions: &m
         actions.push(Action::OpenFile);
     }
     ui.menu_button("Choose from open documents", |ui| {
-        let listed = cert_list::cached_listed(app);
+        let listed = cert_list::cached_open_documents(app);
         if listed.is_empty() {
             ui.label("No certificates are open.");
         }
         for l in listed.iter() {
-            let label = format!("{} — {}", l.cert.display_name(), shown(&l.tab_name));
+            let cert_list::CertOrigin::Tab {
+                uid, name, item, ..
+            } = &l.origin
+            else {
+                continue;
+            };
+            let label = format!("{} — {}", l.cert.display_name(), shown(name));
             if ui.button(label).clicked() {
-                actions.push(Action::FromTab(l.tab_uid, l.item));
+                actions.push(Action::FromTab(*uid, *item));
                 ui.close();
             }
         }

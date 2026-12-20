@@ -8,6 +8,7 @@ use crate::app::RustyApp;
 use pki_core::fetch::Fetcher;
 use pki_core::source::{Extracted, PkiObject, extract};
 use pki_core::trust::RootsProvider;
+use pki_core::workspace::ItemId;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -218,14 +219,8 @@ pub fn handle_action(app: &mut RustyApp, tab_uid: u64, action: detail::DetailAct
             detail::open_in_workbench(app, tab_uid, offset);
         }
         detail::DetailAction::Validate { item } => {
-            // When nothing could be set, the previous target must not be validated in its place.
-            match validate_view::set_target_from_tab(app, tab_uid, item) {
-                Ok(()) => {
-                    app.screen = crate::app::Screen::Validate;
-                    validate_view::run(app);
-                }
-                Err(e) => app.toast(e),
-            }
+            let set = validate_view::set_target_from_tab(app, tab_uid, item);
+            validate_target(app, set);
         }
         detail::DetailAction::ImportIntoWorkspace => {
             let tab = app.tabs.iter().find(|t| t.uid == tab_uid);
@@ -234,6 +229,43 @@ pub fn handle_action(app: &mut RustyApp, tab_uid: u64, action: detail::DetailAct
             {
                 crate::workspace::transfer::import_bytes(app, name, bytes);
             }
+        }
+        detail::DetailAction::Workspace { id, action } => {
+            cert_list::workspace_action(app, id, action);
+        }
+    }
+}
+
+/// Validate the target just set; when nothing could be set, the previous target must not be validated in
+/// its place.
+fn validate_target(app: &mut RustyApp, set: Result<(), String>) {
+    match set {
+        Ok(()) => {
+            app.screen = crate::app::Screen::Validate;
+            validate_view::run(app);
+        }
+        Err(e) => app.toast(e),
+    }
+}
+
+/// Carry out a click in the detail of the workspace certificate `id` on the Certificates screen.
+pub fn handle_workspace_action(app: &mut RustyApp, id: ItemId, action: detail::DetailAction) {
+    match action {
+        detail::DetailAction::OpenInWorkbench { .. } => cert_list::open_in_workbench_ws(app, id),
+        detail::DetailAction::Validate { .. } => {
+            let found = app
+                .ws
+                .open
+                .as_ref()
+                .and_then(|ws| Some((ws.display_name(&id), ws.cert(&id)?.cert.der.clone())));
+            if let Some((name, der)) = found {
+                let set = validate_view::set_target_from_bytes(app, name, &der);
+                validate_target(app, set);
+            }
+        }
+        detail::DetailAction::ImportIntoWorkspace => {}
+        detail::DetailAction::Workspace { id, action } => {
+            cert_list::workspace_action(app, id, action);
         }
     }
 }

@@ -13,10 +13,12 @@ use pki_core::alg::signature_algorithm_name;
 use pki_core::cert::{Certificate, Extension, colon_hex};
 use pki_core::crl::Crl;
 use pki_core::csr::Csr;
+use pki_core::escape_text;
 use pki_core::ext::{self, ExtDisplay};
 use pki_core::oids;
 use pki_core::sig::SigOutcome;
 use pki_core::source::{Item, PkiObject};
+use pki_core::workspace::ItemId;
 
 const LABEL_WIDTH: f32 = 92.0;
 const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S UTC";
@@ -32,6 +34,47 @@ pub enum DetailAction {
     },
     /// Import the tab's PKCS#12 file into the open workspace.
     ImportIntoWorkspace,
+    /// Something done to a workspace certificate from its detail (Task 13).
+    Workspace {
+        id: ItemId,
+        action: WorkspaceAction,
+    },
+}
+
+/// What the detail of a workspace certificate asks for besides M2's actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceAction {
+    /// Save this name (as typed).
+    Rename(String),
+    /// Save this comment (as typed).
+    Comment(String),
+    /// Trust the CA for validation, or stop.
+    Trust(bool),
+    Export,
+    Renew,
+    Revoke,
+    Unrevoke,
+    Delete,
+}
+
+/// What the detail shows of a workspace certificate besides the certificate, read out of the workspace by
+/// the Certificates screen. Names are raw (escaped when shown); `revoked` is ready to show.
+#[derive(Debug, Clone)]
+pub struct WorkspaceCert {
+    pub id: ItemId,
+    pub name: String,
+    pub comment: String,
+    /// The name of the workspace key of the certificate.
+    pub key: Option<String>,
+    /// The name of the workspace CA that issued it.
+    pub issuer: Option<String>,
+    pub is_ca: bool,
+    pub trusted: bool,
+    /// "Revoked on 2026-06-01 (Key compromise)".
+    pub revoked: Option<String>,
+    pub can_renew: bool,
+    /// Its issuer is in the workspace, so it can be revoked or unrevoked.
+    pub can_revoke: bool,
 }
 
 /// What a detail view needs besides the item: the time, the OID names and the workspace context. Later
@@ -46,6 +89,8 @@ pub struct DetailCtx<'a> {
     pub workspace_item: Option<pki_core::workspace::ItemId>,
     /// A workspace key can re-sign the item (Task 15).
     pub can_resign: bool,
+    /// The workspace extras of the certificate shown (Task 13).
+    pub workspace_cert: Option<&'a WorkspaceCert>,
 }
 
 impl<'a> DetailCtx<'a> {
@@ -57,6 +102,7 @@ impl<'a> DetailCtx<'a> {
             workspace: None,
             workspace_item: None,
             can_resign: false,
+            workspace_cert: None,
         }
     }
 }
@@ -426,7 +472,7 @@ pub fn show_item(ui: &mut Ui, item: &Item, index: usize, ctx: &DetailCtx) -> Vec
         .auto_shrink([false, false])
         .show(ui, |ui| match &item.object {
             PkiObject::Certificate(cert) => {
-                actions = show_certificate(ui, cert, item.offset, index, now, oids);
+                actions = show_certificate(ui, cert, item.offset, index, ctx);
             }
             PkiObject::Csr(csr) => actions = show_csr(ui, csr, &name, item.offset, index, oids),
             PkiObject::Crl(crl) => {
@@ -441,18 +487,28 @@ fn show_certificate(
     cert: &Certificate,
     offset: usize,
     index: usize,
-    now: DateTime<Utc>,
-    oids: &OidRegistry,
+    ctx: &DetailCtx,
 ) -> Vec<DetailAction> {
+    let (now, oids) = (ctx.now, ctx.oids);
+    let extras = ctx.workspace_cert;
+    let title = extras.map_or_else(|| cert.display_name(), |w| escape_text(&w.name));
     header(
         ui,
         cert.role().icon(),
-        &cert.display_name(),
+        &title,
         Some(status_line(cert, now)),
         Some(format!("Issued by {}", cert.issuer.display())),
     );
+    let mut actions = Vec::new();
+    if let Some(w) = extras {
+        ui.add_space(8.0);
+        workspace_card(ui, w, &mut actions);
+    }
     ui.add_space(8.0);
-    let actions = action_buttons(ui, offset, Some(index));
+    actions.extend(action_buttons(ui, offset, Some(index)));
+    if let Some(w) = extras {
+        workspace_buttons(ui, w, &mut actions);
+    }
     ui.add_space(8.0);
     card(ui, |ui| {
         text_row(ui, "Subject", &cert.subject.display());
@@ -480,6 +536,106 @@ fn show_certificate(
     });
     extensions_section(ui, "Extensions", &cert.extensions, (index, "cert"), oids);
     actions
+}
+
+/// The name and comment, the key, the issuing CA, trust and revocation of a workspace certificate.
+fn workspace_card(ui: &mut Ui, w: &WorkspaceCert, actions: &mut Vec<DetailAction>) {
+    let id = w.id;
+    let mut push = |action| actions.push(DetailAction::Workspace { id, action });
+    card(ui, |ui| {
+        row(ui, "Name", |ui| {
+            // The name is data: shown escaped, and saved as it was shown and edited.
+            if let Some(name) = saved_field(ui, ("ws-cert-name", id), "Name", &escape_text(&w.name))
+            {
+                push(WorkspaceAction::Rename(name));
+            }
+        });
+        row(ui, "Comment", |ui| {
+            if let Some(comment) = saved_field(ui, ("ws-cert-comment", id), "Comment", &w.comment) {
+                push(WorkspaceAction::Comment(comment));
+            }
+        });
+        ui.add_space(4.0);
+        match &w.key {
+            Some(key) => ui.label(format!("Key: {}", escape_text(key))),
+            None => ui.label(weak(ui, "Key: not in this workspace")),
+        };
+        if let Some(issuer) = &w.issuer {
+            ui.label(format!("Issued by {}", escape_text(issuer)));
+        }
+        if w.is_ca {
+            let mut trusted = w.trusted;
+            if ui
+                .checkbox(&mut trusted, "Trust this CA for validation")
+                .changed()
+            {
+                push(WorkspaceAction::Trust(trusted));
+            }
+        }
+        if let Some(revoked) = &w.revoked {
+            ui.label(RichText::new(revoked).color(Palette::PATINA.crimson));
+        }
+    });
+}
+
+/// A one-line field showing `current`; what was typed is returned once, when the field loses the focus
+/// with a different text (Enter or a click elsewhere).
+fn saved_field(ui: &mut Ui, salt: (&str, ItemId), label: &str, current: &str) -> Option<String> {
+    let key = egui::Id::NULL.with(salt);
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(key))
+        .unwrap_or_else(|| current.to_owned());
+    let field = ui
+        .add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY))
+        .accessible_name(label);
+    if field.has_focus() {
+        ui.data_mut(|d| d.insert_temp(key, text));
+        return None;
+    }
+    ui.data_mut(|d| d.remove::<String>(key));
+    (field.lost_focus() && text != current).then_some(text)
+}
+
+/// Export, Renew, Revoke or Unrevoke, and Delete, under M2's buttons.
+fn workspace_buttons(ui: &mut Ui, w: &WorkspaceCert, actions: &mut Vec<DetailAction>) {
+    let id = w.id;
+    let mut chosen = None;
+    let size = vec2(ui.available_width(), 30.0);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        let crimson = Palette::PATINA.crimson;
+        let delete = Button::image_and_text(
+            icon(icons::ui_colored("delete", crimson), 16.0),
+            RichText::new("Delete…").color(crimson),
+        )
+        .fill(Color32::TRANSPARENT)
+        .stroke(egui::Stroke::new(1.0, crimson));
+        if ui.add(delete).clicked() {
+            chosen = Some(WorkspaceAction::Delete);
+        }
+        let (label, action) = if w.revoked.is_some() {
+            ("Unrevoke", WorkspaceAction::Unrevoke)
+        } else {
+            ("Revoke…", WorkspaceAction::Revoke)
+        };
+        let revoke = ui.add_enabled(w.can_revoke, icon_button(ui, "revoke", label));
+        if revoke.clicked() {
+            chosen = Some(action);
+        }
+        revoke.on_disabled_hover_text("The CA that issued this certificate isn't in this workspace.");
+        let renew = ui.add_enabled(w.can_renew, icon_button(ui, "renew", "Renew…"));
+        if renew.clicked() {
+            chosen = Some(WorkspaceAction::Renew);
+        }
+        renew.on_disabled_hover_text(
+            "To renew it, its issuer and the issuer's key (or, when it is self-signed, its own key) must be in this workspace.",
+        );
+        if ui.add(icon_button(ui, "export", "Export…")).clicked() {
+            chosen = Some(WorkspaceAction::Export);
+        }
+    });
+    if let Some(action) = chosen {
+        actions.push(DetailAction::Workspace { id, action });
+    }
 }
 
 fn show_csr(
