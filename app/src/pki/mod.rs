@@ -1,11 +1,12 @@
 //! Certificates in the app: what each open tab holds, background jobs and the status-bar text.
 
 pub mod cert_list;
+pub mod detail;
 pub mod validate_view;
 
 use crate::app::RustyApp;
 use pki_core::fetch::Fetcher;
-use pki_core::source::{Extracted, extract};
+use pki_core::source::{Extracted, PkiObject, extract};
 use pki_core::trust::RootsProvider;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,6 +106,73 @@ impl<T> Job<T> {
             self.receiver = None;
         }
         got
+    }
+}
+
+/// The Certificate view of a workbench tab: a list of the items when there are several, and the selected one.
+pub fn show_document(
+    ui: &mut egui::Ui,
+    tab: &mut crate::workbench::DocTab,
+    extracted: &Extracted,
+    now: chrono::DateTime<chrono::Utc>,
+    oids: &asn1_core::oid::OidRegistry,
+) -> Vec<detail::DetailAction> {
+    if extracted.items.is_empty() {
+        detail::show_pkcs12(ui);
+        return Vec::new();
+    }
+    let selected = tab.pki_selected.min(extracted.items.len() - 1);
+    tab.pki_selected = selected;
+    if extracted.items.len() > 1 {
+        egui::Panel::left("pki_items")
+            .exact_size(260.0)
+            .resizable(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (i, item) in extracted.items.iter().enumerate() {
+                        let entity = match &item.object {
+                            PkiObject::Certificate(c) => c.role().icon(),
+                            PkiObject::Crl(_) => "crl",
+                            PkiObject::Csr(_) => "csr",
+                        };
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Image::new(crate::icons::entity(ui.ctx(), entity))
+                                    .fit_to_exact_size(egui::vec2(18.0, 18.0)),
+                            );
+                            let name = item.object.display_name();
+                            if ui.selectable_label(i == selected, name).clicked() {
+                                tab.pki_selected = i;
+                            }
+                            ui.label(
+                                egui::RichText::new(item.object.kind_label())
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    }
+                });
+            });
+    }
+    let mut actions = Vec::new();
+    egui::CentralPanel::default().show(ui, |ui| {
+        let item = &extracted.items[tab.pki_selected.min(extracted.items.len() - 1)];
+        actions = detail::show_item(ui, item, tab.pki_selected, now, oids);
+    });
+    actions
+}
+
+/// Carry out a click in a detail view of the tab with `tab_uid`.
+pub fn handle_action(app: &mut RustyApp, tab_uid: u64, action: detail::DetailAction) {
+    match action {
+        detail::DetailAction::OpenInWorkbench { offset } => {
+            detail::open_in_workbench(app, tab_uid, offset);
+        }
+        detail::DetailAction::Validate { item } => {
+            validate_view::set_target_from_tab(app, tab_uid, item);
+            app.screen = crate::app::Screen::Validate;
+            validate_view::run(app);
+        }
     }
 }
 

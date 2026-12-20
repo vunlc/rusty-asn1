@@ -117,3 +117,123 @@ fn threaded_job_delivers() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
+
+// ---- Task 15: detail views and the workbench "Certificate" view ----
+
+use rusty_asn1::workbench::TabView;
+
+fn t(date: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+}
+
+fn sample(name: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/samples")
+            .join(name),
+    )
+    .unwrap()
+}
+
+#[test]
+fn certificate_view_in_workbench() {
+    let mut h = harness();
+    h.state_mut().clock = Some(t("2026-06-01"));
+    h.state_mut()
+        .open_bytes("leaf.pem".into(), fixture("leaf.pem"), None);
+    h.run();
+    h.run();
+    if h.ctx.global_style().visuals.dark_mode {
+        h.get_by_label("Light mode").click();
+        h.run();
+    }
+    click_segment(&mut h, "Certificate");
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+    for label in [
+        "api.example.test",
+        "EC P-256",
+        "ecdsa-with-SHA384",
+        "4F:1C:93:0A:7E:22:D1:08",
+        "Key usage",
+        "critical",
+        "Not a CA",
+        "Open in ASN.1 workbench",
+    ] {
+        assert!(
+            h.query_all_by_label(label).next().is_some(),
+            "missing {label}"
+        );
+    }
+    h.snapshot("cert_detail");
+}
+
+#[test]
+fn open_in_workbench_selects_the_certificate() {
+    let mut h = harness();
+    h.state_mut().clock = Some(t("2026-06-01"));
+    h.state_mut()
+        .open_bytes("chain.p7b".into(), fixture("chain.p7b"), None);
+    h.run();
+    click_segment(&mut h, "Certificates");
+    h.run();
+    h.query_all_by_label("Rusty Test Issuing CA")
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+    h.get_by_label("Open in ASN.1 workbench").click();
+    h.run();
+    let ex = rusty_asn1::pki::extracted(h.state_mut(), 0).unwrap();
+    let offset = ex
+        .items
+        .iter()
+        .find(|i| i.object.display_name() == "Rusty Test Issuing CA")
+        .unwrap()
+        .offset;
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.view, TabView::Tree);
+    assert_eq!(h.state().screen, Screen::Workbench);
+    let id = tab.selected_id().unwrap();
+    assert_eq!(tab.doc.as_ref().unwrap().tree().node(id).start, offset);
+}
+
+#[test]
+fn crl_view_lists_entries() {
+    let mut h = harness();
+    h.state_mut().clock = Some(t("2026-06-01"));
+    h.state_mut()
+        .open_bytes("int.crl".into(), fixture("int.crl"), None);
+    h.run();
+    click_segment(&mut h, "CRL");
+    h.get_by_label("1 revoked certificate");
+    h.get_by_label("key compromise");
+}
+
+#[test]
+fn pkcs12_view_explains() {
+    let mut h = harness();
+    h.state_mut()
+        .open_bytes("PKCS12.pfx".into(), sample("PKCS12.pfx"), None);
+    h.run();
+    click_segment(&mut h, "Certificates");
+    h.run();
+    assert!(
+        h.query_all_by_label_contains("password-protected")
+            .next()
+            .is_some()
+    );
+}
+
+/// The document view's segment button, not the sidebar item of the same name (the sidebar comes first).
+fn click_segment(h: &mut egui_kittest::Harness<'static, RustyApp>, label: &str) {
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, label)
+        .last()
+        .unwrap()
+        .click();
+    h.run();
+}

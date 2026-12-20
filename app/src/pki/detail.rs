@@ -1,0 +1,711 @@
+//! Detail views for certificates, requests and CRLs, shared by the workbench "Certificate" view and the
+//! Certificates screen. Every piece of text that comes from a certificate is already escaped by pki-core.
+
+use crate::app::{RustyApp, Screen};
+use crate::theme::Palette;
+use crate::workbench::TabView;
+use crate::{fonts, icons};
+use asn1_core::hash::{HashAlg, digest_hex};
+use asn1_core::oid::OidRegistry;
+use chrono::{DateTime, Utc};
+use egui::{Align, Button, Color32, FontId, Image, Label, Layout, RichText, Sense, Ui, vec2};
+use pki_core::alg::signature_algorithm_name;
+use pki_core::cert::{Certificate, Extension, colon_hex};
+use pki_core::crl::Crl;
+use pki_core::csr::Csr;
+use pki_core::ext::{self, ExtDisplay};
+use pki_core::oids;
+use pki_core::sig::SigOutcome;
+use pki_core::source::{Item, PkiObject};
+
+const LABEL_WIDTH: f32 = 92.0;
+const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S UTC";
+
+/// What a click in a detail view asks the app to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailAction {
+    OpenInWorkbench { offset: usize },
+    Validate { item: usize },
+}
+
+/// The status icon and sentence under a certificate's name.
+pub fn status_line(cert: &Certificate, now: DateTime<Utc>) -> (&'static str, String) {
+    if now < cert.not_before {
+        return (
+            "not-yet-valid",
+            format!("Not valid until {}", cert.not_before.format("%Y-%m-%d")),
+        );
+    }
+    if now > cert.not_after {
+        let days = (now - cert.not_after).num_days();
+        let text = match days {
+            0 => "Expired today".to_string(),
+            1 => "Expired 1 day ago".to_string(),
+            n => format!("Expired {n} days ago"),
+        };
+        return ("expired", text);
+    }
+    let days = (cert.not_after - now).num_days();
+    let text = if days == 1 {
+        "Valid for 1 more day".to_string()
+    } else {
+        format!("Valid for {days} more days")
+    };
+    ("valid", text)
+}
+
+/// How far through its validity period the certificate is at `now`, from 0 to 1.
+pub fn validity_fraction(cert: &Certificate, now: DateTime<Utc>) -> f32 {
+    let total = (cert.not_after - cert.not_before).num_seconds();
+    if total <= 0 {
+        return 1.0;
+    }
+    let done = (now - cert.not_before).num_seconds();
+    (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+}
+
+/// The colour of a status icon's sentence.
+pub fn status_color(icon: &str) -> Color32 {
+    let p = Palette::PATINA;
+    match icon {
+        "valid" => p.verdigris,
+        "expired" | "not-yet-valid" | "warning" => p.brass,
+        "invalid" | "revoked" => p.crimson,
+        _ => p.slate,
+    }
+}
+
+fn semibold(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text.into()).font(FontId::new(size, fonts::semibold()))
+}
+
+fn mono(text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).font(FontId::monospace(13.0))
+}
+
+fn icon<'a>(source: egui::ImageSource<'a>, size: f32) -> Image<'a> {
+    Image::new(source).fit_to_exact_size(vec2(size, size))
+}
+
+fn weak(ui: &Ui, text: &str) -> RichText {
+    RichText::new(text).color(ui.visuals().weak_text_color())
+}
+
+/// A primary (rust) button with a white icon.
+pub fn primary_button<'a>(icon_name: &str, label: &'a str) -> Button<'a> {
+    let white = Color32::WHITE;
+    Button::new((
+        icon(icons::ui_colored(icon_name, white), 16.0),
+        RichText::new(label).color(white),
+    ))
+    .fill(Palette::PATINA.rust)
+}
+
+/// A plain button with a UI icon.
+pub fn icon_button<'a>(ui: &Ui, icon_name: &str, label: &'a str) -> Button<'a> {
+    Button::new((icon(icons::ui(ui.ctx(), icon_name), 16.0), label))
+}
+
+fn header(ui: &mut Ui, entity: &str, title: &str, status: (&str, String), extra: Option<String>) {
+    ui.horizontal(|ui| {
+        ui.add(icon(icons::entity(ui.ctx(), entity), 48.0));
+        ui.vertical(|ui| {
+            let color = ui.visuals().strong_text_color();
+            ui.add(Label::new(semibold(title, 22.0).color(color)).truncate());
+            ui.horizontal(|ui| {
+                let (name, text) = status;
+                ui.add(icon(icons::status(name), 16.0));
+                ui.label(RichText::new(text).color(status_color(name)));
+                if let Some(extra) = extra {
+                    ui.add_space(12.0);
+                    ui.label(weak(ui, &extra));
+                }
+            });
+        });
+    });
+}
+
+/// A label column of fixed width, then whatever `content` adds.
+fn row(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(LABEL_WIDTH, 20.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_size(vec2(LABEL_WIDTH, 20.0));
+                ui.label(weak(ui, label));
+            },
+        );
+        content(ui);
+    });
+}
+
+fn text_row(ui: &mut Ui, label: &str, text: &str) {
+    row(ui, label, |ui| {
+        ui.add(Label::new(text).wrap());
+    });
+}
+
+fn mono_row(ui: &mut Ui, label: &str, text: &str) {
+    row(ui, label, |ui| {
+        ui.add(Label::new(mono(text)).wrap());
+    });
+}
+
+/// A label, a truncated monospace value and a copy button.
+fn copy_row(ui: &mut Ui, label: &str, value: &str, copy_label: &str) {
+    let text_width =
+        (ui.available_width() - LABEL_WIDTH - 2.0 * ui.spacing().item_spacing.x - 22.0).max(40.0);
+    row(ui, label, |ui| {
+        ui.allocate_ui_with_layout(
+            vec2(text_width, 20.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(text_width);
+                ui.add(Label::new(mono(value)).truncate());
+            },
+        );
+        let image = icon(icons::ui(ui.ctx(), "copy"), 14.0).alt_text(copy_label.to_string());
+        if ui
+            .add(Button::image(image).frame(false))
+            .on_hover_text(copy_label)
+            .clicked()
+        {
+            ui.ctx().copy_text(value.to_string());
+        }
+    });
+}
+
+fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::group(ui.style())
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn colon_from_hex(hex: &str) -> String {
+    hex.to_uppercase()
+        .as_bytes()
+        .chunks(2)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn validity_bar(ui: &mut Ui, cert: &Certificate, now: DateTime<Utc>) {
+    let width = (ui.available_width() - LABEL_WIDTH - ui.spacing().item_spacing.x - 4.0).max(60.0);
+    row(ui, "Validity", |ui| {
+        ui.vertical(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+            let bar = egui::Rect::from_center_size(rect.center(), vec2(rect.width(), 6.0));
+            let p = Palette::PATINA;
+            let painter = ui.painter();
+            painter.rect_filled(
+                bar,
+                3.0,
+                ui.visuals().weak_text_color().gamma_multiply(0.25),
+            );
+            let fraction = validity_fraction(cert, now);
+            let mut fill = bar;
+            fill.set_right(bar.left() + bar.width() * fraction);
+            painter.rect_filled(fill, 3.0, p.brass);
+            // The tick is where `now` falls, held at the bar's ends.
+            let tick_x = bar.left() + bar.width() * fraction;
+            painter.line_segment(
+                [
+                    egui::pos2(tick_x, rect.top()),
+                    egui::pos2(tick_x, rect.bottom()),
+                ],
+                egui::Stroke::new(2.0, p.crimson),
+            );
+            ui.horizontal(|ui| {
+                ui.set_width(width);
+                ui.label(mono(cert.not_before.format("%Y-%m-%d").to_string()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(mono(cert.not_after.format("%Y-%m-%d").to_string()));
+                });
+            });
+            let (line, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+            let label = "Today";
+            let font = FontId::new(13.0, fonts::semibold());
+            let galley = ui.painter().layout_no_wrap(label.into(), font, p.crimson);
+            let x = (tick_x - galley.size().x / 2.0).clamp(
+                line.left(),
+                (line.right() - galley.size().x).max(line.left()),
+            );
+            ui.painter()
+                .galley(egui::pos2(x, line.top()), galley, p.crimson);
+            ui.add_space(0.0);
+        });
+    });
+}
+
+fn extension_name(display: &ExtDisplay, oids: &OidRegistry) -> String {
+    match display.name {
+        Some(name) => name.to_string(),
+        None => oids
+            .name(&display.oid)
+            .map_or_else(|| display.oid.clone(), str::to_string),
+    }
+}
+
+/// One collapsible row per extension.
+fn extension_rows(ui: &mut Ui, extensions: &[Extension], key: (usize, &str), oids: &OidRegistry) {
+    let p = Palette::PATINA;
+    for (i, extension) in extensions.iter().enumerate() {
+        let display = ext::describe(extension);
+        let id = ui.make_persistent_id(("pki-ext", key.0, key.1, i));
+        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let mut toggle = false;
+        ui.horizontal(|ui| {
+            let chevron = if open {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            };
+            let image = icon(icons::ui(ui.ctx(), chevron), 14.0).alt_text(if open {
+                "Collapse"
+            } else {
+                "Expand"
+            });
+            toggle |= ui.add(Button::image(image).frame(false)).clicked();
+            ui.allocate_ui_with_layout(
+                vec2(200.0, 22.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let name = Label::new(semibold(extension_name(&display, oids), 14.0))
+                        .truncate()
+                        .sense(Sense::click());
+                    toggle |= ui.add(name).clicked();
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(72.0, 22.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    if display.critical {
+                        egui::Frame::new()
+                            .fill(p.crimson.gamma_multiply(0.12))
+                            .corner_radius(9.0)
+                            .inner_margin(vec2(8.0, 1.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("critical").color(p.crimson).small());
+                            });
+                    }
+                },
+            );
+            ui.add(Label::new(display.summary.clone()).truncate());
+        });
+        if toggle {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(id, open));
+        }
+        if open {
+            ui.indent(id, |ui| {
+                if let Some(error) = &display.error {
+                    ui.label(RichText::new(error).color(p.crimson));
+                }
+                egui::Grid::new(id.with("grid")).show(ui, |ui| {
+                    for (name, value) in &display.details {
+                        ui.label(weak(ui, name));
+                        ui.add(Label::new(value.clone()).wrap());
+                        ui.end_row();
+                    }
+                });
+                ui.label(weak(ui, &format!("OID {}", display.oid)));
+            });
+        }
+        ui.separator();
+    }
+}
+
+fn extensions_section(
+    ui: &mut Ui,
+    title: &str,
+    extensions: &[Extension],
+    key: (usize, &str),
+    oids: &OidRegistry,
+) {
+    if extensions.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    ui.label(semibold(title, 16.0));
+    ui.add_space(4.0);
+    extension_rows(ui, extensions, key, oids);
+}
+
+fn action_buttons(ui: &mut Ui, offset: usize, validate: Option<usize>) -> Vec<DetailAction> {
+    let mut actions = Vec::new();
+    let size = vec2(ui.available_width(), 30.0);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        if ui
+            .add(icon_button(ui, "nav-workbench", "Open in ASN.1 workbench"))
+            .clicked()
+        {
+            actions.push(DetailAction::OpenInWorkbench { offset });
+        }
+        if let Some(item) = validate
+            && ui.add(primary_button("nav-validate", "Validate")).clicked()
+        {
+            actions.push(DetailAction::Validate { item });
+        }
+    });
+    actions
+}
+
+/// Show one certificate, request or CRL. `index` is the item's position in its extraction.
+pub fn show_item(
+    ui: &mut Ui,
+    item: &Item,
+    index: usize,
+    now: DateTime<Utc>,
+    oids: &OidRegistry,
+) -> Vec<DetailAction> {
+    let mut actions = Vec::new();
+    egui::ScrollArea::vertical()
+        .id_salt(("pki-detail", index))
+        .auto_shrink([false, false])
+        .show(ui, |ui| match &item.object {
+            PkiObject::Certificate(cert) => {
+                actions = show_certificate(ui, cert, item.offset, index, now, oids);
+            }
+            PkiObject::Csr(csr) => actions = show_csr(ui, csr, item.offset, index, oids),
+            PkiObject::Crl(crl) => actions = show_crl(ui, crl, item.offset, index, now, oids),
+        });
+    actions
+}
+
+fn show_certificate(
+    ui: &mut Ui,
+    cert: &Certificate,
+    offset: usize,
+    index: usize,
+    now: DateTime<Utc>,
+    oids: &OidRegistry,
+) -> Vec<DetailAction> {
+    header(
+        ui,
+        cert.role().icon(),
+        &cert.display_name(),
+        status_line(cert, now),
+        Some(format!("Issued by {}", cert.issuer.display())),
+    );
+    ui.add_space(8.0);
+    let actions = action_buttons(ui, offset, Some(index));
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        text_row(ui, "Subject", &cert.subject.display());
+        text_row(ui, "Issuer", &cert.issuer.display());
+        row(ui, "Key", |ui| {
+            ui.label(cert.spki.describe());
+            ui.add_space(24.0);
+            ui.label(weak(ui, "Signature"));
+            ui.label(signature_algorithm_name(&cert.signature_alg));
+        });
+        mono_row(ui, "Serial", &cert.serial_hex());
+        validity_bar(ui, cert, now);
+        copy_row(
+            ui,
+            "SHA-256",
+            &colon_hex(&cert.fingerprint_sha256()),
+            "Copy SHA-256",
+        );
+        copy_row(
+            ui,
+            "SHA-1",
+            &colon_hex(&cert.fingerprint_sha1()),
+            "Copy SHA-1",
+        );
+    });
+    extensions_section(ui, "Extensions", &cert.extensions, (index, "cert"), oids);
+    actions
+}
+
+fn show_csr(
+    ui: &mut Ui,
+    csr: &Csr,
+    offset: usize,
+    index: usize,
+    oids: &OidRegistry,
+) -> Vec<DetailAction> {
+    let status = match csr.verify_self_signature() {
+        SigOutcome::Valid => ("valid", "Signature valid".to_string()),
+        SigOutcome::Invalid => ("invalid", "Signature doesn't verify".to_string()),
+        SigOutcome::Unsupported(why) => ("unsupported", why),
+    };
+    header(
+        ui,
+        "csr",
+        &PkiObject::Csr(std::sync::Arc::new(csr.clone())).display_name(),
+        status,
+        None,
+    );
+    ui.add_space(8.0);
+    let actions = action_buttons(ui, offset, None);
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        text_row(ui, "Subject", &csr.subject.display());
+        text_row(ui, "Key", &csr.spki.describe());
+        text_row(
+            ui,
+            "Signature",
+            &signature_algorithm_name(&csr.signature_alg),
+        );
+        copy_row(
+            ui,
+            "SHA-256",
+            &colon_from_hex(&digest_hex(HashAlg::Sha256, &csr.der)),
+            "Copy SHA-256",
+        );
+    });
+    match csr.requested_extensions() {
+        Ok(requested) => {
+            extensions_section(ui, "Requested extensions", &requested, (index, "csr"), oids);
+        }
+        Err(e) => {
+            ui.add_space(8.0);
+            ui.label(RichText::new(e.to_string()).color(Palette::PATINA.crimson));
+        }
+    }
+    let others: Vec<_> = csr
+        .attributes
+        .iter()
+        .filter(|a| a.oid != oids::AT_EXTENSION_REQUEST)
+        .collect();
+    if !others.is_empty() {
+        ui.add_space(8.0);
+        ui.label(semibold("Attributes", 16.0));
+        ui.add_space(4.0);
+        for attribute in others {
+            let dotted = attribute.oid.to_string();
+            let name = oids_name(oids, &dotted);
+            let value = if attribute.oid == oids::AT_CHALLENGE_PASSWORD {
+                "(hidden)".to_string()
+            } else {
+                attribute
+                    .values
+                    .iter()
+                    .map(|v| attribute_text(v))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            text_row(ui, &name, &value);
+        }
+    }
+    actions
+}
+
+fn oids_name(oids: &OidRegistry, dotted: &str) -> String {
+    oids.name(dotted)
+        .map_or_else(|| dotted.to_string(), str::to_string)
+}
+
+/// A request attribute value for display: plain strings with anything unusual escaped, other types by size.
+fn attribute_text(tlv: &[u8]) -> String {
+    let (Some(&tag), Some(_)) = (tlv.first(), tlv.get(1)) else {
+        return "(empty)".to_string();
+    };
+    let mut reader = pki_core::der_util::DerReader::new(tlv);
+    let Ok(value) = reader.read() else {
+        return format!("({} bytes)", tlv.len());
+    };
+    let text = match tag {
+        0x0c => String::from_utf8(value.value.to_vec()).ok(),
+        0x13 | 0x16 | 0x14 => Some(value.value.iter().map(|&b| char::from(b)).collect()),
+        _ => None,
+    };
+    match text {
+        Some(text) => text
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == ' ' || c.is_ascii_punctuation() {
+                    c.to_string()
+                } else {
+                    format!("\\u{{{:04X}}}", u32::from(c))
+                }
+            })
+            .collect(),
+        None => format!("({} bytes)", value.value.len()),
+    }
+}
+
+fn show_crl(
+    ui: &mut Ui,
+    crl: &Crl,
+    offset: usize,
+    index: usize,
+    now: DateTime<Utc>,
+    oids: &OidRegistry,
+) -> Vec<DetailAction> {
+    let status = match crl.next_update {
+        Some(next) if next >= now => (
+            "valid",
+            match (next - now).num_days() {
+                1 => "Next update in 1 day".to_string(),
+                n => format!("Next update in {n} days"),
+            },
+        ),
+        Some(next) => (
+            "expired",
+            format!("Out of date since {}", next.format("%Y-%m-%d")),
+        ),
+        None => ("info", "No next update".to_string()),
+    };
+    let issuer = PkiObject::Crl(std::sync::Arc::new(crl.clone())).display_name();
+    header(ui, "crl", &format!("CRL from {issuer}"), status, None);
+    ui.add_space(8.0);
+    let actions = action_buttons(ui, offset, None);
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        text_row(ui, "Issuer", &crl.issuer.display());
+        text_row(
+            ui,
+            "This update",
+            &crl.this_update.format(TIME_FORMAT).to_string(),
+        );
+        text_row(
+            ui,
+            "Next update",
+            &crl.next_update
+                .map_or_else(|| "None".to_string(), |t| t.format(TIME_FORMAT).to_string()),
+        );
+        if let Some(number) = crl.crl_number() {
+            text_row(ui, "CRL number", &number);
+        }
+        text_row(
+            ui,
+            "Signature",
+            &signature_algorithm_name(&crl.signature_alg),
+        );
+        text_row(
+            ui,
+            "Entries",
+            &match crl.entries.len() {
+                1 => "1 revoked certificate".to_string(),
+                n => format!("{n} revoked certificates"),
+            },
+        );
+    });
+    extensions_section(ui, "Extensions", &crl.extensions, (index, "crl"), oids);
+    if !crl.entries.is_empty() {
+        ui.add_space(8.0);
+        ui.push_id(("crl-table", index), |ui| {
+            use egui_extras::{Column, TableBuilder};
+            TableBuilder::new(ui)
+                .striped(true)
+                .max_scroll_height(320.0)
+                .column(Column::auto().at_least(260.0))
+                .column(Column::auto().at_least(170.0))
+                .column(Column::remainder())
+                .header(22.0, |mut header| {
+                    for title in ["Serial", "Revoked on", "Reason"] {
+                        header.col(|ui| {
+                            ui.label(semibold(title, 13.0));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(20.0, crl.entries.len(), |mut row| {
+                        let entry = &crl.entries[row.index()];
+                        row.col(|ui| {
+                            ui.label(mono(colon_hex(&entry.serial)));
+                        });
+                        row.col(|ui| {
+                            ui.label(entry.revocation_date.format(TIME_FORMAT).to_string());
+                        });
+                        row.col(|ui| {
+                            ui.label(entry.reason().map_or("", |r| r.label()));
+                        });
+                    });
+                });
+        });
+    }
+    actions
+}
+
+/// The body for a PKCS#12 file, which can't be read here.
+pub fn show_pkcs12(ui: &mut Ui) {
+    ui.add_space(8.0);
+    header(
+        ui,
+        "pkcs12-bundle",
+        "PKCS#12 file",
+        ("info", String::new()),
+        None,
+    );
+    ui.add_space(8.0);
+    ui.label(
+        "This file is password-protected. Its structure is shown in the workbench; its certificates can't be listed here.",
+    );
+}
+
+/// Show the workbench tab's node for the object at `offset`.
+pub fn open_in_workbench(app: &mut RustyApp, tab_uid: u64, offset: usize) {
+    let Some(index) = app.tabs.iter().position(|t| t.uid == tab_uid) else {
+        return;
+    };
+    app.active = Some(index);
+    app.screen = Screen::Workbench;
+    let tab = &mut app.tabs[index];
+    tab.view = TabView::Tree;
+    let node = tab.doc.as_ref().and_then(|d| d.tree().node_at(offset));
+    if let Some(id) = node {
+        tab.select(id);
+    }
+    app.mark_session_changed();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf() -> Certificate {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/pki-core/tests/data/fixtures/leaf.pem");
+        let raw = std::fs::read(path).unwrap();
+        let der = asn1_core::input::decode_input(&raw).unwrap().bytes;
+        Certificate::from_der(&der).unwrap()
+    }
+
+    fn day(s: &str) -> DateTime<Utc> {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+    }
+
+    #[test]
+    fn status_line_covers_the_three_states() {
+        let c = leaf();
+        assert_eq!(
+            status_line(&c, day("2024-06-01")),
+            ("not-yet-valid", "Not valid until 2025-01-01".to_string())
+        );
+        let now = day("2026-06-01");
+        let days = (c.not_after - now).num_days();
+        assert_eq!(
+            status_line(&c, now),
+            ("valid", format!("Valid for {days} more days"))
+        );
+        assert_eq!(
+            status_line(&c, day("2045-01-31")),
+            ("expired", "Expired 30 days ago".to_string())
+        );
+    }
+
+    #[test]
+    fn validity_fraction_is_clamped() {
+        let c = leaf();
+        assert_eq!(validity_fraction(&c, c.not_before), 0.0);
+        assert_eq!(
+            validity_fraction(&c, c.not_after + chrono::Duration::days(2)),
+            1.0
+        );
+        let mid = validity_fraction(&c, c.not_before + (c.not_after - c.not_before) / 2);
+        assert!((mid - 0.5).abs() < 0.01);
+    }
+}

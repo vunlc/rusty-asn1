@@ -109,7 +109,13 @@ fn input_text_for(tab: &DocTab, doc: &Document) -> Option<String> {
 }
 
 /// The "Structure" / "Input text" switch at the top of a document. Leaving the input view applies a pending edit.
-pub fn view_switch(ui: &mut Ui, tab: &mut DocTab, schemas: &SchemaSet) -> bool {
+/// `pki` is the label of the third segment, shown when the document holds certificates, requests or CRLs.
+pub fn view_switch(
+    ui: &mut Ui,
+    tab: &mut DocTab,
+    schemas: &SchemaSet,
+    pki: Option<&'static str>,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -125,6 +131,21 @@ pub fn view_switch(ui: &mut Ui, tab: &mut DocTab, schemas: &SchemaSet) -> bool {
                 .selected(tab.view == TabView::Input)
                 .frame_when_inactive(tab.view == TabView::Input),
         );
+        if let Some(label) = pki {
+            let button = ui.add_enabled(
+                has_doc,
+                Button::new(label)
+                    .selected(tab.view == TabView::Pki)
+                    .frame_when_inactive(tab.view == TabView::Pki),
+            );
+            if button.clicked() && tab.view != TabView::Pki {
+                if tab.input_edited_at.is_some() {
+                    reparse(tab, schemas);
+                }
+                tab.view = TabView::Pki;
+                changed = true;
+            }
+        }
         if tree.clicked() && tab.view != TabView::Tree {
             if tab.input_edited_at.is_some() {
                 reparse(tab, schemas);
