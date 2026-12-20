@@ -417,10 +417,7 @@ pub(crate) fn check(
     if let Some(reason) = unsupported {
         return result(
             Status::Unsupported,
-            format!(
-                "The CRL from {} {reason}, which Rusty ASN.1 can't check.",
-                n.display()
-            ),
+            format!("The CRL from {issuer_label} {reason}, which Rusty ASN.1 can't check."),
         );
     }
     if !limits.is_empty() {
@@ -1392,7 +1389,7 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Unsupported);
         assert_eq!(
             expl(&r, 0, CheckKind::Revocation),
-            "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US covers only some revocation reasons, which Rusty ASN.1 can't check."
+            "The CRL from Rusty Test Issuing CA covers only some revocation reasons, which Rusty ASN.1 can't check."
         );
     }
 
@@ -1877,19 +1874,28 @@ mod tests {
         let anchors = TrustAnchors::new("Test anchors", vec![cert("root.pem")]);
         let pool = CertPool::new("bundle.pem", vec![int.clone()]);
         let input = input_for(&anchors, &pool, vec![reasons], RevocationMode::Require);
-        let c = check(
-            &leaf,
-            &int.spki,
-            Some(&int),
-            None,
-            &input,
-            Some(&cert("root.pem")),
-            0,
-            &ValidationCache::default(),
-        );
+        let run = |issuer| {
+            check(
+                &leaf,
+                &int.spki,
+                issuer,
+                None,
+                &input,
+                Some(&cert("root.pem")),
+                0,
+                &ValidationCache::default(),
+            )
+        };
+        // Named like every other revocation sentence (final review M12):
+        // by the issuer certificate's name, or else the escaped issuer DN.
+        let c = run(Some(&int));
         assert_eq!(c.status, Status::Unsupported);
         assert_eq!(
             c.explanation,
+            "The CRL from Rusty Test Issuing CA covers only some revocation reasons, which Rusty ASN.1 can't check."
+        );
+        assert_eq!(
+            run(None).explanation,
             "The CRL from CN=Evil\\0ACA covers only some revocation reasons, which Rusty ASN.1 can't check."
         );
     }
@@ -2393,7 +2399,7 @@ mod tests {
         assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
         assert_eq!(
             expl(&r, 0, CheckKind::Revocation),
-            "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US is signed by a separate CRL signing certificate whose path uses features, which Rusty ASN.1 can't check."
+            "The CRL from Rusty Test Issuing CA is signed by a separate CRL signing certificate whose path uses features, which Rusty ASN.1 can't check."
         );
     }
 
@@ -3179,7 +3185,7 @@ mod tests {
         )
     }
 
-    const SIGNER_STATUS: &str = "The CRL from CN=Rusty Test Issuing CA, O=Rusty ASN.1 Tests, C=US relies on a separate CRL signing certificate that may itself be revoked, which Rusty ASN.1 can't check.";
+    const SIGNER_STATUS: &str = "The CRL from Rusty Test Issuing CA relies on a separate CRL signing certificate that may itself be revoked, which Rusty ASN.1 can't check.";
 
     #[test]
     fn a_forged_crl_against_the_signer_never_hides_a_revocation() {
