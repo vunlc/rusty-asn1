@@ -169,6 +169,13 @@ fn certificate_view_in_workbench() {
             "missing {label}"
         );
     }
+    // The validity dates are not a verdict.
+    assert!(
+        h.query_all_by_label_contains("Expires in ")
+            .next()
+            .is_some()
+    );
+    assert!(h.query_all_by_label_contains("Valid for").next().is_none());
     h.snapshot("cert_detail");
 }
 

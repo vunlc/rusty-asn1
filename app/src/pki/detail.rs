@@ -28,7 +28,9 @@ pub enum DetailAction {
     Validate { item: usize },
 }
 
-/// The status icon and sentence under a certificate's name.
+/// The status icon and sentence under a certificate's name. They describe the validity dates only,
+/// which are not a verdict: inside the period the icon is the neutral one. The green check is kept
+/// for a Valid validation result.
 pub fn status_line(cert: &Certificate, now: DateTime<Utc>) -> (&'static str, String) {
     if now < cert.not_before {
         return (
@@ -45,13 +47,30 @@ pub fn status_line(cert: &Certificate, now: DateTime<Utc>) -> (&'static str, Str
         };
         return ("expired", text);
     }
-    let days = (cert.not_after - now).num_days();
-    let text = if days == 1 {
-        "Valid for 1 more day".to_string()
-    } else {
-        format!("Valid for {days} more days")
+    let text = match (cert.not_after - now).num_days() {
+        0 => "Expires today".to_string(),
+        1 => "Expires in 1 day".to_string(),
+        n => format!("Expires in {n} days"),
     };
-    ("valid", text)
+    ("info", text)
+}
+
+/// The status icon and sentence under a CRL's name; like a certificate's dates, not a verdict.
+pub fn crl_status_line(crl: &Crl, now: DateTime<Utc>) -> (&'static str, String) {
+    match crl.next_update {
+        Some(next) if next >= now => (
+            "info",
+            match (next - now).num_days() {
+                1 => "Next update in 1 day".to_string(),
+                n => format!("Next update in {n} days"),
+            },
+        ),
+        Some(next) => (
+            "expired",
+            format!("Out of date since {}", next.format("%Y-%m-%d")),
+        ),
+        None => ("info", "No next update".to_string()),
+    }
 }
 
 /// How far through its validity period the certificate is at `now`, from 0 to 1.
@@ -539,20 +558,7 @@ fn show_crl(
     now: DateTime<Utc>,
     oids: &OidRegistry,
 ) -> Vec<DetailAction> {
-    let status = match crl.next_update {
-        Some(next) if next >= now => (
-            "valid",
-            match (next - now).num_days() {
-                1 => "Next update in 1 day".to_string(),
-                n => format!("Next update in {n} days"),
-            },
-        ),
-        Some(next) => (
-            "expired",
-            format!("Out of date since {}", next.format("%Y-%m-%d")),
-        ),
-        None => ("info", "No next update".to_string()),
-    };
+    let status = crl_status_line(crl, now);
     header(ui, "crl", &format!("CRL from {issuer}"), Some(status), None);
     ui.add_space(8.0);
     let actions = action_buttons(ui, offset, None);
@@ -677,15 +683,41 @@ mod tests {
             status_line(&c, day("2024-06-01")),
             ("not-yet-valid", "Not valid until 2025-01-01".to_string())
         );
+        // Dates in the validity period are not a verdict: a neutral icon, never the green check.
         let now = day("2026-06-01");
         let days = (c.not_after - now).num_days();
         assert_eq!(
             status_line(&c, now),
-            ("valid", format!("Valid for {days} more days"))
+            ("info", format!("Expires in {days} days"))
+        );
+        assert_eq!(
+            status_line(&c, c.not_after - chrono::Duration::hours(30)),
+            ("info", "Expires in 1 day".to_string())
+        );
+        assert_eq!(
+            status_line(&c, c.not_after - chrono::Duration::hours(3)),
+            ("info", "Expires today".to_string())
         );
         assert_eq!(
             status_line(&c, day("2045-01-31")),
             ("expired", "Expired 30 days ago".to_string())
+        );
+    }
+
+    #[test]
+    fn a_crl_in_date_has_no_green_check() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/pki-core/tests/data/fixtures/int.crl");
+        let der = asn1_core::input::decode_input(&std::fs::read(path).unwrap())
+            .unwrap()
+            .bytes;
+        let crl = Crl::from_der(&der).unwrap();
+        let next = crl.next_update.unwrap();
+        let (icon, text) = crl_status_line(&crl, next - chrono::Duration::days(3));
+        assert_eq!((icon, text.as_str()), ("info", "Next update in 3 days"));
+        assert_eq!(
+            crl_status_line(&crl, next + chrono::Duration::days(1)).0,
+            "expired"
         );
     }
 
