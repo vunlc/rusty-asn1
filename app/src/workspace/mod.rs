@@ -83,6 +83,19 @@ pub fn create_at(app: &mut RustyApp, dir: &Path) -> bool {
 
 fn open_inner(app: &mut RustyApp, dir: &Path, announce_made: bool) -> bool {
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // The workspace that is open already: read it again, and keep what the screens show.
+    let already_open = app
+        .ws
+        .open
+        .as_ref()
+        .is_some_and(|ws| crate::app::same_file(&ws.root, &dir));
+    if already_open {
+        rescan(app);
+        app.settings.workspaces.push_recent(dir.clone());
+        app.settings.workspaces.last = Some(dir);
+        app.save_settings();
+        return true;
+    }
     let made = !dir.join(META_FILE).is_file();
     match Workspace::open(&dir) {
         Ok((ws, notices)) => {
@@ -104,8 +117,14 @@ fn open_inner(app: &mut RustyApp, dir: &Path, announce_made: bool) -> bool {
     }
 }
 
-/// Replace the open workspace; what the screens remember about the old one is dropped.
+/// Replace the open workspace; what the screens remember about the old one is dropped, and an import or
+/// export still running is cancelled, with a toast saying so.
 fn set_open(app: &mut RustyApp, ws: Option<Workspace>) {
+    if app.ws.transfer.busy() {
+        app.toast(
+            "The import or export that was running was cancelled because the workspace changed.",
+        );
+    }
     let was_focused = app.ws.was_focused;
     let screen_rect = app.ws.screen_rect;
     app.ws = WsState {

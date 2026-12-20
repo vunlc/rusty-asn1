@@ -166,6 +166,63 @@ pub struct ImportSummary {
     pub notices: Vec<String>,
 }
 
+/// An export taken out of the workspace by `Workspace::prepare_export`:
+/// the bytes, or what the formats that encrypt need to make them. It can
+/// move to another thread.
+pub struct ExportTask(Task);
+
+enum Task {
+    /// A format without a password: the bytes are made already.
+    Done(Zeroizing<Vec<u8>>),
+    /// An encrypted PKCS#8 private key.
+    EncryptedKey(Arc<PrivateKey>),
+    /// A PKCS#12 file: the certificate's chain, its key when the workspace
+    /// holds it unlocked, and its name.
+    Pkcs12 {
+        key: Option<Arc<PrivateKey>>,
+        chain: Vec<Arc<Certificate>>,
+        name: String,
+        legacy: bool,
+    },
+}
+
+impl ExportTask {
+    /// The exported bytes. `password` is needed by the formats that
+    /// encrypt, and ignored by the others.
+    pub fn run(self, password: Option<&str>) -> Result<Vec<u8>, WorkspaceError> {
+        self.run_with(password, PBES2_ITERATIONS)
+    }
+
+    /// `run` with a chosen number of PBKDF2 rounds for PBES2.
+    pub(crate) fn run_with(
+        self,
+        password: Option<&str>,
+        iterations: u32,
+    ) -> Result<Vec<u8>, WorkspaceError> {
+        let password = match (&self.0, password) {
+            (Task::Done(_), _) => "",
+            (_, Some(p)) if !p.is_empty() => p,
+            _ => return Err(refused(ENTER_PASSWORD)),
+        };
+        Ok(match self.0 {
+            Task::Done(mut bytes) => std::mem::take(&mut *bytes),
+            Task::EncryptedKey(key) => pem::encode(
+                "ENCRYPTED PRIVATE KEY",
+                &key.to_encrypted_pkcs8_der_with(password, iterations)?,
+            )
+            .into_bytes(),
+            Task::Pkcs12 {
+                key,
+                chain,
+                name,
+                legacy,
+            } => {
+                pkcs12::write_pfx_with(key.as_deref(), &chain, &name, password, legacy, iterations)?
+            }
+        })
+    }
+}
+
 /// One item of an import, ready to write.
 struct Pending {
     id: ItemId,
@@ -825,6 +882,19 @@ impl Workspace {
         password: Option<&str>,
         iterations: u32,
     ) -> Result<Vec<u8>, WorkspaceError> {
+        self.prepare_export(id, format)?
+            .run_with(password, iterations)
+    }
+
+    /// Everything an export of `id` in `format` needs, taken from the
+    /// workspace, so the export can run without it: on another thread for
+    /// the formats that encrypt, whose key derivation takes a while.
+    /// `export` is `prepare_export` followed by `ExportTask::run`.
+    pub fn prepare_export(
+        &self,
+        id: &ItemId,
+        format: ExportFormat,
+    ) -> Result<ExportTask, WorkspaceError> {
         use ExportFormat::*;
         let slot = self.slot(id).ok_or_else(not_here)?;
         let applies = match slot {
@@ -845,11 +915,6 @@ impl Workspace {
                 format.label()
             )));
         }
-        let password = match password {
-            _ if !format.needs_password() => "",
-            Some(p) if !p.is_empty() => p,
-            _ => return Err(refused(ENTER_PASSWORD)),
-        };
         let public = |spki: &Spki| match format {
             PublicKeyPem => pem::encode("PUBLIC KEY", &spki.der).into_bytes(),
             _ => spki.der.clone(),
@@ -858,59 +923,57 @@ impl Workspace {
             Pem => pem::encode(label, der).into_bytes(),
             _ => der.to_vec(),
         };
-        Ok(match slot {
+        let done = |bytes: Vec<u8>| Ok(ExportTask(Task::Done(Zeroizing::new(bytes))));
+        match slot {
             Slot::Key(i) => {
                 let k = &self.keys[i];
                 if matches!(format, PublicKeyPem | PublicKeyDer) {
                     let spki = k.spki.as_ref().ok_or_else(|| self.locked(id))?;
-                    return Ok(public(spki));
+                    return done(public(spki));
                 }
                 let KeyState::Ready(key) = &k.state else {
                     return Err(self.locked(id));
                 };
                 match format {
-                    KeyEncrypted => pem::encode(
-                        "ENCRYPTED PRIVATE KEY",
-                        &key.to_encrypted_pkcs8_der_with(password, iterations)?,
-                    )
-                    .into_bytes(),
-                    KeyPem => secret_pem("PRIVATE KEY", &key.export_pkcs8_der()?)
-                        .as_bytes()
-                        .to_vec(),
-                    _ => key.export_pkcs8_der()?.to_vec(),
+                    KeyEncrypted => Ok(ExportTask(Task::EncryptedKey(key.clone()))),
+                    KeyPem => done(
+                        secret_pem("PRIVATE KEY", &key.export_pkcs8_der()?)
+                            .as_bytes()
+                            .to_vec(),
+                    ),
+                    _ => done(key.export_pkcs8_der()?.to_vec()),
                 }
             }
             Slot::Cert(i) => {
                 let cert = &self.certs[i].cert;
                 match format {
-                    PemChain => self
-                        .chain_of(id)
-                        .iter()
-                        .map(|c| pem::encode("CERTIFICATE", &c.der))
-                        .collect::<String>()
-                        .into_bytes(),
-                    Pkcs7 => pkcs7::certs_only(&self.chain_of(id)),
-                    Pkcs12 { legacy } => pkcs12::write_pfx_with(
-                        self.cert_key(id).as_deref(),
-                        &self.chain_of(id),
-                        &self.display_name(id),
-                        password,
+                    PemChain => done(
+                        self.chain_of(id)
+                            .iter()
+                            .map(|c| pem::encode("CERTIFICATE", &c.der))
+                            .collect::<String>()
+                            .into_bytes(),
+                    ),
+                    Pkcs7 => done(pkcs7::certs_only(&self.chain_of(id))),
+                    Pkcs12 { legacy } => Ok(ExportTask(Task::Pkcs12 {
+                        key: self.cert_key(id),
+                        chain: self.chain_of(id),
+                        name: self.display_name(id),
                         legacy,
-                        iterations,
-                    )?,
-                    PublicKeyPem | PublicKeyDer => public(&cert.spki),
-                    _ => pem_or_der("CERTIFICATE", &cert.der),
+                    })),
+                    PublicKeyPem | PublicKeyDer => done(public(&cert.spki)),
+                    _ => done(pem_or_der("CERTIFICATE", &cert.der)),
                 }
             }
             Slot::Csr(i) => {
                 let csr = &self.requests[i].csr;
                 match format {
-                    PublicKeyPem | PublicKeyDer => public(&csr.spki),
-                    _ => pem_or_der("CERTIFICATE REQUEST", &csr.der),
+                    PublicKeyPem | PublicKeyDer => done(public(&csr.spki)),
+                    _ => done(pem_or_der("CERTIFICATE REQUEST", &csr.der)),
                 }
             }
-            Slot::Crl(i) => pem_or_der("X509 CRL", &self.crls[i].crl.der),
-        })
+            Slot::Crl(i) => done(pem_or_der("X509 CRL", &self.crls[i].crl.der)),
+        }
     }
 
     /// Trusts a certificate as an anchor for validation, or stops.
@@ -1998,6 +2061,40 @@ mod tests {
         assert_eq!(
             files_in(dir.path(), "keys") + files_in(dir.path(), "certs"),
             3
+        );
+    }
+
+    #[test]
+    fn prepared_exports_run_without_the_workspace() {
+        fn sendable<T: Send + 'static>(_: &T) {}
+        let p = pki();
+        // A format without a password: the same bytes as `export`.
+        let task =
+            p.ws.prepare_export(&p.leaf, ExportFormat::PemChain)
+                .unwrap();
+        sendable(&task);
+        let chain = p.ws.export(&p.leaf, ExportFormat::PemChain, None).unwrap();
+        assert_eq!(task.run(None).unwrap(), chain);
+        // A format that encrypts runs on another thread, after the workspace
+        // is gone.
+        let task =
+            p.ws.prepare_export(&p.leaf, ExportFormat::Pkcs12 { legacy: true })
+                .unwrap();
+        let task_without_password =
+            p.ws.prepare_export(&p.leaf, ExportFormat::Pkcs12 { legacy: true })
+                .unwrap();
+        let spki = p.cert(&p.leaf).spki.der.clone();
+        drop(p);
+        let pfx = std::thread::spawn(move || task.run(Some("pw")))
+            .join()
+            .unwrap()
+            .unwrap();
+        let read = read_pfx(&pfx, "pw").unwrap();
+        assert_eq!(read.keys[0].0.key.spki().unwrap().der, spki);
+        assert_eq!(read.certs.len(), 2);
+        assert_eq!(
+            refusal(task_without_password.run(None)),
+            "Enter a password."
         );
     }
 

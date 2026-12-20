@@ -84,7 +84,7 @@ const NOTICE: &str = "Private keys are stored unencrypted, with file permissions
 
 #[test]
 fn key_notice_shows_once() {
-    let config = tempfile::tempdir().unwrap().keep();
+    let config = temp_dir();
     let mut h = harness_in(config.clone());
     let dir = with_workspace(&mut h);
     click_sidebar(&mut h, "Keys");
@@ -216,6 +216,160 @@ fn key_export_is_owner_only_even_over_existing_file() {
         h.state().toasts.last().unwrap().text,
         "Exported api to out.pem."
     );
+}
+
+#[test]
+fn encrypted_key_export_reads_back_with_its_password() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    let key = add_key(&mut h, "api", KeyAlgorithm::P256);
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("api.key.pem");
+    // The one full-strength (600,000-round) export in this file.
+    transfer::export_to(
+        h.state_mut(),
+        key,
+        ExportFormat::KeyEncrypted,
+        Some("rusty-test"),
+        &path,
+    )
+    .unwrap();
+    let blocks = pki_core::pem::parse_blocks(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(blocks[0].label, "ENCRYPTED PRIVATE KEY");
+    let read = PrivateKey::from_pem_block_with_password(&blocks[0], "rusty-test")
+        .unwrap()
+        .key;
+    let ws = h.state().ws.open.as_ref().unwrap();
+    assert_eq!(
+        read.spki().unwrap().der,
+        ws.key(&key).unwrap().spki.as_ref().unwrap().der
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Without a password nothing is written.
+    let missing = out.path().join("none.key.pem");
+    let refused = transfer::export_to(
+        h.state_mut(),
+        key,
+        ExportFormat::KeyEncrypted,
+        None,
+        &missing,
+    );
+    assert_eq!(refused, Err("Enter a password.".into()));
+    assert!(!missing.exists());
+}
+
+#[test]
+fn pkcs12_export_reads_back_with_its_password() {
+    let mut h = harness();
+    let (_, root, leaf_key, leaf) = with_ca_and_leaf(&mut h);
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("api.p12");
+    // The legacy format uses 2048 rounds, so the test stays quick.
+    transfer::export_to(
+        h.state_mut(),
+        leaf,
+        ExportFormat::Pkcs12 { legacy: true },
+        Some("rusty-test"),
+        &path,
+    )
+    .unwrap();
+    let pfx = pki_core::pkcs12::read_pfx(&std::fs::read(&path).unwrap(), "rusty-test").unwrap();
+    let ws = h.state().ws.open.as_ref().unwrap();
+    assert_eq!(pfx.keys.len(), 1);
+    assert_eq!(
+        pfx.keys[0].0.key.spki().unwrap().der,
+        ws.key(&leaf_key).unwrap().spki.as_ref().unwrap().der
+    );
+    let chain: Vec<_> = pfx.certs.iter().map(|(c, _)| c.der.clone()).collect();
+    assert_eq!(
+        chain,
+        vec![
+            ws.cert(&leaf).unwrap().cert.der.clone(),
+            ws.cert(&root).unwrap().cert.der.clone()
+        ]
+    );
+    assert_eq!(
+        h.state().toasts.last().unwrap().text,
+        "Exported api.example.test to api.p12."
+    );
+}
+
+#[test]
+fn export_into_the_workspace_folder_is_refused() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    let key = add_key(&mut h, "api", KeyAlgorithm::P256);
+    let key_file = dir.join("keys/api.pem");
+    let before = std::fs::read(&key_file).unwrap();
+    // The public key over the private key's own file, and through `..`.
+    for target in [
+        key_file.clone(),
+        dir.join("certs/../keys/api.pem"),
+        dir.join("certs/new.pub.pem"),
+    ] {
+        let refused = transfer::export_to(
+            h.state_mut(),
+            key,
+            ExportFormat::PublicKeyPem,
+            None,
+            &target,
+        );
+        let e = refused.unwrap_err();
+        assert!(
+            e.ends_with(
+                "is in the workspace folder, where exporting could replace a file the workspace \
+                 keeps. Choose a folder outside the workspace."
+            ),
+            "{e}"
+        );
+    }
+    assert_eq!(std::fs::read(&key_file).unwrap(), before);
+    assert!(!dir.join("certs/new.pub.pem").exists());
+    #[cfg(unix)]
+    {
+        // A link outside that points into the workspace is refused too.
+        let out = tempfile::tempdir().unwrap();
+        let link = out.path().join("link.pem");
+        std::os::unix::fs::symlink(&key_file, &link).unwrap();
+        assert!(
+            transfer::export_to(h.state_mut(), key, ExportFormat::PublicKeyPem, None, &link)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&key_file).unwrap(), before);
+    }
+}
+
+#[test]
+fn export_panel_closes_when_its_screen_is_left() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    let key = add_key(&mut h, "api", KeyAlgorithm::P256);
+    click_sidebar(&mut h, "Keys");
+    transfer::open_export(h.state_mut(), key, Some(ExportFormat::PublicKeyPem));
+    h.run();
+    assert!(has(&h, "Export api"));
+    assert_eq!(
+        h.state().ws.transfer.export.as_ref().unwrap().format,
+        ExportFormat::PublicKeyPem
+    );
+    click_sidebar(&mut h, "Workbench");
+    assert!(h.state().ws.transfer.export.is_none());
+    assert!(!has(&h, "Export api"));
+}
+
+#[test]
+fn reopening_the_open_workspace_keeps_the_screens() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    let key = add_key(&mut h, "api", KeyAlgorithm::P256);
+    h.state_mut().ws.keys.selected = Some(key);
+    assert!(workspace::open_at(h.state_mut(), &dir));
+    assert_eq!(h.state().ws.keys.selected, Some(key));
 }
 
 #[test]

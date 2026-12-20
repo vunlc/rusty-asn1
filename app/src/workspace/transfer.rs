@@ -5,7 +5,7 @@
 //! Item and file names are raw data and escaped once here; messages from pki-core are display-ready and
 //! shown as they are (ruling ESC).
 
-use crate::app::{RustyApp, read_capped};
+use crate::app::{RustyApp, Screen, read_capped};
 use crate::pki::{Job, spawn};
 use crate::theme::Palette;
 use crate::workbench::save::{file_name, write_file_atomic};
@@ -14,7 +14,7 @@ use egui::{Align, Button, Color32, FontSelection, Key, RichText, TextEdit, Ui};
 use pki_core::escape_text;
 use pki_core::import::{self, ImportOutcome};
 use pki_core::privkey::KeyError;
-use pki_core::workspace::{ExportFormat, ItemId, KeyState, Workspace, WsFile, slug};
+use pki_core::workspace::{ExportFormat, ItemId, Workspace, WsFile, slug};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,18 +22,24 @@ use zeroize::Zeroizing;
 
 const OPEN_FIRST: &str = "Open a workspace first, then import.";
 const WRONG_PASSWORD: &str = "The password is wrong, or the file is damaged.";
-const NOT_HERE: &str = "This item isn't in the workspace any more.";
 const ENTER_PASSWORD: &str = "Enter a password.";
 const MISMATCH: &str = "The passwords don't match.";
 const LEGACY_NOTE: &str = "Uses 3DES and SHA-1, which older Windows and macOS versions need. Prefer \
                            the standard PKCS#12 when you can.";
 const PANEL_WIDTH: f32 = 380.0;
+/// Password fields hold at most this many characters…
+const PASSWORD_CHARS: usize = 256;
+
+/// …in a buffer allocated once, big enough for them in any UTF-8, so typing never reallocates it and leaves
+/// no unwiped copy of a password behind.
+fn secret_field() -> Zeroizing<String> {
+    Zeroizing::new(String::with_capacity(PASSWORD_CHARS * 4))
+}
 
 /// A file's bytes, which may hold private keys: wiped when the last copy is dropped.
 type Raw = Arc<Zeroizing<Vec<u8>>>;
 type ImportJob = Job<Result<ImportOutcome, KeyError>>;
 type ExportBytes = Result<Zeroizing<Vec<u8>>, String>;
-type ExportWork = Box<dyn FnOnce(&str) -> ExportBytes + Send>;
 
 /// Imports, exports and deletions in progress.
 #[derive(Default)]
@@ -43,12 +49,19 @@ pub struct TransferState {
     import: Option<ImportRun>,
     /// The open Export panel.
     pub export: Option<ExportPanel>,
+    /// The screen the Export panel was opened on; it closes when another screen is shown.
+    export_screen: Option<Screen>,
     exporting: Option<ExportRun>,
     /// The item the Delete confirmation asks about.
     delete: Option<ItemId>,
 }
 
 impl TransferState {
+    /// Whether an import or an export is running or waiting; switching workspaces cancels it.
+    pub fn busy(&self) -> bool {
+        self.exporting.is_some() || self.import.is_some() || !self.queue.is_empty()
+    }
+
     /// Whether the password prompt or the Delete confirmation is open.
     pub fn modal_open(&self) -> bool {
         self.delete.is_some() || self.import.as_ref().is_some_and(|r| r.prompt.is_some())
@@ -216,7 +229,7 @@ fn finish_import(app: &mut RustyApp, result: Result<ImportOutcome, KeyError>) {
         Ok(ImportOutcome::NeedsPassword { what }) => {
             run.prompt = Some(PasswordPrompt {
                 what,
-                field: Zeroizing::default(),
+                field: secret_field(),
                 wrong: false,
                 focus: true,
             });
@@ -225,7 +238,7 @@ fn finish_import(app: &mut RustyApp, result: Result<ImportOutcome, KeyError>) {
             if let Some(prompt) = run.prompt.as_mut() {
                 prompt.wrong = true;
                 // Replaced, so the old buffer is wiped as it is dropped.
-                prompt.field = Zeroizing::default();
+                prompt.field = secret_field();
                 prompt.focus = true;
             }
         }
@@ -314,15 +327,18 @@ pub fn open_export(app: &mut RustyApp, id: ItemId, preset: Option<ExportFormat>)
     app.ws.transfer.export = Some(ExportPanel {
         id,
         format,
-        password: Zeroizing::default(),
-        confirm: Zeroizing::default(),
+        password: secret_field(),
+        confirm: secret_field(),
         error: None,
     });
+    app.ws.transfer.export_screen = Some(app.screen);
 }
 
-/// Export an item to `path`, and toast how it went. The formats that encrypt run on a job: with a threaded
-/// runner `Ok` means it started, and the toast comes when it ends. Files that can hold a private key are
-/// owner-only (0600) on Unix, also when they replace an existing file (`write_file_atomic`).
+/// Export an item to `path`, and toast how it went. `Workspace::prepare_export` takes what the export needs
+/// out of the workspace; the formats that encrypt then run on a job: with a threaded runner `Ok` means it
+/// started, and the toast comes when it ends. A target inside the workspace folder is refused, so an export
+/// can never replace a file the workspace keeps (a private key above all). Files that can hold a private key
+/// are owner-only (0600) on Unix, also when they replace an existing file (`write_file_atomic`).
 pub fn export_to(
     app: &mut RustyApp,
     id: ItemId,
@@ -336,76 +352,60 @@ pub fn export_to(
         return Err(e);
     };
     let name = ws.display_name(&id);
-    if !format.needs_password() {
-        let bytes = ws
-            .export(&id, format, None)
-            .map(Zeroizing::new)
-            .map_err(|e| e.to_string());
-        return finish_export(app, &name, path, format.is_private(), bytes);
+    let private = format.is_private();
+    if let Some(refusal) = inside_workspace(&ws.root, path) {
+        return finish_export(app, &name, path, private, Err(refusal));
     }
-    let password = match password {
-        Some(p) if !p.is_empty() => Zeroizing::new(p.to_owned()),
-        _ => return finish_export(app, &name, path, true, Err(ENTER_PASSWORD.into())),
+    let task = match ws.prepare_export(&id, format) {
+        Ok(task) => task,
+        Err(e) => return finish_export(app, &name, path, private, Err(e.to_string())),
     };
-    let work = match encrypting_export(ws, &id, format) {
-        Ok(work) => work,
-        Err(e) => return finish_export(app, &name, path, true, Err(e)),
+    let run = |task: pki_core::workspace::ExportTask, password: Option<&str>| {
+        task.run(password)
+            .map(Zeroizing::new)
+            .map_err(|e| e.to_string())
     };
-    let job = spawn(&app.pki.jobs, &app.ctx, move || work(&password));
+    if !format.needs_password() {
+        let bytes = run(task, None);
+        return finish_export(app, &name, path, private, bytes);
+    }
+    let password = password.map(|p| Zeroizing::new(p.to_owned()));
+    let job = spawn(&app.pki.jobs, &app.ctx, move || {
+        run(task, password.as_ref().map(|p| p.as_str()))
+    });
     app.ws.transfer.exporting = Some(ExportRun {
         job,
         name,
         path: path.to_path_buf(),
-        private: format.is_private(),
+        private,
     });
     poll_export(app).unwrap_or(Ok(()))
 }
 
-/// What `Workspace::export` does for the formats that encrypt, from parts that can move to a job thread
-/// (the workspace itself stays with the app): an encrypted PKCS#8 key, or a PKCS#12 file of the
-/// certificate, its chain and its key when the workspace holds it unlocked.
-fn encrypting_export(
-    ws: &Workspace,
-    id: &ItemId,
-    format: ExportFormat,
-) -> Result<ExportWork, String> {
-    let ready = |key: &ItemId| match ws.key(key).map(|k| &k.state) {
-        Some(KeyState::Ready(key)) => Some(key.clone()),
-        _ => None,
-    };
-    match format {
-        ExportFormat::KeyEncrypted if ws.key(id).is_some() => {
-            let key = ready(id).ok_or_else(|| {
-                format!(
-                    "{} is locked. Unlock it, then export it.",
-                    escape_text(&ws.display_name(id))
-                )
-            })?;
-            Ok(Box::new(move |password: &str| {
-                let der = key
-                    .to_encrypted_pkcs8_der(password)
-                    .map_err(|e| e.to_string())?;
-                Ok(Zeroizing::new(
-                    pki_core::pem::encode("ENCRYPTED PRIVATE KEY", &der).into_bytes(),
-                ))
-            }))
-        }
-        ExportFormat::Pkcs12 { legacy } if ws.cert(id).is_some() => {
-            let key = ws.cert(id).and_then(|c| c.key).and_then(|k| ready(&k));
-            let chain = ws.chain_of(id);
-            let name = ws.display_name(id);
-            Ok(Box::new(move |password: &str| {
-                pki_core::pkcs12::write_pfx(key.as_deref(), &chain, &name, password, legacy)
-                    .map(Zeroizing::new)
-                    .map_err(|e| e.to_string())
-            }))
-        }
-        _ if formats_for(ws, id).is_empty() => Err(NOT_HERE.into()),
-        _ => Err(format!(
-            "This item can't be exported as {}.",
-            format.label()
-        )),
+/// Where a path really points: links and `..` resolved as far as the folders exist.
+fn resolved(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
     }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or(abs),
+        _ => abs,
+    }
+}
+
+/// The refusal for an export target inside the workspace folder, whose files the workspace manages.
+fn inside_workspace(root: &Path, target: &Path) -> Option<String> {
+    let root = resolved(root);
+    resolved(target).starts_with(&root).then(|| {
+        format!(
+            "{} is in the workspace folder, where exporting could replace a file the workspace keeps. \
+             Choose a folder outside the workspace.",
+            escape_text(&file_name(target))
+        )
+    })
 }
 
 /// Collect a finished encrypting export.
@@ -514,6 +514,10 @@ pub fn show_dialogs(ctx: &egui::Context, app: &mut RustyApp) {
     if app.ws.open.is_none() {
         return;
     }
+    // A panel belongs to the screen it was opened on.
+    if app.ws.transfer.export.is_some() && app.ws.transfer.export_screen != Some(app.screen) {
+        app.ws.transfer.export = None;
+    }
     export_panel(ctx, app);
     if app
         .ws
@@ -561,6 +565,7 @@ fn password_modal(ctx: &egui::Context, app: &mut RustyApp) {
             .add(
                 TextEdit::singleline(&mut *prompt.field)
                     .password(true)
+                    .char_limit(PASSWORD_CHARS)
                     .desired_width(f32::INFINITY),
             )
             .accessible_name("Password");
@@ -687,6 +692,7 @@ fn export_panel(ctx: &egui::Context, app: &mut RustyApp) {
             ui.add(
                 TextEdit::singleline(&mut *panel.password)
                     .password(true)
+                    .char_limit(PASSWORD_CHARS)
                     .desired_width(f32::INFINITY),
             )
             .accessible_name("Password");
@@ -694,6 +700,7 @@ fn export_panel(ctx: &egui::Context, app: &mut RustyApp) {
             ui.add(
                 TextEdit::singleline(&mut *panel.confirm)
                     .password(true)
+                    .char_limit(PASSWORD_CHARS)
                     .desired_width(f32::INFINITY),
             )
             .accessible_name("Confirm password");

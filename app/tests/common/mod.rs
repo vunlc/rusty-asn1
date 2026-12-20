@@ -12,9 +12,22 @@ use std::path::{Path, PathBuf};
 
 pub type Harness = egui_kittest::Harness<'static, RustyApp>;
 
+thread_local! {
+    /// The temp folders a test made; they are removed when the test's thread ends.
+    static TEMP_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A new temp folder that lasts until the test ends, then is removed (with any keys made in it).
+pub fn temp_dir() -> PathBuf {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    TEMP_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
+    path
+}
+
 /// A 1280×800 harness on a new temp config dir.
 pub fn harness() -> Harness {
-    harness_in(tempfile::tempdir().unwrap().keep())
+    harness_in(temp_dir())
 }
 
 /// A 1280×800 harness on `config_dir`, so a second harness can see what the first one saved.
@@ -87,7 +100,7 @@ pub fn light(h: &mut Harness) {
 
 /// Open a new workspace `ws` in a temp folder, with the clock at 2026-06-01. Returns its folder.
 pub fn with_workspace(h: &mut Harness) -> PathBuf {
-    let dir = tempfile::tempdir().unwrap().keep().join("ws");
+    let dir = temp_dir().join("ws");
     h.state_mut().clock = Some(t("2026-06-01"));
     assert!(rusty_asn1::workspace::open_at(h.state_mut(), &dir));
     h.run();

@@ -33,7 +33,7 @@ use crate::store::CertPool;
 pub(crate) use files::save_meta;
 pub use files::{delete_file, slug, write_new};
 pub use meta::{CaState, ItemMeta, Meta, Revocation, ca_id};
-pub use ops::{ExportFormat, ImportSummary, IssueInput, IssueSubjectKey, RequestInput};
+pub use ops::{ExportFormat, ExportTask, ImportSummary, IssueInput, IssueSubjectKey, RequestInput};
 
 /// The workspace's folders, in scan order.
 pub const SUBFOLDERS: [&str; 5] = ["keys", "certs", "requests", "crls", "templates"];

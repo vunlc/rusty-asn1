@@ -43,6 +43,10 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
         Screen::Settings => crate::settings_view::show(app, ui),
         Screen::About => crate::about::show(ui),
     });
+    // The New certificate / New request panel belongs to the screens it opens on.
+    if !matches!(app.screen, Screen::Certificates | Screen::Requests) {
+        app.ws.new_item = None;
+    }
     workspace::new_item::show(&ctx, app);
     workspace::transfer::show_dialogs(&ctx, app);
     actions::show_dialogs(app, &ctx);
