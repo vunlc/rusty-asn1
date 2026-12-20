@@ -24,6 +24,8 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
             None => empty_state(app, ui),
             Some(i) => document(app, ui, i),
         },
+        Screen::Certificates => heading(ui, "Certificates"),
+        Screen::Validate => heading(ui, "Validate"),
         Screen::Tool(kind) => crate::tools::show_tool(ui, app, kind),
         Screen::Settings => crate::settings_view::show(app, ui),
         Screen::About => crate::about::show(ui),
@@ -98,6 +100,8 @@ fn sidebar(app: &mut RustyApp, ui: &mut Ui) {
 
             let items = [
                 ("nav-workbench", "Workbench", Screen::Workbench),
+                ("nav-certificates", "Certificates", Screen::Certificates),
+                ("nav-validate", "Validate", Screen::Validate),
                 ("nav-tools", "Tools", Screen::Tool(ToolKind::Dump)),
                 ("settings", "Settings", Screen::Settings),
             ];
@@ -203,7 +207,7 @@ fn status_bar(app: &mut RustyApp, ui: &mut Ui) {
         Some(tab) if app.screen == Screen::Workbench && tab.doc.is_some() => {
             Some(hex_view::status_text(tab))
         }
-        _ => None,
+        _ => crate::pki::status_text(app),
     };
     match text {
         Some(text) => {

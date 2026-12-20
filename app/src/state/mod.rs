@@ -4,7 +4,7 @@ pub mod session;
 pub mod settings;
 
 pub use session::{SessionTab, StoredFormat, load_session, save_session};
-pub use settings::{Settings, ViewToggles};
+pub use settings::{Settings, TrustPref, ValidatePrefs, ViewToggles};
 
 use std::path::Path;
 

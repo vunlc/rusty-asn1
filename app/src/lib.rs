@@ -5,6 +5,7 @@ pub mod app;
 pub mod commands;
 pub mod fonts;
 pub mod icons;
+pub mod pki;
 pub mod settings_view;
 pub mod shell;
 pub mod state;

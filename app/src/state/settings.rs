@@ -51,6 +51,26 @@ pub struct Settings {
     pub theme: ThemePref,
     pub view: ViewToggles,
     pub recent: Vec<PathBuf>,
+    pub validate: ValidatePrefs,
+}
+
+/// Where the Validate screen takes its trust anchors from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TrustPref {
+    #[default]
+    OsRoots,
+    AnchorFile,
+    Both,
+}
+
+/// The Validate screen's choices, kept between runs.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ValidatePrefs {
+    /// Empty means `tls-server`.
+    pub purpose: String,
+    pub trust: TrustPref,
+    pub anchor_file: Option<PathBuf>,
 }
 
 impl Settings {
@@ -91,6 +111,28 @@ mod tests {
         assert_eq!(s.recent[0], PathBuf::from("/f5"));
         s.save(d.path()).unwrap();
         assert_eq!(Settings::load(d.path()).recent, s.recent);
+    }
+
+    #[test]
+    fn validate_prefs_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let prefs = ValidatePrefs {
+            purpose: "email".into(),
+            trust: TrustPref::Both,
+            anchor_file: Some("/a.pem".into()),
+        };
+        let s = Settings {
+            validate: prefs.clone(),
+            ..Settings::default()
+        };
+        s.save(d.path()).unwrap();
+        assert_eq!(Settings::load(d.path()).validate, prefs);
+        // A settings file from before M2 has no such field.
+        std::fs::write(d.path().join("settings.json"), r#"{"recent":["/x"]}"#).unwrap();
+        let old = Settings::load(d.path());
+        assert_eq!(old.validate, ValidatePrefs::default());
+        assert_eq!(old.validate.trust, TrustPref::OsRoots);
+        assert_eq!(old.recent, vec![PathBuf::from("/x")]);
     }
 
     #[test]
