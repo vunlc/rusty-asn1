@@ -83,15 +83,15 @@ pub(crate) const MAX_SERIAL_OCTETS: usize = 64;
 
 pub(crate) fn check_serial(value: &[u8]) -> Result<(), ParseError> {
     let detail = if value.is_empty() {
-        "its serial number is empty"
+        "its serial number is empty".to_string()
     } else if value.len() > MAX_SERIAL_OCTETS {
-        "its serial number is longer than 64 bytes"
+        format!("its serial number is longer than {MAX_SERIAL_OCTETS} bytes")
     } else {
         return Ok(());
     };
     Err(ParseError {
         what: "DER data",
-        detail: detail.into(),
+        detail,
     })
 }
 
@@ -508,8 +508,9 @@ mod tests {
     #[test]
     fn serials_over_64_bytes_are_rejected() {
         let d = |n: usize| synthetic(&vec![0x7f; n], "250101000000Z", "350101000000Z");
-        assert!(Certificate::from_der(&d(64)).is_ok());
-        let e = Certificate::from_der(&d(65)).unwrap_err();
+        assert!(Certificate::from_der(&d(MAX_SERIAL_OCTETS)).is_ok());
+        let e = Certificate::from_der(&d(MAX_SERIAL_OCTETS + 1)).unwrap_err();
+        assert_eq!(MAX_SERIAL_OCTETS, 64);
         assert_eq!(e.detail, "its serial number is longer than 64 bytes");
     }
 
