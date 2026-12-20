@@ -20,6 +20,7 @@ use crate::time;
 
 use super::names::{self, NameConstraintState};
 use super::policy::PolicyState;
+use super::revocation::RevocationCache;
 use super::{
     CertReport, Check, CheckKind, LinkStatus, Purpose, RevocationMode, Status, ValidationInput,
     ValidationResult, ValidityState, Verdict, revocation,
@@ -95,6 +96,7 @@ pub(crate) fn validate_path_at(
     path: &CandidatePath,
     input: &ValidationInput,
     depth: u8,
+    cache: &RevocationCache,
 ) -> ValidationResult {
     let anchors_label = input.anchors.label().to_string();
     // P[1..n]: from the certificate below the anchor down to the target.
@@ -148,7 +150,7 @@ pub(crate) fn validate_path_at(
         let link = if i == 0 && anchor.is_none() {
             topmost_without_anchor(c, input, &mut checks)
         } else {
-            linked_to_issuer(c, &state, input, anchor, depth, &mut checks)
+            linked_to_issuer(c, &state, input, anchor, depth, cache, &mut checks)
         };
         checks.push(validity_check(c, input.time));
 
@@ -282,6 +284,7 @@ fn linked_to_issuer(
     input: &ValidationInput,
     anchor: Option<&Arc<Certificate>>,
     depth: u8,
+    cache: &RevocationCache,
     checks: &mut Vec<Check>,
 ) -> Option<LinkStatus> {
     let (check, link) = signature_check(
@@ -310,6 +313,7 @@ fn linked_to_issuer(
         input,
         anchor,
         depth,
+        cache,
     ));
     Some(link)
 }

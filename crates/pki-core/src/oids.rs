@@ -86,6 +86,7 @@ pub const REASON_CODE: O = o("2.5.29.21");
 pub const INVALIDITY_DATE: O = o("2.5.29.24");
 pub const CERTIFICATE_ISSUER: O = o("2.5.29.29");
 pub const HOLD_INSTRUCTION_CODE: O = o("2.5.29.23");
+pub const EXPIRED_CERTS_ON_CRL: O = o("2.5.29.60");
 
 // Extended key usages
 pub const ANY_EXTENDED_KEY_USAGE: O = o("2.5.29.37.0");

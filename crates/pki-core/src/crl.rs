@@ -113,6 +113,8 @@ pub struct Crl {
     index: Vec<u32>,
     /// Per entry, how many redundant leading serial bytes to skip (at most 63).
     skips: Vec<u8>,
+    /// SHA-256 of `der`, computed once at parse time.
+    sha256: [u8; 32],
     /// Some entry has a certificateIssuer extension.
     indirect_entries: bool,
     /// Some entry has a critical extension Rusty ASN.1 doesn't understand.
@@ -224,6 +226,7 @@ fn parse_crl(der: &[u8]) -> Result<Crl, ParseError> {
         signature,
         index,
         skips,
+        sha256: Sha256::digest(der).into(),
         indirect_entries,
         unknown_critical_entry_ext,
     })
@@ -270,8 +273,22 @@ impl Crl {
             .min_by_key(|e| e.revocation_date)
     }
 
+    /// The SHA-256 of the CRL as parsed. Like the serial index, it is
+    /// computed at parse time: a parsed CRL is treated as immutable.
     pub fn fingerprint_sha256(&self) -> [u8; 32] {
-        Sha256::digest(&self.der).into()
+        self.sha256
+    }
+
+    /// The ExpiredCertsOnCRL extension (RFC 5280 §5.2.7): from this time on,
+    /// the CRL keeps listing revoked certificates after they expire.
+    pub fn expired_certs_on_crl(&self) -> Result<Option<DateTime<Utc>>, ParseError> {
+        let Some(e) = self.extension(&oids::EXPIRED_CERTS_ON_CRL) else {
+            return Ok(None);
+        };
+        let mut r = DerReader::new(&e.value);
+        let t = r.read_tag(0x18)?;
+        r.expect_end()?;
+        read_time(&t).map(Some)
     }
 
     /// Whether some entry has a certificateIssuer extension, which makes this

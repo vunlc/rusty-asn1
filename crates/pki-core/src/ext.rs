@@ -806,6 +806,13 @@ impl Crl {
     pub fn is_delta(&self) -> bool {
         self.extension(&oids::DELTA_CRL_INDICATOR).is_some()
     }
+
+    /// The keyIdentifier of the authority key identifier extension. A hint
+    /// for finding the CRL's signer, never a security check.
+    pub fn authority_key_id(&self) -> Option<Vec<u8>> {
+        let e = self.extension(&oids::AUTHORITY_KEY_IDENTIFIER)?;
+        decode_aki(&e.value).ok().flatten()
+    }
 }
 
 // ----- display -----

@@ -197,6 +197,10 @@ sign leaf-nc-outside.pem nc-outside.example.test leaf.key nc_out_ext 0x1007 int-
 # A separate CRL signing key for the Issuing CA's name, certified by the root.
 genkey crlsign.key EC ec_paramgen_curve:P-384
 sign int-crlsigner.pem 'Rusty Test Issuing CA' crlsign.key crlsigner_ext 0x08 root.pem root.key -sha256
+# The same CRL signing key, certified instead by a second, unrelated root.
+genkey other-root.key EC ec_paramgen_curve:P-256
+sign other-root.pem 'Rusty Other Root CA' other-root.key root_ext 0x09 - - -sha256
+sign int-crlsigner-other.pem 'Rusty Test Issuing CA' crlsign.key crlsigner_ext 0x0A other-root.pem other-root.key -sha256
 
 # Fingerprints, as `openssl x509 -fingerprint` prints them.
 "$O" x509 -in leaf.pem -noout -fingerprint -sha256 > leaf.sha256
@@ -330,7 +334,7 @@ printf "$(printf '\\%03o' "$flipped")" >> sig-p256-tampered.der
 # ---- publish ------------------------------------------------------------------------------------
 
 for f in root int leaf leaf-revoked leaf-critical-unknown int2 leaf2 int-policymap \
-    leaf-policymap int-nc int-crlsigner leaf-nc-ok leaf-nc-excluded leaf-nc-outside ocsp-responder \
+    leaf-policymap int-nc int-crlsigner other-root int-crlsigner-other leaf-nc-ok leaf-nc-excluded leaf-nc-outside ocsp-responder \
     old-1950 sig-rsa-sha1 sig-rsa-pss sig-p256 sig-p384 sig-p521 sig-secp256k1 \
     sig-brainpool256 sig-brainpool384 sig-ed25519 sig-ed448 sig-dsa; do
     cp "$f.pem" "$OUT/$f.pem"
