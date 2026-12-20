@@ -1,7 +1,7 @@
 //! UTCTime and GeneralizedTime as UTC instants (years 1950 to 9999).
 
 use crate::{ParseError, der_util::Tlv};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 
 fn err(detail: &str) -> ParseError {
     ParseError {
@@ -71,6 +71,23 @@ pub fn read_time(tlv: &Tlv) -> Result<DateTime<Utc>, ParseError> {
     }
 }
 
+/// `99991231235959Z`: RFC 5280 §4.1.2.5 "no well-defined expiration date".
+pub const NO_WELL_DEFINED_EXPIRY: &str = "99991231235959Z";
+
+pub fn no_well_defined_expiry() -> DateTime<Utc> {
+    parse_generalized_time(NO_WELL_DEFINED_EXPIRY.as_bytes()).expect("a valid constant")
+}
+
+/// DER time: UTCTime for years 1950 to 2049, GeneralizedTime otherwise.
+/// Fractions of a second are dropped.
+pub fn encode_time(t: DateTime<Utc>) -> Vec<u8> {
+    if (1950..2050).contains(&t.year()) {
+        crate::der_write::tlv(0x17, t.format("%y%m%d%H%M%SZ").to_string().as_bytes())
+    } else {
+        crate::der_write::tlv(0x18, t.format("%Y%m%d%H%M%SZ").to_string().as_bytes())
+    }
+}
+
 pub fn display(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M:%S UTC").to_string()
 }
@@ -136,5 +153,27 @@ mod tests {
         assert!(read_time(&r.read().unwrap()).is_ok());
         let mut r = DerReader::new(b"\x04\x01a");
         assert!(read_time(&r.read().unwrap()).is_err());
+    }
+
+    #[test]
+    fn time_encoding_boundaries() {
+        use crate::der_util::DerReader;
+        let at = |s: &[u8]| parse_generalized_time(s).unwrap();
+        let cases = [
+            (at(b"20491231235959Z"), b"\x17\x0d491231235959Z".to_vec()),
+            (at(b"20500101000000Z"), b"\x18\x0f20500101000000Z".to_vec()),
+            (at(b"19500101000000Z"), b"\x17\x0d500101000000Z".to_vec()),
+            (
+                no_well_defined_expiry(),
+                b"\x18\x0f99991231235959Z".to_vec(),
+            ),
+        ];
+        for (t, want) in cases {
+            let der = encode_time(t);
+            assert_eq!(der, want);
+            assert_eq!(read_time(&DerReader::new(&der).read().unwrap()).unwrap(), t);
+        }
+        let frac = at(b"20260601120000.987Z");
+        assert_eq!(encode_time(frac), b"\x17\x0d260601120000Z");
     }
 }

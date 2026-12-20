@@ -30,17 +30,26 @@ const-oid = "=0.10.3"
 x509-cert = { version = "=0.3.2", default-features = false, features = ["std"] }
 x509-ocsp = { version = "=0.3.0-rc.1", features = ["std"] }
 rsa = { version = "=0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
-p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
-p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
-p521 = { version = "=0.14.1", default-features = false, features = ["ecdsa", "std"] }
-k256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std", "pkcs8"] }
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std", "pkcs8"] }
+p521 = { version = "=0.14.1", default-features = false, features = ["ecdsa", "std", "pkcs8"] }
+k256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std", "pkcs8"] }
 bp256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "arithmetic", "std"] }
 bp384 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "arithmetic", "std"] }
-ecdsa = { version = "=0.17.1", default-features = false, features = ["algorithm", "der", "digest", "std"] }
-ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "alloc"] }
+ecdsa = { version = "=0.17.1", default-features = false, features = ["algorithm", "der", "digest", "std", "pkcs8"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "alloc", "digest", "rand_core", "pkcs8", "zeroize"] }
 dsa = { version = "=0.7.0", default-features = false }
 crypto-bigint = { version = "=0.7.12", features = ["alloc"] }
 signature = { version = "=3.0.0", features = ["alloc", "digest"] }
 rustls-native-certs = "=0.8.5"
 ureq = { version = "=3.6.0", default-features = false }
 tempfile = "3"
+getrandom = { version = "=0.4.4", features = ["sys_rng"] }
+pkcs8 = { version = "=0.11.0", features = ["std", "encryption", "3des", "sha1-insecure"] }
+pkcs5 = { version = "=0.8.1", features = ["alloc", "pbes2", "3des", "sha1-insecure"] }
+hmac = "=0.13.0"
+aes = "=0.9.4"
+cbc = { version = "=0.2.1", features = ["alloc"] }
+des = "=0.9.0"
+rc2 = "=0.9.0"
+zeroize = { version = "=1.9.2", features = ["alloc"] }

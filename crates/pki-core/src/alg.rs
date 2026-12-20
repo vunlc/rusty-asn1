@@ -13,6 +13,17 @@ pub struct AlgorithmId {
     pub params: Option<Vec<u8>>,
 }
 
+impl AlgorithmId {
+    /// The AlgorithmIdentifier SEQUENCE: the OID, then the raw parameters when present.
+    pub fn to_der(&self) -> Vec<u8> {
+        let oid = crate::der_write::oid(&self.oid);
+        match &self.params {
+            Some(p) => crate::der_write::seq(&[&oid, p]),
+            None => crate::der_write::seq(&[&oid]),
+        }
+    }
+}
+
 pub fn read_algorithm(tlv: &Tlv) -> Result<AlgorithmId, ParseError> {
     if tlv.tag != 0x30 {
         return Err(ParseError {
@@ -98,6 +109,20 @@ mod tests {
     use super::*;
     use crate::cert::Certificate;
     use crate::test_util::fixture;
+
+    #[test]
+    fn to_der_encodes_oid_and_params() {
+        let a = AlgorithmId {
+            oid: oids::SHA256_WITH_RSA,
+            params: Some(vec![5, 0]),
+        };
+        assert_eq!(hex::encode(a.to_der()), "300d06092a864886f70d01010b0500");
+        let b = AlgorithmId {
+            oid: oids::ED25519,
+            params: None,
+        };
+        assert_eq!(hex::encode(b.to_der()), "300506032b6570");
+    }
 
     fn alg(f: &str) -> AlgorithmId {
         Certificate::from_der(&fixture(f)).unwrap().signature_alg
