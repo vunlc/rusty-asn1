@@ -71,18 +71,19 @@ fn toasts(app: &mut RustyApp, ctx: &egui::Context) {
         .map(|t| TOAST_SECONDS - (now - t.shown_at.unwrap_or(now)))
         .fold(f64::MAX, f64::min);
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(next_expiry.max(0.05)));
+    // Sized to the toasts, at the bottom right, and never taking clicks: what is under the area stays
+    // clickable while a toast shows. The newest toast is at the bottom.
     egui::Area::new(egui::Id::NULL.with("toasts"))
         .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -32.0))
         .order(egui::Order::Foreground)
+        .interactable(false)
         .show(ctx, |ui| {
-            ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
-                for toast in app.toasts.iter().rev() {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_max_width(360.0);
-                        ui.label(&toast.text);
-                    });
-                }
-            });
+            for toast in &app.toasts {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(360.0);
+                    ui.label(&toast.text);
+                });
+            }
         });
 }
 

@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use egui_kittest::kittest::Queryable;
 use pki_core::privkey::{KeyAlgorithm, PrivateKey};
 use pki_core::workspace::ExportFormat;
 use rusty_asn1::app::Screen;
@@ -122,7 +123,10 @@ fn rescan_on_focus_picks_up_new_files() {
     assert!(status.contains("0 certificates"), "{status}");
     set_focus(&mut h, true);
     let status = workspace::status_text(h.state()).unwrap();
-    assert!(status.contains("· 1 certificate ·"), "{status}");
+    assert_eq!(
+        status,
+        "~/ws · 0 keys · 1 certificate · 0 requests · 0 CRLs"
+    );
     assert!(has(&h, &status), "the status bar shows it");
 }
 
@@ -430,4 +434,36 @@ fn pkcs12_view_imports_into_workspace() {
     click_last(&mut h, "Certificates");
     click_last(&mut h, "Import into workspace…");
     assert!(has(&h, "Password for int.p12"));
+}
+
+#[test]
+fn a_toast_doesnt_swallow_clicks_on_centred_buttons() {
+    let mut h = harness();
+    light(&mut h);
+    transfer::import_path(h.state_mut(), &fixture_path("root.pem"));
+    h.run();
+    assert!(has(&h, "Open a workspace first, then import."));
+    // A real pointer click in the middle of the button, as a user makes it.
+    let center = h.get_by_label("Paste text").rect().center();
+    h.hover_at(center);
+    h.run();
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run();
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run();
+    assert!(
+        has(&h, "Open a workspace first, then import."),
+        "the toast still shows"
+    );
+    assert_eq!(h.state().tabs.len(), 1, "the click reached the button");
 }

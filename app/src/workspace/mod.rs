@@ -45,6 +45,9 @@ pub struct WsState {
     /// Where the screens are drawn this frame (right of the sidebar, above the status bar), for the side
     /// panels drawn over them (`side_panel`).
     pub screen_rect: Option<egui::Rect>,
+    /// The folder paths show as `~`; `None` is the user's home folder. Tests set it to their temp folder,
+    /// so the status bar (and snapshots) read the same on every run.
+    pub home: Option<PathBuf>,
 }
 
 /// The screens that show the workspace and nothing else.
@@ -127,10 +130,12 @@ fn set_open(app: &mut RustyApp, ws: Option<Workspace>) {
     }
     let was_focused = app.ws.was_focused;
     let screen_rect = app.ws.screen_rect;
+    let home = app.ws.home.take();
     app.ws = WsState {
         open: ws,
         was_focused,
         screen_rect,
+        home,
         ..Default::default()
     };
 }
@@ -206,7 +211,14 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 /// `path`, with the home folder shown as `~`, escaped.
 pub fn shown_path(path: &Path) -> String {
-    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    shown_path_from(path, None)
+}
+
+/// `path`, with `home` (else the user's home folder) shown as `~`, escaped.
+pub fn shown_path_from(path: &Path, home: Option<&Path>) -> String {
+    let home = home
+        .map(Path::to_path_buf)
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()));
     let text = match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~/{}", rest.display()),
@@ -220,7 +232,7 @@ pub fn status_text(app: &RustyApp) -> Option<String> {
     let ws = app.ws.open.as_ref()?;
     Some(format!(
         "{} · {} · {} · {} · {}",
-        shown_path(&ws.root),
+        shown_path_from(&ws.root, app.ws.home.as_deref()),
         count(ws.keys.len(), "key", "keys"),
         count(ws.certs.len(), "certificate", "certificates"),
         count(ws.requests.len(), "request", "requests"),

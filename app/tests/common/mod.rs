@@ -98,9 +98,12 @@ pub fn light(h: &mut Harness) {
     }
 }
 
-/// Open a new workspace `ws` in a temp folder, with the clock at 2026-06-01. Returns its folder.
+/// Open a new workspace `ws` in a temp folder, with the clock at 2026-06-01. Returns its folder. The temp
+/// folder is shown as `~`, so the status bar reads `~/ws · …` on every run.
 pub fn with_workspace(h: &mut Harness) -> PathBuf {
-    let dir = temp_dir().join("ws");
+    let home = temp_dir();
+    let dir = home.join("ws");
+    h.state_mut().ws.home = Some(home);
     h.state_mut().clock = Some(t("2026-06-01"));
     assert!(rusty_asn1::workspace::open_at(h.state_mut(), &dir));
     h.run();
