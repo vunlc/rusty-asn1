@@ -10,6 +10,20 @@ use crate::name::NameKey;
 
 /// A place path building can look for issuers. M3's workspace becomes one more
 /// source next to the pools built from open documents and fetched files.
+///
+/// # Contract
+///
+/// Every source, M3's workspace included, must keep two promises that
+/// validation relies on:
+///
+/// - [`issuers_of`](CertSource::issuers_of) depends only on `cert`'s issuer
+///   name: two certificates whose issuer names match (RFC 5280 §7.1) get the
+///   same answer. Path building shares one lookup by every certificate with
+///   a matching issuer name (`build::LookupCache`), and the separate CRL
+///   signer search caches its result by issuer name.
+/// - Within one validation it is deterministic: asked again, it gives the
+///   same certificates in the same order. So it must not change, or do I/O
+///   whose result may differ, while a validation runs; snapshot first.
 pub trait CertSource: Send + Sync {
     /// Where the certificates come from, shown next to each certificate of a path.
     fn label(&self) -> &str;
