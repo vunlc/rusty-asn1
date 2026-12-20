@@ -16,7 +16,7 @@ use x509_cert::certificate::Rfc5280;
 use x509_cert::serial_number::SerialNumber;
 use x509_ocsp::{
     CertId, CertStatus, OcspGeneralizedTime, OcspRequest, OcspResponse, OcspResponseStatus,
-    Request, ResponseData, TbsRequest, Version,
+    Request, ResponseData, SingleResponse, TbsRequest, Version,
 };
 
 use crate::alg::read_algorithm;
@@ -244,6 +244,24 @@ fn delegated_signer(
         })
 }
 
+/// The answer about `cert` of `issuer` among `responses`. When several
+/// answer about it, a revocation wins, then "unknown", so a response that
+/// contradicts itself never reads as good (final review M2).
+fn single_for<'a>(
+    responses: &'a [SingleResponse],
+    cert: &Certificate,
+    issuer: &Certificate,
+) -> Option<&'a SingleResponse> {
+    responses
+        .iter()
+        .filter(|s| cert_id_matches(&s.cert_id, cert, issuer))
+        .min_by_key(|s| match s.cert_status {
+            CertStatus::Revoked(_) => 0,
+            CertStatus::Unknown(_) => 1,
+            CertStatus::Good(_) => 2,
+        })
+}
+
 /// Checks an OCSPResponse about `cert`, issued by `issuer`, at `time`.
 pub fn check_response(
     der: &[u8],
@@ -279,10 +297,7 @@ pub fn check_response(
             "The OCSP response has a critical extension Rusty ASN.1 doesn't understand.".into(),
         );
     }
-    let single = data
-        .responses
-        .iter()
-        .find(|s| cert_id_matches(&s.cert_id, cert, issuer))
+    let single = single_for(&data.responses, cert, issuer)
         .ok_or_else(|| "The OCSP response is about another certificate.".to_string())?;
     if single
         .single_extensions
@@ -527,5 +542,38 @@ mod tests {
         // No nextUpdate: a day from thisUpdate.
         assert!(is_current(at - h(24), None, at));
         assert!(!is_current(at - h(25), None, at));
+    }
+
+    /// The SingleResponses of a fixture response.
+    fn singles(name: &str) -> Vec<SingleResponse> {
+        let response = OcspResponse::from_der(&raw(name)).unwrap();
+        let inner = response.response_bytes.unwrap().response;
+        let signed = read_basic(inner.as_bytes()).unwrap();
+        ResponseData::from_der(signed.tbs).unwrap().responses
+    }
+
+    #[test]
+    fn a_response_that_contradicts_itself_is_never_good() {
+        // Final review M2: two answers about the same certificate, good and
+        // revoked, in either order.
+        let (leaf, int) = (cert("leaf.pem"), cert("int.pem"));
+        let good = singles("ocsp-good.der").remove(0);
+        let mut revoked = good.clone();
+        revoked.cert_status = singles("ocsp-revoked.der").remove(0).cert_status;
+        let mut unknown = good.clone();
+        unknown.cert_status = CertStatus::Unknown(der::asn1::Null);
+        for responses in [
+            vec![good.clone(), revoked.clone()],
+            vec![revoked.clone(), good.clone()],
+            vec![good.clone(), unknown.clone(), revoked.clone()],
+        ] {
+            let chosen = single_for(&responses, &leaf, &int).unwrap();
+            assert!(matches!(chosen.cert_status, CertStatus::Revoked(_)));
+        }
+        let responses = [good.clone(), unknown];
+        let chosen = single_for(&responses, &leaf, &int).unwrap();
+        assert!(matches!(chosen.cert_status, CertStatus::Unknown(_)));
+        let responses = [good];
+        assert!(single_for(&responses, &cert("leaf-revoked.pem"), &int).is_none());
     }
 }
