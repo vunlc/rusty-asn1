@@ -1203,13 +1203,15 @@ fn verdict_block(ui: &mut Ui, result: &ValidationResult, actions: &mut Vec<Actio
     });
 }
 
-/// Whether fetching could add something: an issuer is missing or revocation wasn't checked.
+/// Whether fetching could add something: an issuer is missing, revocation wasn't checked, or a
+/// revocation check lacks usable evidence (no CRL, or one that is out of date), whatever its status.
 fn could_use_the_network(result: &ValidationResult) -> bool {
     result.certs.iter().any(|r| {
         r.link == Some(LinkStatus::IssuerNotFound)
-            || r.checks
-                .iter()
-                .any(|c| c.kind == CheckKind::Revocation && c.status == Status::NotChecked)
+            || r.checks.iter().any(|c| {
+                c.kind == CheckKind::Revocation
+                    && (c.status == Status::NotChecked || c.missing_evidence)
+            })
     })
 }
 

@@ -1090,3 +1090,61 @@ fn status_bar_never_says_no_network_once_fetched_data_is_used() {
         status(&h)
     );
 }
+
+#[test]
+fn a_stale_crl_offers_fetch_online() {
+    // N4: revocation fails because the fetched CRL has since expired. The
+    // button is offered, and a fetch replaces the stale CRL.
+    let fetcher = |int_crl: &str| {
+        let mut get = std::collections::HashMap::new();
+        get.insert(
+            "http://ca.example.test/int.cer".to_string(),
+            der_of("int.pem"),
+        );
+        get.insert(
+            "http://crl.example.test/int.crl".to_string(),
+            fixture(int_crl),
+        );
+        get.insert(
+            "http://crl.example.test/root.crl".to_string(),
+            fixture("root.crl"),
+        );
+        Arc::new(MapFetcher {
+            get,
+            ..Default::default()
+        })
+    };
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap().keep();
+    let anchor = dir.join("root.pem");
+    std::fs::write(&anchor, fixture("root.pem")).unwrap();
+    {
+        let app = h.state_mut();
+        app.pki.fetcher = fetcher("int-stale.crl");
+        app.settings.validate.trust = TrustPref::AnchorFile;
+        app.settings.validate.anchor_file = Some(anchor);
+        app.settings.validate.purpose = "any".into();
+        app.clock = Some(t("2025-07-01"));
+        validate_view::set_target_from_bytes(app, "leaf.pem".into(), &fixture("leaf.pem")).unwrap();
+    }
+    validate_screen(&mut h);
+    click_validate(&mut h);
+    h.get_by_label("Fetch online…").click();
+    h.run();
+    assert_eq!(verdict(&h), Some(Verdict::Valid));
+
+    h.state_mut().clock = Some(t("2026-06-01"));
+    click_validate(&mut h);
+    assert_eq!(verdict(&h), Some(Verdict::Invalid));
+    assert!(
+        h.query_all_by_label_contains("expired on 2026-01-01")
+            .next()
+            .is_some()
+    );
+    h.state_mut().pki.fetcher = fetcher("int.crl");
+    h.get_by_label("Fetch online…").click();
+    h.run();
+    assert_eq!(verdict(&h), Some(Verdict::Valid));
+    // The stale int.crl again, and the leaf's OCSP responder (404 here); root.crl is current.
+    assert_eq!(h.state().pki.validate.fetched.requests(), 2);
+}
