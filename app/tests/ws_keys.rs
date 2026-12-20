@@ -1,0 +1,225 @@
+//! M3 Task 11: the Keys screen.
+
+mod common;
+
+use common::*;
+use egui::accesskit::Role;
+use egui_kittest::kittest::Queryable;
+use pki_core::privkey::{KeyAlgorithm, PrivateKey};
+use rusty_asn1::app::Screen;
+use rusty_asn1::workspace::{self, keys_view};
+
+fn type_into(h: &mut Harness, label: &str, text: &str) {
+    h.get_by_role_and_label(Role::TextInput, label).click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, label)
+        .type_text(text);
+    h.run();
+}
+
+fn last_toast(h: &Harness) -> String {
+    h.state()
+        .toasts
+        .last()
+        .map(|t| t.text.clone())
+        .unwrap_or_default()
+}
+
+fn keys_screen(h: &mut Harness) {
+    click_sidebar(h, "Keys");
+    // The one-time notice would shift the layout of every test.
+    h.state_mut().settings.workspaces.key_notice_seen = true;
+    clear_toasts(h);
+}
+
+/// The toast about the new workspace spreads over the middle of the window and would take the clicks.
+fn clear_toasts(h: &mut Harness) {
+    h.state_mut().toasts.clear();
+    h.run();
+}
+
+#[test]
+fn generate_key_from_panel() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    light(&mut h);
+    keys_screen(&mut h);
+    assert!(has(&h, "No keys yet"));
+    click_last(&mut h, "New key");
+    assert!(has(&h, "Generate"));
+    type_into(&mut h, "Name", "api");
+    h.get_by_role_and_label(Role::ComboBox, "Type").click();
+    h.run();
+    h.get_by_label("EC P-256").click();
+    h.run();
+    click_last(&mut h, "Generate");
+    h.run();
+    assert_eq!(last_toast(&h), "Generated api.");
+    assert!(has(&h, "api"));
+    assert!(has(&h, "EC"));
+    assert!(has(&h, "P-256"));
+    assert!(!has(&h, "Generate"), "the panel closed");
+    let file = dir.join("keys/api.pem");
+    assert!(file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(has(&h, "0600"));
+    }
+    assert!(has(&h, "Permissions"));
+    assert!(has(&h, "PKCS#8 PEM"));
+}
+
+#[test]
+fn name_is_required() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    keys_screen(&mut h);
+    click_last(&mut h, "New key");
+    click_last(&mut h, "Generate");
+    assert!(has(&h, "Enter a name."));
+    assert_eq!(std::fs::read_dir(dir.join("keys")).unwrap().count(), 0);
+    assert!(h.state().ws.keys.generating.is_none());
+}
+
+#[test]
+fn used_by_counts() {
+    let mut h = harness();
+    let (_root_key, _root, leaf_key, _leaf) = with_ca_and_leaf(&mut h);
+    keys_screen(&mut h);
+    assert!(has(&h, "1 certificate"));
+    h.state_mut().ws.keys.selected = Some(leaf_key);
+    h.run();
+    assert!(has(&h, "Used by"));
+    assert!(
+        h.query_all_by_label("api.example.test").count() >= 1,
+        "the detail lists the certificate"
+    );
+}
+
+#[test]
+fn verify_only_and_locked_pills() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    keys_screen(&mut h);
+    std::fs::create_dir_all(dir.join("keys")).unwrap();
+    std::fs::copy(fixture_path("m3/dsa2048.key"), dir.join("keys/dsa2048.key")).unwrap();
+    let enc = dir.join("keys/p256-enc-aes256.key");
+    std::fs::copy(fixture_path("m3/p256-enc-aes256.key"), &enc).unwrap();
+    let before = std::fs::read(&enc).unwrap();
+    workspace::rescan(h.state_mut());
+    clear_toasts(&mut h);
+    assert!(has(&h, "verify only"));
+    assert!(has(&h, "locked"));
+    let id = {
+        let ws = h.state().ws.open.as_ref().unwrap();
+        keys_view::rows(ws, "")
+            .into_iter()
+            .find(|id| ws.display_name(id) == "p256-enc-aes256")
+            .unwrap()
+    };
+    h.state_mut().ws.keys.selected = Some(id);
+    h.run();
+    click_last(&mut h, "Unlock…");
+    assert!(h.state().modal_open());
+    h.get_by_role_and_label(Role::PasswordInput, "Password")
+        .click();
+    h.run();
+    h.get_by_role_and_label(Role::PasswordInput, "Password")
+        .type_text("rusty-test");
+    h.run();
+    click_last(&mut h, "Unlock");
+    assert_eq!(last_toast(&h), "Unlocked p256-enc-aes256 for this session.");
+    assert!(!has(&h, "locked"));
+    assert!(has(&h, "verify only"));
+    assert_eq!(std::fs::read(&enc).unwrap(), before);
+}
+
+#[test]
+fn filter_keys() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    add_key(&mut h, "api", KeyAlgorithm::P256);
+    add_key(&mut h, "mail", KeyAlgorithm::P256);
+    keys_screen(&mut h);
+    assert!(has(&h, "api") && has(&h, "mail"));
+    type_into(&mut h, "Filter keys", "mai");
+    assert!(has(&h, "mail"));
+    assert!(!has(&h, "api"));
+    let ws = h.state().ws.open.as_ref().unwrap();
+    assert_eq!(keys_view::rows(ws, "mai").len(), 1);
+    assert_eq!(keys_view::rows(ws, "p-256").len(), 2, "matches the type");
+    assert_eq!(keys_view::rows(ws, "").len(), 2);
+}
+
+#[test]
+fn rows_are_sorted_by_name_ignoring_case() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    add_key(&mut h, "beta", KeyAlgorithm::P256);
+    add_key(&mut h, "Alpha", KeyAlgorithm::P256);
+    add_key(&mut h, "gamma", KeyAlgorithm::P256);
+    let ws = h.state().ws.open.as_ref().unwrap();
+    let names: Vec<String> = keys_view::rows(ws, "")
+        .iter()
+        .map(|id| ws.display_name(id))
+        .collect();
+    assert_eq!(names, ["Alpha", "beta", "gamma"]);
+}
+
+#[test]
+fn used_by_links_switch_screen() {
+    let mut h = harness();
+    let (_root_key, _root, leaf_key, _leaf) = with_ca_and_leaf(&mut h);
+    keys_screen(&mut h);
+    h.state_mut().ws.keys.selected = Some(leaf_key);
+    h.run();
+    h.get_by_label("api.example.test").click();
+    h.run();
+    assert_eq!(h.state().screen, Screen::Certificates);
+}
+
+/// A key from the generated fixtures, so the snapshot's fingerprints don't change between runs.
+fn add_fixture_key(h: &mut Harness, name: &str, fixture_name: &str) -> pki_core::workspace::ItemId {
+    let now = h.state().now();
+    let pem = fixture(fixture_name);
+    let blocks = pki_core::pem::parse_blocks(&pem).unwrap();
+    let key = PrivateKey::from_pem_block(&blocks[0]).unwrap().key;
+    h.state_mut()
+        .ws
+        .open
+        .as_mut()
+        .unwrap()
+        .add_key(name, key, now)
+        .unwrap()
+}
+
+#[test]
+fn keys_screen_snapshot() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    light(&mut h);
+    add_fixture_key(&mut h, "example-root-ca", "m3/rsa2048.key");
+    let api = add_fixture_key(&mut h, "api.example.com", "m3/p256.key");
+    add_fixture_key(&mut h, "intranet.example.com", "m3/ed25519.key");
+    click_sidebar(&mut h, "Keys");
+    clear_toasts(&mut h);
+    h.state_mut().ws.keys.selected = Some(api);
+    h.state_mut()
+        .ws
+        .open
+        .as_mut()
+        .unwrap()
+        .set_comment(&api, "Rotated Feb 2026")
+        .unwrap();
+    h.run();
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+    // The status bar shows the temporary folder's path, which differs from run to run.
+    h.snapshot_options(
+        "keys_screen",
+        &egui_kittest::SnapshotOptions::new().max_failed_pixels(4000),
+    );
+}
