@@ -17,6 +17,7 @@ pub mod pem;
 pub mod report;
 pub mod sig;
 pub mod source;
+pub mod spec;
 pub mod store;
 pub mod time;
 pub mod trust;
