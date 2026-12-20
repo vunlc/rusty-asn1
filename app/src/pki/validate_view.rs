@@ -53,6 +53,8 @@ pub struct ValidateState {
     pub pending: Option<Pending>,
     /// Whether `result` was made for the current time (not a chosen date).
     result_at_now: bool,
+    /// The inputs `result` (or the running job) was made from; the result is dropped when they change.
+    result_key: Option<InputsKey>,
     job: Option<super::Job<Finished>>,
 }
 
@@ -72,8 +74,38 @@ impl Default for ValidateState {
             validated_at: None,
             pending: None,
             result_at_now: true,
+            result_key: None,
             job: None,
         }
+    }
+}
+
+/// Everything a validation depends on that the user can change on this screen.
+#[derive(Clone, PartialEq)]
+struct InputsKey {
+    target: Option<(String, usize, Option<u64>)>,
+    purpose: String,
+    trust: TrustPref,
+    anchor_file: Option<std::path::PathBuf>,
+    hostname: String,
+    at_now: bool,
+    at_text: String,
+    session_anchors: usize,
+}
+
+fn inputs_key(st: &ValidateState, prefs: &crate::state::ValidatePrefs) -> InputsKey {
+    InputsKey {
+        target: st
+            .target
+            .as_ref()
+            .map(|t| (t.name.clone(), t.leaf, t.tab_uid)),
+        purpose: prefs.purpose.clone(),
+        trust: prefs.trust,
+        anchor_file: prefs.anchor_file.clone(),
+        hostname: st.hostname.trim().to_string(),
+        at_now: st.at_now,
+        at_text: st.at_text.trim().to_string(),
+        session_anchors: st.session_anchors.len(),
     }
 }
 
@@ -193,15 +225,21 @@ fn file_name(path: &Path) -> String {
     )
 }
 
+/// A file name or tab name for display: escaped, so a name with bidi or control characters can't mislead.
+fn shown(name: &str) -> String {
+    pki_core::escape_text(name)
+}
+
 const NO_ANCHOR_FILE: &str = "Choose an anchor file first.";
 
 /// The anchors of the chosen anchor file, read once.
 fn anchor_file_certs(app: &mut RustyApp) -> Result<Vec<Arc<Certificate>>, String> {
-    if app.pki.validate.anchor_certs.is_none() {
+    // A failed read is tried again each time: the user may have fixed the file.
+    if !matches!(app.pki.validate.anchor_certs, Some(Ok(_))) {
         let loaded = match app.settings.validate.anchor_file.clone() {
             None => Err(NO_ANCHOR_FILE.to_string()),
             Some(path) => crate::app::read_capped(&path)
-                .map_err(|e| format!("Couldn't read {}: {e}.", file_name(&path)))
+                .map_err(|e| format!("Couldn't read {}: {e}.", shown(&file_name(&path))))
                 .and_then(|bytes| anchors_from_bytes(&bytes)),
         };
         app.pki.validate.anchor_certs = Some(loaded);
@@ -214,7 +252,8 @@ fn anchor_file_certs(app: &mut RustyApp) -> Result<Vec<Arc<Certificate>>, String
 }
 
 fn os_roots(app: &mut RustyApp) -> Result<Arc<Vec<Arc<Certificate>>>, String> {
-    if app.pki.validate.os_roots.is_none() {
+    // A failed load is tried again each time.
+    if !matches!(app.pki.validate.os_roots, Some(Ok(_))) {
         let loaded = app.pki.roots.load().map(Arc::new);
         app.pki.validate.os_roots = Some(loaded);
     }
@@ -253,6 +292,11 @@ pub fn run(app: &mut RustyApp) {
     let Some(target) = app.pki.validate.target.clone() else {
         return;
     };
+    // Whatever happens next, the previous verdict is not on screen any more: a failed or running
+    // validation must never sit next to an old "Valid".
+    let key = inputs_key(&app.pki.validate, &app.settings.validate);
+    clear_result(&mut app.pki.validate);
+    app.pki.validate.result_key = Some(key);
     let PkiObject::Certificate(leaf) = &target.extracted.items[target.leaf].object else {
         return;
     };
@@ -332,6 +376,13 @@ pub fn run(app: &mut RustyApp) {
     poll(app);
 }
 
+fn clear_result(st: &mut ValidateState) {
+    st.result = None;
+    st.validated_at = None;
+    st.result_key = None;
+    st.job = None;
+}
+
 /// Take a finished validation, if there is one.
 fn poll(app: &mut RustyApp) {
     let st = &mut app.pki.validate;
@@ -367,7 +418,7 @@ pub fn export_dialog(app: &mut RustyApp) {
         return;
     };
     match export_report_to(app, &path) {
-        Ok(()) => app.toast(format!("Saved {}", file_name(&path))),
+        Ok(()) => app.toast(format!("Saved {}", shown(&file_name(&path)))),
         Err(e) => app.toast(format!("Couldn't save the report: {e}.")),
     }
 }
@@ -408,11 +459,25 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     egui::Panel::top("validate_bar").show(ui, |ui| {
         top_bar(ui, &mut st, &mut prefs, &mut actions);
     });
+    // A result belongs to the inputs it was made from; once one changes, it is gone (not dimmed).
+    if (st.result.is_some() || st.job.is_some())
+        && st.result_key.as_ref() != Some(&inputs_key(&st, &prefs))
+    {
+        clear_result(&mut st);
+    }
     egui::CentralPanel::default().show(ui, |ui| match (&st.target, &st.result) {
+        (Some(target), _) if st.job.is_some() => {
+            ui.add_space(12.0);
+            ui.label(semibold(shown(&target.name), 18.0));
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Validating…");
+            });
+        }
         (None, _) => ready_state(ui, app, &mut actions),
         (Some(target), None) => {
             ui.add_space(12.0);
-            ui.label(semibold(&target.name, 18.0));
+            ui.label(semibold(shown(&target.name), 18.0));
             ui.label(target.extracted.items[target.leaf].object.display_name());
             ui.horizontal(|ui| {
                 target_buttons(ui, app, "Change…", &mut actions);
@@ -421,7 +486,13 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
             ui.label("Press Validate to check it.");
         }
         (Some(target), Some(result)) => {
-            result_view(ui, result, &target.name, st.result_at_now, &mut actions);
+            result_view(
+                ui,
+                result,
+                &shown(&target.name),
+                st.result_at_now,
+                &mut actions,
+            );
         }
     });
     if prefs != app.settings.validate {
@@ -445,7 +516,9 @@ fn apply(app: &mut RustyApp, action: Action) {
                             app.toast(e);
                         }
                     }
-                    Err(e) => app.toast(format!("Couldn't open {}: {e}.", file_name(&path))),
+                    Err(e) => {
+                        app.toast(format!("Couldn't open {}: {e}.", shown(&file_name(&path))))
+                    }
                 }
             }
         }
@@ -453,7 +526,7 @@ fn apply(app: &mut RustyApp, action: Action) {
         Action::ChooseAnchorFile => {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
                 let loaded = crate::app::read_capped(&path)
-                    .map_err(|e| format!("Couldn't read {}: {e}.", file_name(&path)))
+                    .map_err(|e| format!("Couldn't read {}: {e}.", shown(&file_name(&path))))
                     .and_then(|bytes| anchors_from_bytes(&bytes));
                 if let Err(e) = &loaded {
                     app.toast(e.clone());
@@ -544,10 +617,10 @@ fn top_bar(
             },
         );
         if prefs.trust != TrustPref::OsRoots {
-            let text = prefs
-                .anchor_file
-                .as_deref()
-                .map_or_else(|| "Choose anchor file…".to_string(), file_name);
+            let text = prefs.anchor_file.as_deref().map_or_else(
+                || "Choose anchor file…".to_string(),
+                |p| shown(&file_name(p)),
+            );
             if ui.add(Button::new(text)).clicked() {
                 actions.push(Action::ChooseAnchorFile);
             }
@@ -559,7 +632,7 @@ fn top_bar(
             } else {
                 NO_ANCHOR_FILE
             };
-            let enabled = st.target.is_some() && !needs_file;
+            let enabled = st.target.is_some() && !needs_file && st.job.is_none();
             let button = primary_button("nav-validate", "Validate");
             if ui
                 .add_enabled(enabled, button)
@@ -586,12 +659,12 @@ fn target_buttons(ui: &mut Ui, app: &mut RustyApp, open_label: &str, actions: &m
         actions.push(Action::OpenFile);
     }
     ui.menu_button("Choose from open documents", |ui| {
-        let listed = cert_list::collect(app);
+        let listed = cert_list::cached_listed(app);
         if listed.is_empty() {
             ui.label("No certificates are open.");
         }
-        for l in &listed {
-            let label = format!("{} — {}", l.cert.display_name(), l.tab_name);
+        for l in listed.iter() {
+            let label = format!("{} — {}", l.cert.display_name(), shown(&l.tab_name));
             if ui.button(label).clicked() {
                 actions.push(Action::FromTab(l.tab_uid, l.item));
                 ui.close();
@@ -710,9 +783,11 @@ fn cert_card(
                     Label::new(semibold(report.cert.display_name(), 15.0).color(color)).truncate(),
                 );
                 let subtitle = if report.is_anchor {
-                    format!("Trust anchor ({})", result.anchors_label)
+                    format!("Trust anchor ({})", shown(&result.anchors_label))
                 } else if index == 0 {
                     "Leaf".to_string()
+                } else if report.cert.is_self_issued() {
+                    "Self-issued CA (not trusted)".to_string()
                 } else {
                     "Intermediate CA".to_string()
                 };
@@ -848,5 +923,130 @@ mod tests {
         // The file order is root, leaf, intermediate, leaf again.
         assert_eq!(choose_leaf(&bundle), 1);
         assert_eq!(choose_leaf(&bundle[..1]), 0);
+    }
+
+    fn fixture_bytes(file: &str) -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../crates/pki-core/tests/data/fixtures")
+                .join(file),
+        )
+        .unwrap()
+    }
+
+    /// An app that has just validated bundle.pem against root.pem, with a Valid result on screen.
+    fn validated_app(ctx: &egui::Context, dir: &std::path::Path) -> RustyApp {
+        let anchor = dir.join("root.pem");
+        std::fs::write(&anchor, fixture_bytes("root.pem")).unwrap();
+        let mut app = RustyApp::new_for_test(ctx, dir.join("config"));
+        app.settings.validate.trust = TrustPref::AnchorFile;
+        app.settings.validate.anchor_file = Some(anchor);
+        app.settings.validate.purpose = "tls-server".into();
+        app.clock = Some(parse_at("2026-06-01").unwrap());
+        set_target_from_bytes(&mut app, "bundle.pem".into(), &fixture_bytes("bundle.pem")).unwrap();
+        app.pki.validate.hostname = "api.example.test".into();
+        run(&mut app);
+        assert_eq!(
+            app.pki.validate.result.as_ref().map(|r| r.verdict),
+            Some(Verdict::Valid)
+        );
+        app
+    }
+
+    #[test]
+    fn an_unreadable_anchor_file_leaves_no_old_valid_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = validated_app(&egui::Context::default(), dir.path());
+        app.settings.validate.anchor_file = Some(dir.path().join("gone.pem"));
+        app.pki.validate.anchor_certs = None;
+        run(&mut app);
+        assert!(app.pki.validate.result.is_none());
+        assert!(app.pki.validate.validated_at.is_none());
+        assert!(!app.toasts.is_empty());
+    }
+
+    #[test]
+    fn a_bad_date_leaves_no_old_valid_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = validated_app(&egui::Context::default(), dir.path());
+        app.pki.validate.at_now = false;
+        app.pki.validate.at_text = "19/12/2026".into();
+        run(&mut app);
+        assert!(app.pki.validate.result.is_none());
+        assert_eq!(app.pki.validate.at_error.as_deref(), Some(AT_ERROR));
+    }
+
+    #[test]
+    fn a_failed_read_is_tried_again_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = validated_app(&egui::Context::default(), dir.path());
+        let anchor = dir.path().join("later.pem");
+        app.settings.validate.anchor_file = Some(anchor.clone());
+        app.pki.validate.anchor_certs = None;
+        run(&mut app);
+        assert!(app.pki.validate.result.is_none());
+        std::fs::write(&anchor, fixture_bytes("root.pem")).unwrap();
+        run(&mut app);
+        assert_eq!(
+            app.pki.validate.result.as_ref().map(|r| r.verdict),
+            Some(Verdict::Valid)
+        );
+    }
+
+    #[test]
+    fn a_running_job_shows_validating_and_no_verdict() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(move |cc| validated_app(&cc.egui_ctx, &path));
+        {
+            let app = h.state_mut();
+            app.screen = crate::app::Screen::Validate;
+            // A job that never finishes, started as `run` does: the old result goes first.
+            let key = inputs_key(&app.pki.validate, &app.settings.validate);
+            clear_result(&mut app.pki.validate);
+            app.pki.validate.result_key = Some(key);
+            let ctx = app.ctx.clone();
+            app.pki.validate.job = Some(super::super::spawn(
+                &super::super::JobRunner::Threaded,
+                &ctx,
+                || -> Finished {
+                    loop {
+                        std::thread::park();
+                    }
+                },
+            ));
+        }
+        // The spinner repaints forever, so the harness is stepped, not run to rest.
+        h.run_steps(3);
+        assert!(h.query_all_by_label("Validating…").next().is_some());
+        for old in ["Valid", "Validation failed", "Signature verified"] {
+            assert!(h.query_all_by_label(old).next().is_none(), "{old} is shown");
+        }
+        // And the button is off while it runs.
+        let button = h
+            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Validate")
+            .last()
+            .unwrap();
+        assert!(button.accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn changing_an_input_drops_the_result() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(move |cc| validated_app(&cc.egui_ctx, &path));
+        h.state_mut().screen = crate::app::Screen::Validate;
+        h.run();
+        assert!(h.query_all_by_label("Signature verified").next().is_some());
+        h.state_mut().pki.validate.hostname = "other.example.test".into();
+        h.run();
+        assert!(h.state().pki.validate.result.is_none());
+        assert!(h.query_all_by_label("Signature verified").next().is_none());
     }
 }

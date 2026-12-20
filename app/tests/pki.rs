@@ -285,6 +285,7 @@ fn filter_narrows_list() {
     assert!(has(&h, "Rusty Test Issuing CA"));
     // The filter also matches issuers, so the leaf issued by the Issuing CA stays; the root does not.
     assert!(h.query_by_label("Rusty Test Root CA").is_none());
+    assert!(has(&h, "api.example.test"));
 }
 
 #[test]
@@ -310,7 +311,6 @@ fn click_sidebar(h: &mut egui_kittest::Harness<'static, RustyApp>, label: &str) 
 // ---- Task 17: Validate screen ----
 
 use pki_core::trust::FixedRoots;
-use pki_core::validate::Purpose;
 use rusty_asn1::pki::validate_view;
 use rusty_asn1::state::TrustPref;
 
@@ -468,5 +468,4 @@ fn no_certificates_to_validate_is_an_error() {
         validate_view::set_target_from_bytes(h.state_mut(), "req.csr".into(), &fixture("req.csr"))
             .unwrap_err();
     assert_eq!(err, "\"req.csr\" has no certificates to validate.");
-    let _ = Purpose::Any;
 }

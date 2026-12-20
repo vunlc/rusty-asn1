@@ -8,7 +8,6 @@ use chrono::{DateTime, Utc};
 use egui::{Align, Button, Image, Label, Layout, RichText, Sense, TextEdit, Ui, vec2};
 use pki_core::cert::Certificate;
 use pki_core::source::PkiObject;
-use pki_core::store::{CertPool, CertSource};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -27,6 +26,10 @@ pub struct CertListState {
     cache: Option<CacheKey>,
     listed: Arc<Vec<ListedCert>>,
     tree: Option<(CertSort, Arc<Vec<CertNode>>)>,
+    /// Bumped each time `listed` is rebuilt.
+    version: u64,
+    /// The indices a filter shows, sorted: (version, sort, filter text, indices).
+    filtered: Option<(u64, CertSort, String, Arc<Vec<usize>>)>,
 }
 
 type CacheKey = Vec<(u64, u64)>;
@@ -91,31 +94,73 @@ pub fn collect(app: &mut RustyApp) -> Vec<ListedCert> {
 /// parent chain that loops is cut open (the certificate where it was entered becomes a root), and
 /// a certificate that would nest deeper than `MAX_DEPTH` levels is shown as a root instead.
 pub fn hierarchy(certs: &[ListedCert], sort: CertSort) -> Vec<CertNode> {
+    hierarchy_counted(certs, sort, &mut 0)
+}
+
+/// How many certificates sharing a name bucket are looked at, at most, to find one certificate's issuer.
+const MAX_ISSUER_PROBES: usize = 16;
+
+/// A coarse, case- and spacing-insensitive form of a name. Names that `matches` always get the same key;
+/// names that share one are then compared with `matches`.
+fn name_bucket(name: &pki_core::name::Name) -> String {
+    let mut out = format!("{}:", name.rdns.len());
+    for rdn in &name.rdns {
+        let mut parts: Vec<String> = rdn
+            .0
+            .iter()
+            .filter_map(|atv| atv.text())
+            .map(|t| {
+                t.chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect()
+            })
+            .collect();
+        parts.sort();
+        out.push_str(&parts.join(","));
+        out.push('/');
+    }
+    out
+}
+
+/// `hierarchy`, also counting every issuer comparison and index probe in `work`.
+fn hierarchy_counted(certs: &[ListedCert], sort: CertSort, work: &mut usize) -> Vec<CertNode> {
     let n = certs.len();
-    let pool = CertPool::new("listed", certs.iter().map(|l| l.cert.clone()).collect());
-    let by_fingerprint: HashMap<[u8; 32], usize> = certs
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (l.fingerprint, i))
-        .collect();
+    // Subject index, built once: name bucket -> certificates, and (bucket, subject key id) -> first one.
+    let mut by_bucket: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_ski: HashMap<(String, Vec<u8>), usize> = HashMap::new();
+    for (i, listed) in certs.iter().enumerate() {
+        let bucket = name_bucket(&listed.cert.subject);
+        if let Some(ski) = listed.cert.subject_key_id() {
+            by_ski.entry((bucket.clone(), ski)).or_insert(i);
+        }
+        by_bucket.entry(bucket).or_default().push(i);
+    }
     let mut parent: Vec<Option<usize>> = vec![None; n];
     for (i, listed) in certs.iter().enumerate() {
         let cert = &listed.cert;
         if cert.is_self_issued() {
             continue;
         }
-        let candidates: Vec<usize> = pool
-            .issuers_of(cert)
-            .iter()
-            .filter_map(|c| by_fingerprint.get(&c.fingerprint_sha256()).copied())
-            .filter(|&j| j != i)
-            .collect();
-        let aki = cert.authority_key_id();
-        parent[i] = candidates
-            .iter()
-            .copied()
-            .find(|&j| aki.is_some() && certs[j].cert.subject_key_id() == aki)
-            .or_else(|| candidates.first().copied());
+        let bucket = name_bucket(&cert.issuer);
+        let issues_it = |j: usize, work: &mut usize| {
+            *work += 1;
+            j != i && certs[j].cert.subject.matches(&cert.issuer)
+        };
+        // The certificate whose key id is the authority key id, else the first one that matches the name.
+        let by_key = cert.authority_key_id().and_then(|aki| {
+            *work += 1;
+            by_ski.get(&(bucket.clone(), aki)).copied()
+        });
+        parent[i] = by_key.filter(|&j| issues_it(j, work)).or_else(|| {
+            by_bucket.get(&bucket).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .take(MAX_ISSUER_PROBES)
+                    .find(|&j| issues_it(j, work))
+            })
+        });
     }
 
     // Cut loops: walk each chain; meeting a node of the chain being walked closes a loop.
@@ -270,13 +315,15 @@ fn flatten(nodes: &[CertNode], collapsed: &HashSet<[u8; 32]>, certs: &[ListedCer
 }
 
 /// The listed certificates of the open documents, rebuilt only when a document changed.
-fn cached_listed(app: &mut RustyApp) -> Arc<Vec<ListedCert>> {
+pub(crate) fn cached_listed(app: &mut RustyApp) -> Arc<Vec<ListedCert>> {
     let key: CacheKey = app.tabs.iter().map(|t| (t.uid, t.doc_generation)).collect();
     if app.pki.certs.cache.as_ref() != Some(&key) {
         let listed = Arc::new(collect(app));
         app.pki.certs.listed = listed;
         app.pki.certs.cache = Some(key);
         app.pki.certs.tree = None;
+        app.pki.certs.version += 1;
+        app.pki.certs.filtered = None;
     }
     app.pki.certs.listed.clone()
 }
@@ -288,6 +335,8 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
         return;
     }
     let now = app.now();
+    // The state is out of `app` for the rest of the frame: nothing below may call `cached_listed` or
+    // `status_text`, which would see an empty default state and rebuild everything.
     let mut state = std::mem::take(&mut app.pki.certs);
     if !state
         .selected
@@ -415,19 +464,35 @@ fn list_pane(
         };
         flatten(&tree, &state.collapsed, listed)
     } else {
-        let mut flat: Vec<usize> = (0..listed.len())
-            .filter(|&i| matches_filter(&listed[i].cert, &state.filter))
-            .collect();
-        flat.sort_by(|&a, &b| match state.sort {
-            CertSort::Name => listed[a]
-                .cert
-                .display_name()
-                .to_lowercase()
-                .cmp(&listed[b].cert.display_name().to_lowercase()),
-            CertSort::Expiry => listed[a].cert.not_after.cmp(&listed[b].cert.not_after),
+        let current = state.filtered.as_ref().filter(|(version, sort, text, _)| {
+            *version == state.version && *sort == state.sort && *text == state.filter
         });
-        flat.into_iter()
-            .map(|index| Row {
+        let flat = match current {
+            Some((_, _, _, indices)) => indices.clone(),
+            None => {
+                let mut flat: Vec<usize> = (0..listed.len())
+                    .filter(|&i| matches_filter(&listed[i].cert, &state.filter))
+                    .collect();
+                flat.sort_by(|&a, &b| match state.sort {
+                    CertSort::Name => listed[a]
+                        .cert
+                        .display_name()
+                        .to_lowercase()
+                        .cmp(&listed[b].cert.display_name().to_lowercase()),
+                    CertSort::Expiry => listed[a].cert.not_after.cmp(&listed[b].cert.not_after),
+                });
+                let flat = Arc::new(flat);
+                state.filtered = Some((
+                    state.version,
+                    state.sort,
+                    state.filter.clone(),
+                    flat.clone(),
+                ));
+                flat
+            }
+        };
+        flat.iter()
+            .map(|&index| Row {
                 index,
                 depth: 0,
                 has_children: false,
@@ -684,5 +749,32 @@ mod tests {
         assert_eq!(count(&tree), n);
         assert_eq!(deepest(&tree), MAX_DEPTH);
         assert!(tree.len() >= 2);
+    }
+
+    #[test]
+    fn many_certificates_sharing_a_name_cost_linear_work() {
+        // One root, 5,000 CAs that all share one subject, and 5,000 leaves that each name that CA as issuer.
+        let ca_count = 5_000;
+        let mut certs = vec![fake(0, "ROOT", "ROOT")];
+        certs.extend((0..ca_count).map(|i| fake(1 + i as u32, "CA", "ROOT")));
+        certs.extend((0..ca_count).map(|i| fake(10_000 + i as u32, &format!("leaf{i}"), "CA")));
+        let mut work = 0;
+        let tree = hierarchy_counted(&certs, CertSort::Name, &mut work);
+        assert_eq!(count(&tree), certs.len());
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].children.len(), ca_count);
+        // Every leaf hangs under the first CA in the list: none scans the other 4,999.
+        let loaded: Vec<usize> = tree[0]
+            .children
+            .iter()
+            .map(|c| c.children.len())
+            .filter(|&k| k > 0)
+            .collect();
+        assert_eq!(loaded, [ca_count]);
+        assert!(
+            work <= 4 * certs.len(),
+            "{work} comparisons for {} certificates",
+            certs.len()
+        );
     }
 }
