@@ -24,6 +24,42 @@ impl AlgorithmId {
     }
 }
 
+/// A hash a key signs with, for RSA PKCS#1 v1.5 and ECDSA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SigHash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl SigHash {
+    pub const ALL: [SigHash; 3] = [SigHash::Sha256, SigHash::Sha384, SigHash::Sha512];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SigHash::Sha256 => "SHA-256",
+            SigHash::Sha384 => "SHA-384",
+            SigHash::Sha512 => "SHA-512",
+        }
+    }
+}
+
+/// The hash of a `sha*WithRSAEncryption` or `ecdsa-with-SHA*` algorithm this
+/// app can sign with; `None` for any other algorithm.
+pub fn sig_hash_of(alg: &AlgorithmId) -> Option<SigHash> {
+    [
+        (oids::SHA256_WITH_RSA, SigHash::Sha256),
+        (oids::SHA384_WITH_RSA, SigHash::Sha384),
+        (oids::SHA512_WITH_RSA, SigHash::Sha512),
+        (oids::ECDSA_WITH_SHA256, SigHash::Sha256),
+        (oids::ECDSA_WITH_SHA384, SigHash::Sha384),
+        (oids::ECDSA_WITH_SHA512, SigHash::Sha512),
+    ]
+    .into_iter()
+    .find(|(o, _)| *o == alg.oid)
+    .map(|(_, h)| h)
+}
+
 pub fn read_algorithm(tlv: &Tlv) -> Result<AlgorithmId, ParseError> {
     if tlv.tag != 0x30 {
         return Err(ParseError {
@@ -150,6 +186,28 @@ mod tests {
     fn rsa_keeps_explicit_null_and_ed25519_has_none() {
         assert_eq!(alg("sig-rsa-sha1.pem").params, Some(vec![5, 0]));
         assert_eq!(alg("sig-ed25519.pem").params, None);
+    }
+
+    #[test]
+    fn sig_hash_of_rsa_and_ecdsa() {
+        let id = |oid| AlgorithmId { oid, params: None };
+        assert_eq!(
+            sig_hash_of(&id(oids::SHA256_WITH_RSA)),
+            Some(SigHash::Sha256)
+        );
+        assert_eq!(
+            sig_hash_of(&id(oids::SHA512_WITH_RSA)),
+            Some(SigHash::Sha512)
+        );
+        assert_eq!(
+            sig_hash_of(&id(oids::ECDSA_WITH_SHA384)),
+            Some(SigHash::Sha384)
+        );
+        assert_eq!(sig_hash_of(&id(oids::SHA1_WITH_RSA)), None);
+        assert_eq!(sig_hash_of(&id(oids::ED25519)), None);
+        assert_eq!(sig_hash_of(&id(oids::RSASSA_PSS)), None);
+        let labels: Vec<&str> = SigHash::ALL.iter().map(|h| h.label()).collect();
+        assert_eq!(labels, ["SHA-256", "SHA-384", "SHA-512"]);
     }
 
     #[test]
