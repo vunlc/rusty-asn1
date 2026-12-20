@@ -4,8 +4,13 @@
 //!
 //! Notices are given when a file is first seen or has changed, so a
 //! rescan of an unchanged folder is quiet.
+//!
+//! Names and comments of items that are gone are dropped only after a
+//! complete scan: every folder listed in full, every file read in full.
+//! Otherwise a missing item may just be unreadable for now. Trust and CA
+//! revocation records are never dropped by a scan.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
@@ -18,7 +23,6 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::meta::ca_id;
 use super::{
     ItemId, KeyState, SUBFOLDERS, SignedData, Slot, Workspace, WorkspaceError, WsCert, WsCrl,
     WsCsr, WsFile, WsKey, WsTemplate,
@@ -37,14 +41,33 @@ use crate::spec::template::Template;
 const MAX_FILES: usize = 10_000;
 
 /// What the last scan read.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Cache {
+    /// Files read per folder: `MAX_FILES`, lower in tests.
+    pub(super) max_files: usize,
     files: BTreeMap<PathBuf, Scanned>,
     /// The notice last given about each folder (too many files, unreadable).
     folder_notes: BTreeMap<&'static str, String>,
+    /// The notice last given about each file that couldn't be looked at.
+    stat_notes: BTreeMap<PathBuf, String>,
+    /// The notice last given about metadata kept after an incomplete scan.
+    held_note: Option<String>,
     /// Whether a certificate's key verifies a CRL, by (CRL, certificate).
     /// Ids are content hashes, so an answer never goes stale.
     crl_signers: HashMap<(ItemId, ItemId), bool>,
+}
+
+impl Default for Cache {
+    fn default() -> Cache {
+        Cache {
+            max_files: MAX_FILES,
+            files: BTreeMap::new(),
+            folder_notes: BTreeMap::new(),
+            stat_notes: BTreeMap::new(),
+            held_note: None,
+            crl_signers: HashMap::new(),
+        }
+    }
 }
 
 /// Identifies a version of a file without reading it.
@@ -80,6 +103,9 @@ fn mode_bits(_: &fs::Metadata) -> Option<u32> {
 struct Scanned {
     stamp: Stamp,
     pem: bool,
+    /// The file couldn't be read in full, or may be half-written (empty,
+    /// changed while read, or holding something that couldn't be read).
+    partial: bool,
     content: Content,
 }
 
@@ -160,9 +186,13 @@ impl Workspace {
     pub(super) fn scan(&mut self) -> Vec<String> {
         let mut notices = Vec::new();
         let mut previous = std::mem::take(&mut self.cache.files);
+        let mut stat_notes = BTreeMap::new();
         let mut changed = false;
+        let mut complete = true;
         for sub in SUBFOLDERS {
-            for name in self.list_folder(sub, &mut notices) {
+            let (names, listed) = self.list_folder(sub, &mut notices);
+            complete &= listed;
+            for name in names {
                 let rel = Path::new(sub).join(&name);
                 let path = self.root.join(&rel);
                 let shown = format!("{sub}/{}", name.to_string_lossy());
@@ -174,7 +204,12 @@ impl Workspace {
                     Ok(_) => continue,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => {
-                        notices.push(format!("{shown} couldn't be read: {e}."));
+                        let note = format!("{shown} couldn't be read: {e}.");
+                        if self.cache.stat_notes.get(&rel) != Some(&note) {
+                            notices.push(note.clone());
+                        }
+                        stat_notes.insert(rel, note);
+                        complete = false;
                         continue;
                     }
                 };
@@ -190,19 +225,29 @@ impl Workspace {
                 self.cache.files.insert(rel, scanned);
             }
         }
+        self.cache.stat_notes = stat_notes;
         // Whatever is left was deleted.
         changed |= !previous.is_empty();
+        complete &= self.cache.files.values().all(|f| !f.partial);
         self.rebuild();
-        changed |= self.prune_meta(&mut notices);
+        changed |= self.prune_meta(complete, &mut notices);
         if changed {
             self.generation += 1;
         }
         notices
     }
 
-    /// The names in `sub`, sorted, without dot files: at most `MAX_FILES`.
-    fn list_folder(&mut self, sub: &'static str, notices: &mut Vec<String>) -> Vec<OsString> {
+    /// The names in `sub`, sorted, without dot files: at most `max_files`.
+    /// Also whether every name was listed; a missing folder counts as not,
+    /// since the whole workspace may be on a volume that is away.
+    fn list_folder(
+        &mut self,
+        sub: &'static str,
+        notices: &mut Vec<String>,
+    ) -> (Vec<OsString>, bool) {
         let mut names = Vec::new();
+        let mut listed = false;
+        let max_files = self.cache.max_files;
         let note = match fs::read_dir(self.root.join(sub)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => Some(format!("The folder {sub}/ couldn't be read: {e}.")),
@@ -213,13 +258,14 @@ impl Workspace {
                     if name.as_encoded_bytes().starts_with(b".") {
                         continue;
                     }
-                    if names.len() == MAX_FILES {
+                    if names.len() == max_files {
                         full = true;
                         break;
                     }
                     names.push(name);
                 }
-                full.then(|| format!("Only the first {MAX_FILES} files in {sub}/ were read."))
+                listed = !full;
+                full.then(|| format!("Only the first {max_files} files in {sub}/ were read."))
             }
         };
         names.sort();
@@ -234,7 +280,7 @@ impl Workspace {
                 self.cache.folder_notes.remove(sub);
             }
         }
-        names
+        (names, listed)
     }
 
     /// The lists from the cache: files in sorted path order, each id once.
@@ -400,14 +446,45 @@ impl Workspace {
         }
     }
 
-    /// Removes metadata whose item is gone, from memory only. Returns
-    /// whether anything was removed.
-    fn prune_meta(&mut self, notices: &mut Vec<String>) -> bool {
-        let live: HashSet<String> = self.index.keys().map(ItemId::hex).collect();
-        let mut gone = BTreeSet::new();
-        let mut keep = |id: &String| live.contains(id) || !gone.insert(id.clone());
-        self.meta.items.retain(|id, _| keep(id));
-        self.meta.trusted.retain(|id| keep(id));
+    /// Removes names and comments of items that are gone, from memory
+    /// only, after a `complete` scan; after an incomplete one they are kept
+    /// and a notice says so. `trusted` and `cas` are left alone: only an
+    /// explicit action removes them, so a CRL never loses a revocation
+    /// because a certificate file went missing. Returns whether anything
+    /// was removed.
+    fn prune_meta(&mut self, complete: bool, notices: &mut Vec<String>) -> bool {
+        let gone: Vec<String> = self
+            .meta
+            .items
+            .keys()
+            .filter(|id| ItemId::from_hex(id).is_none_or(|id| !self.index.contains_key(&id)))
+            .cloned()
+            .collect();
+        if !complete {
+            let held = match gone.len() {
+                0 => None,
+                1 => Some(
+                    "1 item whose file wasn't found keeps its name and comment, because not \
+                     every file could be read."
+                        .to_string(),
+                ),
+                n => Some(format!(
+                    "{n} items whose files weren't found keep their names and comments, \
+                     because not every file could be read."
+                )),
+            };
+            if let Some(note) = &held
+                && self.cache.held_note.as_ref() != Some(note)
+            {
+                notices.push(note.clone());
+            }
+            self.cache.held_note = held;
+            return false;
+        }
+        self.cache.held_note = None;
+        for id in &gone {
+            self.meta.items.remove(id);
+        }
         match gone.len() {
             0 => {}
             1 => {
@@ -417,19 +494,7 @@ impl Workspace {
                 "Names and comments of {n} items whose files are gone were removed."
             )),
         }
-        let cas: HashSet<String> = self.certs.iter().map(|c| ca_id(&c.cert)).collect();
-        let before = self.meta.cas.len();
-        self.meta.cas.retain(|id, _| cas.contains(id));
-        let cas_gone = before - self.meta.cas.len();
-        match cas_gone {
-            0 => {}
-            1 => notices
-                .push("Revocation records of 1 CA whose certificate is gone were removed.".into()),
-            n => notices.push(format!(
-                "Revocation records of {n} CAs whose certificates are gone were removed."
-            )),
-        }
-        !gone.is_empty() || cas_gone > 0
+        !gone.is_empty()
     }
 }
 
@@ -444,6 +509,8 @@ fn read_file(
     let mut scanned = Scanned {
         stamp,
         pem: false,
+        // Until the file has been read in full.
+        partial: true,
         content: Content::Nothing,
     };
     let too_large = || format!("{shown} is larger than 16 MiB and was skipped.");
@@ -464,6 +531,8 @@ fn read_file(
         }
     };
     scanned.pem = pem::is_pem(&raw);
+    // An editor may be writing it: empty, or not the length measured.
+    scanned.partial = raw.is_empty() || raw.len() as u64 != stamp.len;
     let json = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
@@ -481,17 +550,18 @@ fn read_file(
             return scanned;
         }
     };
+    // Keys whose public key the file doesn't show, so far.
+    let mut hidden_keys = 0;
     let entries: Vec<Entry> = classified
         .items
         .into_iter()
-        .enumerate()
-        .map(|(index, found)| match found {
+        .map(|found| match found {
             Found::Key(parsed) => {
                 let spki = parsed.key.spki();
                 Entry::Key {
                     id: spki
                         .as_ref()
-                        .map_or_else(|| file_id(&raw, index), |s| ItemId(s.sha256())),
+                        .map_or_else(|| file_id(&raw, &mut hidden_keys), |s| ItemId(s.sha256())),
                     key: Arc::new(parsed.key),
                     spki,
                     format: parsed.format,
@@ -499,7 +569,7 @@ fn read_file(
             }
             // What the file shows without a password: its bytes.
             Found::EncryptedKey { format, block } => Entry::Locked {
-                id: file_id(&raw, index),
+                id: file_id(&raw, &mut hidden_keys),
                 format,
                 block,
                 unlocked: None,
@@ -521,10 +591,11 @@ fn read_file(
         })
         .collect();
     notices.extend(classified.problems.iter().map(|p| format!("{shown}: {p}")));
+    scanned.partial |= !classified.problems.is_empty();
     if entries.is_empty() {
         notices.push(format!("{shown}: nothing Rusty ASN.1 can read was found."));
     }
-    if entries.iter().any(Entry::is_key) && stamp.mode.is_some_and(|m| m & 0o044 != 0) {
+    if entries.iter().any(Entry::is_key) && stamp.mode.is_some_and(|m| m & 0o077 != 0) {
         notices.push(format!(
             "{shown} can be read by other users. Rusty ASN.1 keeps key files owner-only (0600)."
         ));
@@ -533,14 +604,16 @@ fn read_file(
     scanned
 }
 
-/// The id of a key whose public key the file doesn't show: SHA-256 of the
-/// file's bytes (and its position, for any key after the first).
-fn file_id(raw: &[u8], index: usize) -> ItemId {
+/// The id of a key whose public key the file doesn't show (PF6): SHA-256
+/// of the file's bytes for the first such key, and of the bytes followed by
+/// the key's ordinal (as a big-endian u64) for each later one.
+fn file_id(raw: &[u8], hidden_keys: &mut u64) -> ItemId {
     let mut h = Sha256::new();
     h.update(raw);
-    if index > 0 {
-        h.update((index as u64).to_be_bytes());
+    if *hidden_keys > 0 {
+        h.update(hidden_keys.to_be_bytes());
     }
+    *hidden_keys += 1;
     ItemId(h.finalize().into())
 }
 

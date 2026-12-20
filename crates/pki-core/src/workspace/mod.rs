@@ -23,10 +23,8 @@ use crate::cert::Certificate;
 use crate::create::CreateError;
 use crate::crl::Crl;
 use crate::csr::Csr;
-use crate::ext::first_san_dns;
 use crate::key::Spki;
 use crate::name::Name;
-use crate::oids;
 use crate::privkey::{KeyError, KeyFormat, PrivateKey};
 use crate::sig::{self, SigOutcome};
 use crate::spec::template::Template;
@@ -271,7 +269,7 @@ impl Workspace {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            Some(Slot::Cert(i)) => cert_name(&self.certs[i].cert),
+            Some(Slot::Cert(i)) => self.certs[i].cert.display_name_raw(),
             Some(Slot::Csr(i)) => name_or_dn(&self.requests[i].csr.subject),
             Some(Slot::Crl(i)) => format!("CRL from {}", name_or_dn(&self.crls[i].crl.issuer)),
             None => String::new(),
@@ -501,29 +499,9 @@ impl Workspace {
     }
 }
 
-/// A certificate's default name, as `Certificate::display_name` picks it
-/// but unescaped: the common name, else the first SAN dNSName, else the
-/// subject.
-fn cert_name(cert: &Certificate) -> String {
-    if let Some(cn) = cert.subject.common_name() {
-        return cn;
-    }
-    if let Some(dns) = cert
-        .extension(&oids::SUBJECT_ALT_NAME)
-        .and_then(|e| first_san_dns(&e.value))
-    {
-        return dns;
-    }
-    if cert.subject.is_empty() {
-        "Unnamed certificate".to_string()
-    } else {
-        cert.subject.display()
-    }
-}
-
 /// The common name, else the whole name.
 fn name_or_dn(name: &Name) -> String {
-    name.common_name().unwrap_or_else(|| name.display())
+    name.common_name().unwrap_or_else(|| name.display_raw())
 }
 
 #[cfg(test)]
@@ -880,20 +858,14 @@ mod tests {
         let (root_id, leaf_id) = (id_of("root.pem"), id_of("leaf.pem"));
         ws.set_comment(&root_id, "Kept offline").unwrap();
         assert_eq!(ws.comment(&root_id), "Kept offline");
-        let root_cert = ws.cert(&root_id).unwrap().cert.clone();
-        ws.meta.cas.insert(ca_id(&root_cert), CaState::default());
 
         fs::remove_file(root.join("certs/root.pem")).unwrap();
         let notices = ws.rescan();
         assert_eq!(
             notices,
-            vec![
-                "Names and comments of 1 item whose file is gone were removed.".to_string(),
-                "Revocation records of 1 CA whose certificate is gone were removed.".to_string(),
-            ]
+            vec!["Names and comments of 1 item whose file is gone were removed.".to_string()]
         );
         assert_eq!(ws.comment(&root_id), "");
-        assert!(ws.meta.cas.is_empty());
         // workspace.json is written only by a metadata change.
         assert!(on_disk(root).items.contains_key(&root_id.hex()));
         ws.set_name(&leaf_id, "Leaf").unwrap();
@@ -912,6 +884,196 @@ mod tests {
         assert_eq!(
             ws.rescan(),
             vec!["Names and comments of 2 items whose files are gone were removed.".to_string()]
+        );
+    }
+
+    #[test]
+    fn missing_ca_keeps_revocations_and_trust() {
+        let (dir, mut ws) = new_ws();
+        let root = dir.path();
+        copy(root, "root.pem", "certs/root.pem");
+        copy(root, "int.pem", "certs/int.pem");
+        copy(root, "leaf.pem", "certs/leaf.pem");
+        ws.rescan();
+        let (root_id, int_id, leaf_id) = (id_of("root.pem"), id_of("int.pem"), id_of("leaf.pem"));
+        let int_ca = ca_id(&ws.cert(&int_id).unwrap().cert);
+        let records = CaState {
+            crl_number: 3,
+            revoked: vec![Revocation {
+                serial: "4f1c930a7e22d108".into(),
+                date: chrono::DateTime::UNIX_EPOCH,
+                reason: "keyCompromise".into(),
+                invalidity_date: None,
+            }],
+        };
+        // The root is trusted and named; the issuing CA is trusted only.
+        ws.meta.trusted.insert(root_id.hex());
+        ws.meta.trusted.insert(int_id.hex());
+        ws.meta.cas.insert(int_ca.clone(), records.clone());
+        ws.set_name(&root_id, "Root").unwrap();
+
+        fs::remove_file(root.join("certs/root.pem")).unwrap();
+        fs::remove_file(root.join("certs/int.pem")).unwrap();
+        assert_eq!(
+            ws.rescan(),
+            vec!["Names and comments of 1 item whose file is gone were removed.".to_string()]
+        );
+        let kept = |meta: &Meta| {
+            assert!(meta.trusted.contains(&root_id.hex()));
+            assert!(meta.trusted.contains(&int_id.hex()));
+            assert_eq!(meta.cas.get(&int_ca), Some(&records));
+        };
+        kept(&ws.meta);
+        ws.set_name(&leaf_id, "Leaf").unwrap();
+        let meta = on_disk(root);
+        assert!(!meta.items.contains_key(&root_id.hex()));
+        kept(&meta);
+        // Neither is listed as a trusted CA while its certificate is gone.
+        assert!(ws.trusted_cas().is_empty());
+        assert!(!ws.is_trusted(&leaf_id));
+    }
+
+    #[test]
+    fn incomplete_scan_prunes_nothing() {
+        const KEPT: &str = "1 item whose file wasn't found keeps its name and comment, \
+                            because not every file could be read.";
+        // An unreadable file: the missing item may be in it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (dir, mut ws) = new_ws();
+            let root = dir.path();
+            copy(root, "root.pem", "certs/root.pem");
+            copy(root, "leaf.pem", "certs/leaf.pem");
+            ws.rescan();
+            let (root_id, leaf_id) = (id_of("root.pem"), id_of("leaf.pem"));
+            ws.set_comment(&root_id, "Kept").unwrap();
+            let locked = root.join("certs/locked.pem");
+            fs::rename(root.join("certs/root.pem"), &locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads anything.
+            if fs::read(&locked).is_err() {
+                let notices = ws.rescan();
+                assert!(notices.iter().any(|n| n == KEPT), "{notices:?}");
+                assert_eq!(ws.comment(&root_id), "Kept");
+                ws.set_name(&leaf_id, "Leaf").unwrap();
+                assert_eq!(on_disk(root).items[&root_id.hex()].comment, "Kept");
+                // Said once.
+                assert!(ws.rescan().is_empty());
+                // Readable again: it was there all along.
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+                assert!(ws.rescan().is_empty());
+                assert_eq!(ws.comment(&root_id), "Kept");
+            }
+        }
+        // The file cutoff.
+        let (dir, mut ws) = new_ws();
+        let root = dir.path();
+        for (name, rel) in [
+            ("root.pem", "certs/a.pem"),
+            ("leaf.pem", "certs/b.pem"),
+            ("int.pem", "certs/c.pem"),
+            ("int2.pem", "certs/d.pem"),
+        ] {
+            copy(root, name, rel);
+        }
+        ws.rescan();
+        let root_id = id_of("root.pem");
+        ws.set_comment(&root_id, "Kept").unwrap();
+        ws.cache.max_files = 2;
+        fs::remove_file(root.join("certs/a.pem")).unwrap();
+        let notices = ws.rescan();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n == "Only the first 2 files in certs/ were read."),
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.ends_with("because not every file could be read.")),
+            "{notices:?}"
+        );
+        assert_eq!(ws.comment(&root_id), "Kept");
+        // A complete scan removes it.
+        ws.cache.max_files = 10;
+        assert_eq!(
+            ws.rescan(),
+            vec!["Names and comments of 1 item whose file is gone were removed.".to_string()]
+        );
+    }
+
+    #[test]
+    fn key_ids_come_from_the_file() {
+        let (dir, mut ws) = new_ws();
+        let root = dir.path();
+        let enc = raw_fixture("m3/p256-enc-aes256.key");
+        let enc2 = raw_fixture("m3/p256-enc-des3-sha1.key");
+        // A certificate first: the key is still the file's first locked key.
+        let mixed = [raw_fixture("root.pem"), enc.clone()].concat();
+        put_key(root, "keys/mixed.pem", &mixed);
+        let two = [enc, enc2].concat();
+        put_key(root, "keys/two.pem", &two);
+        assert!(ws.rescan().is_empty());
+        let ids: Vec<_> = ws
+            .keys
+            .iter()
+            .map(|k| (k.file.path.clone(), k.file.index, k.id))
+            .collect();
+        let mut second = Sha256::new();
+        second.update(&two);
+        second.update(1u64.to_be_bytes());
+        assert_eq!(
+            ids,
+            vec![
+                (
+                    PathBuf::from("keys/mixed.pem"),
+                    1,
+                    ItemId(Sha256::digest(&mixed).into())
+                ),
+                (
+                    PathBuf::from("keys/two.pem"),
+                    0,
+                    ItemId(Sha256::digest(&two).into())
+                ),
+                (
+                    PathBuf::from("keys/two.pem"),
+                    1,
+                    ItemId(second.finalize().into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_names_are_raw() {
+        let name = Name::from_der(&crate::name::encode_for_test(&[&[(
+            "2.5.4.10",
+            12,
+            "Acme, Inc",
+        )]]))
+        .unwrap();
+        assert_eq!(name_or_dn(&name), "O=Acme, Inc");
+    }
+
+    #[test]
+    fn newer_meta_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "workspace.json",
+            b"{\"version\": 2, \"later\": true}",
+        );
+        let err = Workspace::open(dir.path()).err().unwrap().to_string();
+        assert_eq!(
+            err,
+            "This workspace was saved by a newer version of Rusty ASN.1. Update Rusty ASN.1 \
+             to open it."
+        );
+        assert_eq!(
+            fs::read(dir.path().join("workspace.json")).unwrap(),
+            b"{\"version\": 2, \"later\": true}"
         );
     }
 

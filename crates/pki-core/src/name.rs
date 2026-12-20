@@ -88,8 +88,10 @@ impl Atv {
         self.tag == other.tag && self.value == other.value
     }
 
-    fn display(&self) -> String {
+    /// `type=value`, the value RFC 4514-escaped, or as read when `raw`.
+    fn display(&self, raw: bool) -> String {
         let value = match self.text() {
+            Some(t) if raw => t,
             Some(t) => escape_value(&t),
             None => format!("#{}", hex::encode(&self.value)),
         };
@@ -337,6 +339,16 @@ impl Name {
     }
 
     pub fn display(&self) -> String {
+        self.render(false)
+    }
+
+    /// Like `display`, with each value as read (not escaped). For callers
+    /// that escape text themselves before showing it.
+    pub fn display_raw(&self) -> String {
+        self.render(true)
+    }
+
+    fn render(&self, raw: bool) -> String {
         if self.rdns.is_empty() {
             return "(empty name)".to_string();
         }
@@ -346,7 +358,7 @@ impl Name {
             .map(|rdn| {
                 rdn.0
                     .iter()
-                    .map(Atv::display)
+                    .map(|atv| atv.display(raw))
                     .collect::<Vec<_>>()
                     .join(" + ")
             })
@@ -441,6 +453,18 @@ mod tests {
     }
 
     #[test]
+    fn display_raw_keeps_values_as_read() {
+        let name = n(&[&[(O, 12, "Acme, Inc")], &[(CN, 12, "a\\b + c")]]);
+        assert_eq!(name.display(), "CN=a\\\\b \\+ c, O=Acme\\, Inc");
+        assert_eq!(name.display_raw(), "CN=a\\b + c, O=Acme, Inc");
+        // Values that aren't text are shown as hex either way.
+        let odd = n(&[&[(O, 0x04, "\u{1}")]]);
+        assert_eq!(odd.display_raw(), "O=#01");
+        assert_eq!(odd.display_raw(), odd.display());
+        assert_eq!(n(&[]).display_raw(), "(empty name)");
+    }
+
+    #[test]
     fn display_reverses_rdns() {
         assert_eq!(
             n(&[
@@ -466,7 +490,7 @@ mod tests {
             tag: 4,
             value: vec![0xab, 0x01],
         };
-        assert_eq!(undecodable.display(), "CN=#ab01");
+        assert_eq!(undecodable.display(false), "CN=#ab01");
     }
 
     #[test]

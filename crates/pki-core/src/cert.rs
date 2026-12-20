@@ -261,6 +261,16 @@ fn parse_certificate(der: &[u8]) -> Result<Certificate, ParseError> {
     })
 }
 
+const UNNAMED: &str = "Unnamed certificate";
+
+/// Where a certificate's display name comes from.
+enum NameSource {
+    /// A common name or dNSName.
+    Text(String),
+    Subject,
+    Unnamed,
+}
+
 impl Certificate {
     pub fn from_der(der: &[u8]) -> Result<Certificate, ParseError> {
         parse_certificate(der).map_err(relabel("certificate"))
@@ -304,19 +314,38 @@ impl Certificate {
     /// The common name, else the first SAN dNSName, else the subject, else a
     /// placeholder. Text from the certificate is escaped for display.
     pub fn display_name(&self) -> String {
+        match self.name_source() {
+            NameSource::Text(text) => sanitize_text(&text),
+            NameSource::Subject => self.subject.display(),
+            NameSource::Unnamed => UNNAMED.to_string(),
+        }
+    }
+
+    /// `display_name` with the text as read, for callers that escape it
+    /// themselves.
+    pub fn display_name_raw(&self) -> String {
+        match self.name_source() {
+            NameSource::Text(text) => text,
+            NameSource::Subject => self.subject.display_raw(),
+            NameSource::Unnamed => UNNAMED.to_string(),
+        }
+    }
+
+    fn name_source(&self) -> NameSource {
         if let Some(cn) = self.subject.common_name() {
-            return sanitize_text(&cn);
+            return NameSource::Text(cn);
         }
         if let Some(dns) = self
             .extension(&oids::SUBJECT_ALT_NAME)
             .and_then(|e| first_san_dns(&e.value))
         {
-            return sanitize_text(&dns);
+            return NameSource::Text(dns);
         }
-        if !self.subject.is_empty() {
-            return self.subject.display();
+        if self.subject.is_empty() {
+            NameSource::Unnamed
+        } else {
+            NameSource::Subject
         }
-        "Unnamed certificate".to_string()
     }
 
     /// What the certificate is, judged from its basicConstraints and whether it
@@ -339,6 +368,13 @@ mod tests {
     use crate::crl::Crl;
     use crate::csr::Csr;
     use crate::test_util::{fixture, fixture_path};
+
+    #[test]
+    fn display_name_raw_matches_display_name_unescaped() {
+        let c = Certificate::from_der(&fixture("leaf.pem")).unwrap();
+        assert_eq!(c.display_name_raw(), "api.example.test");
+        assert_eq!(c.display_name_raw(), c.display_name());
+    }
 
     #[test]
     fn leaf_fields() {

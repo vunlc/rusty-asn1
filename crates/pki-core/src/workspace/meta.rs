@@ -17,6 +17,12 @@ use crate::cert::Certificate;
 /// The file name of a workspace's metadata, in its root folder.
 pub const META_FILE: &str = "workspace.json";
 
+/// The `workspace.json` format this version reads and writes.
+const VERSION: u32 = 1;
+
+const NEWER: &str =
+    "This workspace was saved by a newer version of Rusty ASN.1. Update Rusty ASN.1 to open it.";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meta {
@@ -33,7 +39,7 @@ pub struct Meta {
 impl Default for Meta {
     fn default() -> Meta {
         Meta {
-            version: 1,
+            version: VERSION,
             items: BTreeMap::new(),
             trusted: BTreeSet::new(),
             cas: BTreeMap::new(),
@@ -100,9 +106,12 @@ pub(super) fn load(root: &Path) -> Result<Option<Meta>, WorkspaceError> {
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(unreadable("it is larger than 16 MiB".into()));
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|e| unreadable(e.to_string()))
+    let meta: Meta = serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+    // A newer format may hold fields a save here would drop.
+    if meta.version > VERSION {
+        return Err(WorkspaceError::Refused(NEWER.into()));
+    }
+    Ok(Some(meta))
 }
 
 #[cfg(test)]
