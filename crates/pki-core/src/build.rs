@@ -3,9 +3,14 @@
 //! decides whether any of them is good.
 //!
 //! Issuers are linked by name only (RFC 5280 §7.1, through
-//! [`CertSource::issuers_of`]). Key identifiers and validity just order the
+//! [`CertSource::issuers_of`]). Key identifiers, validity and whether the
+//! candidate's key verifies the certificate's signature just order the
 //! candidates. Duplicates and loops are detected by SHA-256 fingerprint, since
 //! distinct certificates often share a key.
+//!
+//! The builder stops at its limits ([`BuildOptions`]) and says so
+//! ([`BuiltPaths::truncated`]): a search cut short proves nothing about the
+//! paths it didn't reach.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -16,6 +21,7 @@ use chrono::{DateTime, Utc};
 
 use crate::cert::Certificate;
 use crate::name::{Name, NameKey};
+use crate::sig::{self, SigOutcome};
 use crate::store::{CertSource, TrustAnchors};
 
 /// The longest path built, counted in certificates below the anchor.
@@ -30,6 +36,10 @@ pub const DEFAULT_MAX_PATHS: usize = 64;
 /// many encodings. (Lookups are shared by every certificate whose issuer
 /// names match, and a source finds issuers through a name index.)
 pub const DEFAULT_MAX_STEPS: usize = 10_000;
+/// The most signature verifications one build makes to rank candidate
+/// issuers (see [`build_paths`]). Results are shared by every candidate with
+/// the same key, so look-alikes copying one key cost one verification.
+pub const DEFAULT_MAX_VERIFICATIONS: usize = 128;
 
 /// Limits that keep path building bounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +47,7 @@ pub struct BuildOptions {
     pub max_depth: usize,
     pub max_paths: usize,
     pub max_steps: usize,
+    pub max_verifications: usize,
 }
 
 impl Default for BuildOptions {
@@ -45,8 +56,36 @@ impl Default for BuildOptions {
             max_depth: DEFAULT_MAX_DEPTH,
             max_paths: DEFAULT_MAX_PATHS,
             max_steps: DEFAULT_MAX_STEPS,
+            max_verifications: DEFAULT_MAX_VERIFICATIONS,
         }
     }
+}
+
+/// The limit that cut a build short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildLimit {
+    /// `max_paths` complete paths were found and more might exist.
+    Paths,
+    /// The step budget ran out.
+    Steps,
+    /// A path reached `max_depth` while its last certificate still had
+    /// issuers to try.
+    Depth,
+    /// The verification budget ran out, so later candidates were ranked
+    /// without checking their keys.
+    Verifications,
+}
+
+/// The result of [`build_paths`].
+#[derive(Debug, Clone)]
+pub struct BuiltPaths {
+    pub paths: Vec<CandidatePath>,
+    /// The first limit the build hit, if any. With one, paths that weren't
+    /// built may exist (or, for `Verifications`, look-alikes may have been
+    /// tried before the real issuer): "no valid path" then means only "none
+    /// found". It may also be set when a limit was reached just as nothing
+    /// was left, never the other way round.
+    pub truncated: Option<BuildLimit>,
 }
 
 /// One path proposed for validation.
@@ -67,13 +106,20 @@ pub struct CandidatePath {
 ///
 /// `time` is the validation time. It only ranks candidates (those valid at
 /// `time` are tried first); it never excludes one.
+///
+/// Intermediates whose key verifies the certificate below them are tried
+/// before those whose verification can't be done (an unsupported algorithm,
+/// inherited DSA parameters, or the verification budget spent), and those
+/// before ones whose key doesn't verify it. So look-alikes without the real
+/// key can't crowd the real path out of `max_paths` or the step budget. They
+/// are still offered afterwards, so a broken chain is reported as such.
 pub fn build_paths(
     target: &Arc<Certificate>,
     anchors: &TrustAnchors,
     sources: &[&dyn CertSource],
     time: DateTime<Utc>,
     opts: &BuildOptions,
-) -> Vec<CandidatePath> {
+) -> BuiltPaths {
     build(target, anchors, sources, time, opts).0
 }
 
@@ -84,7 +130,7 @@ fn build(
     sources: &[&dyn CertSource],
     time: DateTime<Utc>,
     opts: &BuildOptions,
-) -> (Vec<CandidatePath>, usize) {
+) -> (BuiltPaths, usize) {
     let target_fp = target.fingerprint_sha256();
     if let Some(anchor) = anchors.get(&target_fp) {
         let only = CandidatePath {
@@ -92,7 +138,11 @@ fn build(
             sources: Vec::new(),
             anchor: Some(anchor.clone()),
         };
-        return (vec![only], 0);
+        let built = BuiltPaths {
+            paths: vec![only],
+            truncated: None,
+        };
+        return (built, 0);
     }
     let start = Link {
         cert: target.clone(),
@@ -112,13 +162,31 @@ fn build(
         work: Rc::new(Cell::new(0)),
         found: Vec::new(),
         longest: vec![start],
+        truncated: None,
+        ranks: HashMap::new(),
+        verifications: 0,
     };
     b.search();
     let work = b.work.get();
-    if b.found.is_empty() {
-        return (vec![b.candidate(&b.longest, None)], work);
-    }
-    (b.found, work)
+    let paths = if b.found.is_empty() {
+        vec![b.candidate(&b.longest, None)]
+    } else {
+        std::mem::take(&mut b.found)
+    };
+    let built = BuiltPaths {
+        paths,
+        truncated: b.truncated,
+    };
+    (built, work)
+}
+
+/// How a candidate issuer's key fares against the certificate below it.
+/// Candidates are tried in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyRank {
+    Verifies,
+    Unknown,
+    Fails,
 }
 
 /// One certificate of a path being built.
@@ -253,58 +321,144 @@ struct Builder<'a> {
     found: Vec<CandidatePath>,
     /// The longest path explored; the first one found wins ties.
     longest: Vec<Link>,
+    /// The first limit that cut the search short.
+    truncated: Option<BuildLimit>,
+    /// Key ranks, by the certificate's fingerprint, then the candidate
+    /// issuer's SubjectPublicKeyInfo.
+    ranks: HashMap<[u8; 32], HashMap<Vec<u8>, KeyRank>>,
+    /// Verifications made so far, against `max_verifications`.
+    verifications: usize,
 }
 
 impl Builder<'_> {
-    fn done(&self) -> bool {
-        self.found.len() >= self.opts.max_paths || self.steps >= self.opts.max_steps
+    /// Whether the path or step budget is spent. Called only where work
+    /// would otherwise be done, so a `true` records the truncation.
+    fn stop(&mut self) -> bool {
+        let limit = if self.found.len() >= self.opts.max_paths {
+            BuildLimit::Paths
+        } else if self.steps >= self.opts.max_steps {
+            BuildLimit::Steps
+        } else {
+            return false;
+        };
+        self.cut(limit);
+        true
+    }
+
+    fn cut(&mut self, limit: BuildLimit) {
+        self.truncated.get_or_insert(limit);
     }
 
     fn search(&mut self) {
-        if self.done() {
+        if self.stop() {
             return;
         }
         self.work.set(self.work.get() + 1);
-        let cert = self
-            .path
-            .last()
-            .expect("the path starts with the target")
-            .cert
-            .clone();
+        let last = self.path.last().expect("the path starts with the target");
+        let (cert, fingerprint) = (last.cert.clone(), last.fingerprint);
         let aki = cert.authority_key_id();
         // The certificate being expanded is never an anchor (the target is
         // checked up front, intermediates exclude anchors), so no anchor
         // candidate is that certificate itself.
         let anchors = self.lookup(&cert, true);
         for anchor in anchors.ranked(aki.as_deref(), &self.work) {
-            if self.done() {
+            if self.stop() {
                 return;
             }
             self.steps += 1;
             let complete = self.candidate(&self.path, Some(anchor.cert.clone()));
             self.found.push(complete);
         }
-        // Nothing is looked up for a certificate whose issuers can't be added.
-        if self.path.len() >= self.opts.max_depth || self.done() {
+        // A lookup needs step budget. With only the path cap reached, look
+        // anyway: an empty lookup means nothing was cut.
+        if self.steps >= self.opts.max_steps {
+            self.cut(BuildLimit::Steps);
             return;
         }
         let intermediates = self.lookup(&cert, false);
+        if self.path.len() >= self.opts.max_depth {
+            // Its issuers can't be added. Any not already in the path is a
+            // path cut short. The path has at most `max_depth` certificates,
+            // so this looks at no more than one more than that.
+            let cut = intermediates
+                .list
+                .iter()
+                .inspect(|_| self.work.set(self.work.get() + 1))
+                .any(|c| !self.in_path.contains(&c.link.fingerprint));
+            if cut {
+                self.cut(BuildLimit::Depth);
+            }
+            return;
+        }
+        // Issuers whose key verifies `cert` go first, in rank order; the
+        // rest wait, already charged their step.
+        let mut unknown = Vec::new();
+        let mut fails = Vec::new();
         for link in intermediates.ranked(aki.as_deref(), &self.work) {
-            if self.done() {
+            if self.stop() {
                 return;
             }
             self.steps += 1;
-            if !self.in_path.insert(link.fingerprint) {
+            if self.in_path.contains(&link.fingerprint) {
                 continue;
             }
-            self.path.push(link.clone());
-            if self.path.len() > self.longest.len() {
-                self.longest = self.path.clone();
+            match self.rank(&cert, fingerprint, &link.cert) {
+                KeyRank::Verifies => self.descend(link),
+                KeyRank::Unknown => unknown.push(link.clone()),
+                KeyRank::Fails => fails.push(link.clone()),
             }
-            self.search();
-            self.path.pop();
-            self.in_path.remove(&link.fingerprint);
         }
+        for link in unknown.iter().chain(&fails) {
+            if self.stop() {
+                return;
+            }
+            self.descend(link);
+        }
+    }
+
+    /// Extends the path with `link` and searches on from it.
+    fn descend(&mut self, link: &Link) {
+        self.in_path.insert(link.fingerprint);
+        self.path.push(link.clone());
+        if self.path.len() > self.longest.len() {
+            self.longest = self.path.clone();
+        }
+        self.search();
+        self.path.pop();
+        self.in_path.remove(&link.fingerprint);
+    }
+
+    /// Whether `issuer`'s key verifies `cert`'s signature. DSA parameters
+    /// aren't inherited here, so a key without them ranks as unknown.
+    fn rank(&mut self, cert: &Certificate, fingerprint: [u8; 32], issuer: &Certificate) -> KeyRank {
+        if let Some(&rank) = self
+            .ranks
+            .get(&fingerprint)
+            .and_then(|m| m.get(issuer.spki.der.as_slice()))
+        {
+            return rank;
+        }
+        if self.verifications >= self.opts.max_verifications {
+            self.cut(BuildLimit::Verifications);
+            return KeyRank::Unknown;
+        }
+        self.verifications += 1;
+        let rank = match sig::verify(
+            &cert.signature_alg,
+            cert.tbs(),
+            &cert.signature,
+            &issuer.spki,
+            None,
+        ) {
+            SigOutcome::Valid => KeyRank::Verifies,
+            SigOutcome::Invalid => KeyRank::Fails,
+            SigOutcome::Unsupported(_) => KeyRank::Unknown,
+        };
+        self.ranks
+            .entry(fingerprint)
+            .or_default()
+            .insert(issuer.spki.der.clone(), rank);
+        rank
     }
 
     /// The anchors, or the intermediates from the sources, whose subject
@@ -413,13 +567,16 @@ mod tests {
         anchors: &TrustAnchors,
         sources: &[&dyn CertSource],
     ) -> Vec<CandidatePath> {
-        build_paths(target, anchors, sources, at(), &BuildOptions::default())
+        build_paths(target, anchors, sources, at(), &BuildOptions::default()).paths
     }
 
     #[test]
     fn default_options_are_the_documented_caps() {
         let d = BuildOptions::default();
-        assert_eq!((d.max_depth, d.max_paths, d.max_steps), (10, 64, 10_000));
+        assert_eq!(
+            (d.max_depth, d.max_paths, d.max_steps, d.max_verifications),
+            (10, 64, 10_000, 128)
+        );
     }
 
     #[test]
@@ -601,7 +758,8 @@ mod tests {
             &[&pool],
             early,
             &BuildOptions::default(),
-        );
+        )
+        .paths;
         assert!(Arc::ptr_eq(&paths[0].certs[1], &expired));
         assert!(Arc::ptr_eq(&paths[1].certs[1], &int_late));
     }
@@ -614,7 +772,7 @@ mod tests {
             max_depth: 2,
             ..BuildOptions::default()
         };
-        let paths = build_paths(&c("leaf2.pem"), &anchors, &[&pool], at(), &opts);
+        let paths = build_paths(&c("leaf2.pem"), &anchors, &[&pool], at(), &opts).paths;
         assert_eq!(paths.len(), 1);
         assert!(paths[0].anchor.is_none());
         assert_eq!(
@@ -625,7 +783,7 @@ mod tests {
             max_depth: 3,
             ..BuildOptions::default()
         };
-        let paths = build_paths(&c("leaf2.pem"), &anchors, &[&pool], at(), &opts);
+        let paths = build_paths(&c("leaf2.pem"), &anchors, &[&pool], at(), &opts).paths;
         assert!(paths[0].anchor.is_some());
     }
 
@@ -640,7 +798,7 @@ mod tests {
             max_steps: 5,
             ..BuildOptions::default()
         };
-        let paths = build_paths(&c("leaf2.pem"), &anchors, &[&pool], at(), &opts);
+        let paths = build_paths(&c("leaf2.pem"), &anchors, &[&pool], at(), &opts).paths;
         assert_eq!(paths.len(), 1);
         assert!(paths[0].anchor.is_none());
         assert_eq!(paths[0].certs.len(), 3);
@@ -648,8 +806,79 @@ mod tests {
             max_steps: 6,
             ..BuildOptions::default()
         };
-        let paths = build_paths(&c("leaf2.pem"), &anchors, &[&pool], at(), &opts);
+        let paths = build_paths(&c("leaf2.pem"), &anchors, &[&pool], at(), &opts).paths;
         assert!(paths[0].anchor.is_some());
+    }
+
+    #[test]
+    fn reports_the_limit_that_cut_a_build_short() {
+        let pool = CertPool::new("p", vec![c("int.pem"), c("int2.pem")]);
+        let anchors = TrustAnchors::new("t", vec![c("root.pem")]);
+        let run = |opts: BuildOptions| {
+            build_paths(&c("leaf2.pem"), &anchors, &[&pool], at(), &opts).truncated
+        };
+        assert_eq!(run(BuildOptions::default()), None);
+        let d = BuildOptions::default();
+        let depth = BuildOptions { max_depth: 2, ..d };
+        assert_eq!(run(depth), Some(BuildLimit::Depth));
+        let steps = BuildOptions { max_steps: 5, ..d };
+        assert_eq!(run(steps), Some(BuildLimit::Steps));
+        let verifications = BuildOptions {
+            max_verifications: 0,
+            ..d
+        };
+        assert_eq!(run(verifications), Some(BuildLimit::Verifications));
+        // Two paths (through int and a copy of it): room for one is a cut,
+        // room for two isn't.
+        let int = c("int.pem");
+        let copy = variant(&int, 1, |_| {});
+        let pool = CertPool::new("p", vec![int, copy]);
+        let leaf = c("leaf.pem");
+        let one = BuildOptions { max_paths: 1, ..d };
+        let built = build_paths(&leaf, &anchors, &[&pool], at(), &one);
+        assert_eq!(built.paths.len(), 1);
+        assert_eq!(built.truncated, Some(BuildLimit::Paths));
+        let two = BuildOptions { max_paths: 2, ..d };
+        let built = build_paths(&leaf, &anchors, &[&pool], at(), &two);
+        assert_eq!(built.paths.len(), 2);
+        assert_eq!(built.truncated, None);
+    }
+
+    #[test]
+    fn issuers_whose_key_verifies_are_tried_first() {
+        // 100 certificates named like the Sub CA, issued by the Issuing CA's
+        // name, carrying the Sub CA's key id but not its key, come first.
+        // Each would be a path of its own; the real one still comes first.
+        let int2 = c("int2.pem");
+        let mut pool: Vec<_> = (0..100u16)
+            .map(|i| {
+                variant(&c("int.pem"), i, |x| {
+                    x.subject = int2.subject.clone();
+                    x.issuer = int2.issuer.clone();
+                    x.extensions
+                        .retain(|e| e.oid != crate::oids::SUBJECT_KEY_IDENTIFIER);
+                    x.extensions.push(
+                        int2.extension(&crate::oids::SUBJECT_KEY_IDENTIFIER)
+                            .unwrap()
+                            .clone(),
+                    );
+                })
+            })
+            .collect();
+        assert_eq!(pool[0].subject_key_id(), int2.subject_key_id());
+        pool.extend([c("int.pem"), int2.clone()]);
+        let pool = CertPool::new("p", pool);
+        let anchors = TrustAnchors::new("t", vec![c("root.pem")]);
+        let built = build_paths(
+            &c("leaf2.pem"),
+            &anchors,
+            &[&pool],
+            at(),
+            &BuildOptions::default(),
+        );
+        assert!(Arc::ptr_eq(&built.paths[0].certs[1], &int2));
+        assert_eq!(built.paths.len(), DEFAULT_MAX_PATHS);
+        assert_eq!(built.truncated, Some(BuildLimit::Paths));
     }
 
     /// Every `.pem` fixture.
@@ -682,12 +911,15 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(paths.len(), 1);
         assert!(paths[0].anchor.is_none());
+        // The longest partial path: int-crlsigner-sub.pem is named like the
+        // Issuing CA and issued by Rusty Signer Sub CA, one level more.
         assert_eq!(
             names(&paths[0].certs),
             [
                 "deep.example.test",
                 "Rusty Test Sub CA",
                 "Rusty Test Issuing CA",
+                "Rusty Signer Sub CA",
                 "Rusty Test Root CA"
             ]
         );
@@ -771,7 +1003,7 @@ mod tests {
         let pool = CertPool::new("loop", certs);
         let opts = BuildOptions::default();
         let start = Instant::now();
-        let (paths, work) = super::build(
+        let (BuiltPaths { paths, .. }, work) = super::build(
             &c("leaf2.pem"),
             &TrustAnchors::new("none", vec![]),
             &[&pool],
@@ -808,7 +1040,8 @@ mod tests {
         let none = TrustAnchors::new("none", vec![]);
         let opts = BuildOptions::default();
         let start = Instant::now();
-        let (paths, work) = super::build(&c("leaf2.pem"), &none, &[&pool], at(), &opts);
+        let (BuiltPaths { paths, .. }, work) =
+            super::build(&c("leaf2.pem"), &none, &[&pool], at(), &opts);
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "{:?}",
@@ -818,7 +1051,8 @@ mod tests {
         assert!(paths[0].anchor.is_none());
         assert_eq!(paths[0].certs.len(), DEFAULT_MAX_DEPTH);
         let one_encoding = CertPool::new("loop", same_name_loop(1000));
-        let (same, same_work) = super::build(&c("leaf2.pem"), &none, &[&one_encoding], at(), &opts);
+        let (BuiltPaths { paths: same, .. }, same_work) =
+            super::build(&c("leaf2.pem"), &none, &[&one_encoding], at(), &opts);
         assert_eq!(work, same_work);
         assert_eq!(same[0].certs.len(), DEFAULT_MAX_DEPTH);
         assert!(work <= work_bound(&opts, 1000), "{work}");
@@ -829,9 +1063,11 @@ mod tests {
     /// `max_steps + largest_lookup` candidates. Each candidate tried costs a
     /// step; each loop may look at one more after the budget runs out; a
     /// key-id group's members, skipped in the second pass, were all tried in
-    /// the first; there is one `search` call per candidate tried, plus one.
+    /// the first; there is one `search` call per candidate tried, plus one,
+    /// and one at the depth limit looks at up to `max_depth + 1` candidates
+    /// for an issuer it can't add.
     fn work_bound(opts: &BuildOptions, largest_lookup: usize) -> usize {
-        6 * opts.max_steps + largest_lookup + 3
+        6 * opts.max_steps + largest_lookup + 3 + (opts.max_depth + 1) * (opts.max_steps + 1)
     }
 
     #[test]
@@ -840,7 +1076,7 @@ mod tests {
         let pool = CertPool::new("flood", same_name_distinct_aki(n));
         let opts = BuildOptions::default();
         let start = Instant::now();
-        let (paths, work) = super::build(
+        let (BuiltPaths { paths, truncated }, work) = super::build(
             &c("leaf2.pem"),
             &TrustAnchors::new("none", vec![]),
             &[&pool],
@@ -856,7 +1092,11 @@ mod tests {
         assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
         assert_eq!(paths.len(), 1);
         assert!(paths[0].anchor.is_none());
-        assert_eq!(paths[0].certs.len(), DEFAULT_MAX_DEPTH);
+        // Every candidate at a level is ranked (one step each) before any
+        // whose key doesn't verify is tried, so 5000 of them per level
+        // spend the budget a few levels down, and the build says so.
+        assert!(paths[0].certs.len() >= 2);
+        assert_eq!(truncated, Some(BuildLimit::Steps));
     }
 
     #[test]
@@ -900,7 +1140,7 @@ mod tests {
         let pool = CertPool::new("loop", same_name_loop(1000));
         let opts = BuildOptions::default();
         let start = Instant::now();
-        let (paths, work) = super::build(
+        let (BuiltPaths { paths, .. }, work) = super::build(
             &c("leaf2.pem"),
             &TrustAnchors::new("none", vec![]),
             &[&pool],

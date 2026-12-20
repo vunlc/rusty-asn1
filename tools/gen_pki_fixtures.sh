@@ -201,6 +201,12 @@ sign int-crlsigner.pem 'Rusty Test Issuing CA' crlsign.key crlsigner_ext 0x08 ro
 genkey other-root.key EC ec_paramgen_curve:P-256
 sign other-root.pem 'Rusty Other Root CA' other-root.key root_ext 0x09 - - -sha256
 sign int-crlsigner-other.pem 'Rusty Test Issuing CA' crlsign.key crlsigner_ext 0x0A other-root.pem other-root.key -sha256
+# Another CRL signing key for the Issuing CA's name, certified by an
+# intermediate (Rusty Signer Sub CA) instead of by the root.
+genkey signer-sub.key EC ec_paramgen_curve:P-256
+sign signer-sub.pem 'Rusty Signer Sub CA' signer-sub.key int_ext 0x0B root.pem root.key -sha256
+genkey crlsign-sub.key EC ec_paramgen_curve:P-384
+sign int-crlsigner-sub.pem 'Rusty Test Issuing CA' crlsign-sub.key crlsigner_ext 0x0C signer-sub.pem signer-sub.key -sha256
 
 # Fingerprints, as `openssl x509 -fingerprint` prints them.
 "$O" x509 -in leaf.pem -noout -fingerprint -sha256 > leaf.sha256
@@ -263,6 +269,8 @@ crl int-idp-other int.pem int.key $NA idp_other "$W/empty.txt"
 crl int-idp-ca-only int.pem int.key $NA idp_ca "$W/empty.txt"
 crl int-idp-reasons int.pem int.key $NA idp_reasons "$W/empty.txt"
 crl int-by-signer int-crlsigner.pem crlsign.key $NA crl_plain "$W/revoked.txt"
+crl int-by-sub-signer int-crlsigner-sub.pem crlsign-sub.key $NA crl_plain "$W/revoked.txt"
+crl signer-sub signer-sub.pem signer-sub.key $NA crl_plain "$W/empty.txt"
 
 # ---- bundles, CSR -----------------------------------------------------------------
 
@@ -334,7 +342,7 @@ printf "$(printf '\\%03o' "$flipped")" >> sig-p256-tampered.der
 # ---- publish ------------------------------------------------------------------------------------
 
 for f in root int leaf leaf-revoked leaf-critical-unknown int2 leaf2 int-policymap \
-    leaf-policymap int-nc int-crlsigner other-root int-crlsigner-other leaf-nc-ok leaf-nc-excluded leaf-nc-outside ocsp-responder \
+    leaf-policymap int-nc int-crlsigner other-root int-crlsigner-other signer-sub int-crlsigner-sub leaf-nc-ok leaf-nc-excluded leaf-nc-outside ocsp-responder \
     old-1950 sig-rsa-sha1 sig-rsa-pss sig-p256 sig-p384 sig-p521 sig-secp256k1 \
     sig-brainpool256 sig-brainpool384 sig-ed25519 sig-ed448 sig-dsa; do
     cp "$f.pem" "$OUT/$f.pem"

@@ -12,7 +12,10 @@ use std::sync::Arc;
 
 use const_oid::ObjectIdentifier;
 
-use crate::build::{BuildOptions, build_paths};
+use crate::build::{
+    BuildLimit, BuildOptions, DEFAULT_MAX_DEPTH, DEFAULT_MAX_PATHS, DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_VERIFICATIONS, build_paths,
+};
 use crate::cert::Certificate;
 use crate::crl::{Crl, RevocationReason};
 use crate::ext::{GeneralName, Idp, ext_name};
@@ -579,6 +582,11 @@ enum Limit {
     SignatureChecks,
     SignerAttempts,
     SignersPerCrl,
+    /// A separate signer would need validating deeper than
+    /// `MAX_SIGNER_DEPTH`.
+    SignerDepth,
+    /// Building a separate signer's paths stopped at a limit.
+    SignerPaths(BuildLimit),
 }
 
 impl Limit {
@@ -595,6 +603,21 @@ impl Limit {
             ),
             Limit::SignersPerCrl => format!(
                 "it tries at most {MAX_SIGNERS} CRL signing certificates per CRL, and more were offered"
+            ),
+            Limit::SignerDepth => format!(
+                "it follows CRL signing certificates at most {MAX_SIGNER_DEPTH} levels deep, and this CRL needed another"
+            ),
+            Limit::SignerPaths(BuildLimit::Paths) => format!(
+                "it builds at most {DEFAULT_MAX_PATHS} paths for a CRL signing certificate, and more were possible"
+            ),
+            Limit::SignerPaths(BuildLimit::Steps) => format!(
+                "it stopped building paths for a CRL signing certificate after {DEFAULT_MAX_STEPS} steps"
+            ),
+            Limit::SignerPaths(BuildLimit::Depth) => format!(
+                "it builds paths of at most {DEFAULT_MAX_DEPTH} certificates for a CRL signing certificate, and a longer one was possible"
+            ),
+            Limit::SignerPaths(BuildLimit::Verifications) => format!(
+                "it stopped checking certificate signatures after {DEFAULT_MAX_VERIFICATIONS} while building paths for a CRL signing certificate"
             ),
         }
     }
@@ -777,16 +800,19 @@ fn issuer_signed(crl: &Crl, signer: &SigningContext) -> Result<bool, Problem> {
 
 /// Rule (b): a certificate named like the CRL's issuer, allowed to sign CRLs,
 /// whose key verifies the CRL and which itself validates to the same anchor.
-/// Only tried below `MAX_SIGNER_DEPTH`. Candidates whose subject key
-/// identifier is the CRL's authority key identifier go first (a hint only:
-/// SKIs can be copied, so a truncated search is `Capped`, never `NotFound`).
+/// Only tried below `MAX_SIGNER_DEPTH` (see [`at_depth_cap`]).
+/// Candidates whose subject key identifier is the CRL's authority key
+/// identifier go first (a hint only: SKIs can be copied, so a truncated
+/// search is `Capped`, never `NotFound`). A signer's path build that stops at
+/// a limit is `Capped` too, unless some signer validates.
 fn separate_signer(crl: &Crl, s: &SigningContext) -> SignerSearch {
-    if s.depth >= MAX_SIGNER_DEPTH {
-        return SignerSearch::NotFound;
-    }
     let Some(anchor) = s.anchor else {
         return SignerSearch::NotFound;
     };
+    if s.depth >= MAX_SIGNER_DEPTH {
+        // Depends on the certificate, not just its issuer: never cached.
+        return at_depth_cap(crl, s);
+    }
     let key = (
         crl.fingerprint_sha256(),
         s.cert.issuer.match_key(),
@@ -804,6 +830,41 @@ fn separate_signer(crl: &Crl, s: &SigningContext) -> SignerSearch {
     found
 }
 
+/// Rule (b) at `MAX_SIGNER_DEPTH`, where no signer can be followed. A CRL
+/// that doesn't list the certificate can only add a pass, so dropping it
+/// hides no revocation and it is simply not usable (the self-issued key
+/// rollovers of PKITS 4.5.3 to 4.5.7 reach this). One that lists it, with
+/// a signer on offer, is a limit (ruling T10-k).
+fn at_depth_cap(crl: &Crl, s: &SigningContext) -> SignerSearch {
+    if crl.find(&s.cert.serial).is_some() && !signer_candidates(crl, s).is_empty() {
+        SignerSearch::Capped(Limit::SignerDepth)
+    } else {
+        SignerSearch::NotFound
+    }
+}
+
+/// The certificates rule (b) may try for `crl`, other than the issuer, AKI
+/// matches first.
+fn signer_candidates(crl: &Crl, s: &SigningContext) -> Vec<Arc<Certificate>> {
+    let mut seen = HashSet::new();
+    if let Some(issuer) = s.issuer {
+        // Its key has already been tried.
+        seen.insert(issuer.fingerprint_sha256());
+    }
+    let mut candidates: Vec<Arc<Certificate>> = s
+        .input
+        .sources
+        .iter()
+        .flat_map(|source| source.issuers_of(s.cert))
+        .filter(|c| seen.insert(c.fingerprint_sha256()) && allows_crl_signing(c))
+        .collect();
+    if let Some(aki) = crl.authority_key_id() {
+        // Stable: otherwise in source order.
+        candidates.sort_by_key(|c| c.subject_key_id().as_deref() != Some(aki.as_slice()));
+    }
+    candidates
+}
+
 fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>) -> SignerSearch {
     let input = s.input;
     let mut unsupported = false;
@@ -814,22 +875,10 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
             SignerSearch::NotFound
         }
     };
-    let mut seen = HashSet::new();
-    if let Some(issuer) = s.issuer {
-        // Its key has already been tried.
-        seen.insert(issuer.fingerprint_sha256());
-    }
-    let mut candidates: Vec<Arc<Certificate>> = input
-        .sources
-        .iter()
-        .flat_map(|source| source.issuers_of(s.cert))
-        .filter(|c| seen.insert(c.fingerprint_sha256()) && allows_crl_signing(c))
-        .collect();
-    if let Some(aki) = crl.authority_key_id() {
-        // Stable: otherwise in source order.
-        candidates.sort_by_key(|c| c.subject_key_id().as_deref() != Some(aki.as_slice()));
-    }
+    let candidates = signer_candidates(crl, s);
     let truncated = candidates.len() > MAX_SIGNERS;
+    // The first limit a signer's path build hit.
+    let mut paths_cut = None;
     let anchors = TrustAnchors::new(input.anchors.label(), vec![anchor.clone()]);
     for candidate in candidates.into_iter().take(MAX_SIGNERS) {
         let attempts = s.cache.signer_attempts.get();
@@ -854,23 +903,29 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
             revocation: input.revocation,
             policy: PolicyInput::default(),
         };
-        let paths = build_paths(
+        let built = build_paths(
             &candidate,
             &anchors,
             &input.sources,
             input.time,
             &BuildOptions::default(),
         );
-        for path in paths.iter().filter(|p| p.anchor.is_some()) {
+        for path in built.paths.iter().filter(|p| p.anchor.is_some()) {
             match validate_path_at(path, &signer_input, s.depth + 1, s.cache).verdict {
                 Verdict::Valid => return SignerSearch::Found,
                 Verdict::Unsupported => unsupported = true,
                 Verdict::Invalid => {}
             }
         }
+        // Paths not built may validate: keep trying the other candidates,
+        // but never conclude "not found".
+        paths_cut = paths_cut.or(built.truncated);
     }
     if truncated {
         return SignerSearch::Capped(Limit::SignersPerCrl);
+    }
+    if let Some(limit) = paths_cut {
+        return SignerSearch::Capped(Limit::SignerPaths(limit));
     }
     not_found(unsupported)
 }
@@ -2610,7 +2665,12 @@ mod tests {
             MAX_SIGNER_DEPTH,
             &RevocationCache::default(),
         );
-        assert_eq!(at_cap.explanation, UNUSABLE_SIG);
+        // A signer is on offer but can't be followed: a limit, never a pass.
+        assert_eq!(at_cap.status, Status::Unsupported);
+        assert_eq!(
+            at_cap.explanation,
+            "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it follows CRL signing certificates at most 2 levels deep, and this CRL needed another."
+        );
         // Without an anchor (a partial path) there is nothing to chain to.
         let none = check(
             &leaf,
@@ -2624,6 +2684,8 @@ mod tests {
         );
         assert_eq!(none.explanation, UNUSABLE_SIG);
         // Without the issuer's certificate, its key alone is never enough.
+        // (No certificates on offer: at the cap, any would be a limit.)
+        let empty = CertPool::new("bundle.pem", Vec::new());
         let missing = check(
             &leaf,
             &int.spki,
@@ -2631,7 +2693,7 @@ mod tests {
             None,
             &input_for(
                 &anchors,
-                &pool,
+                &empty,
                 vec![crl("int.crl")],
                 RevocationMode::Require,
             ),
@@ -2829,5 +2891,119 @@ mod tests {
             c.explanation,
             "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it stopped checking CRL signatures after 128 in this validation."
         );
+    }
+
+    // ----- a signer's path build cut short never passes (ruling T10-k) -----
+
+    const BY_SUB_SIGNER_REVOKED: &str = "Revoked on 2025-06-01 00:00:00 UTC (key compromise).";
+
+    /// leaf-revoked under `mode` at 2025-07-01. int-stale.crl (usable then,
+    /// lists nothing) comes first; int-by-sub-signer.crl revokes the leaf and
+    /// is signed by int-crlsigner-sub.pem, a CRL signer under Rusty Signer
+    /// Sub CA. `fakes` go into the pool ahead of the real certificates.
+    fn signer_under_sub(fakes: Vec<Arc<Certificate>>, mode: RevocationMode) -> ValidationResult {
+        let mut pool = fakes;
+        pool.extend([
+            cert("int.pem"),
+            cert("signer-sub.pem"),
+            cert("int-crlsigner-sub.pem"),
+        ]);
+        let crls = [
+            "int-stale.crl",
+            "int-by-sub-signer.crl",
+            "signer-sub.crl",
+            "root.crl",
+        ];
+        run_with(
+            cert("leaf-revoked.pem"),
+            pool,
+            crls.iter().map(|f| crl(f)).collect(),
+            Vec::new(),
+            mode,
+            "2025-07-01",
+        )
+    }
+
+    /// The re-review's attack: `n` certificates named like Rusty Signer Sub
+    /// CA, issued under the root's name, with its subject key identifier but
+    /// int2's key.
+    fn sub_look_alikes(n: u16) -> Vec<Arc<Certificate>> {
+        let sub = cert("signer-sub.pem");
+        let ski = sub
+            .extension(&oids::SUBJECT_KEY_IDENTIFIER)
+            .unwrap()
+            .clone();
+        (0..n)
+            .map(|i| {
+                let mut c = (*cert("int2.pem")).clone();
+                c.subject = sub.subject.clone();
+                c.issuer = sub.issuer.clone();
+                c.extensions
+                    .retain(|e| e.oid != oids::SUBJECT_KEY_IDENTIFIER);
+                c.extensions.push(ski.clone());
+                c.der.extend(i.to_be_bytes());
+                Arc::new(c)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_crl_signer_under_an_intermediate_is_followed() {
+        for mode in [RevocationMode::Require, RevocationMode::BestEffort] {
+            let r = signer_under_sub(Vec::new(), mode);
+            assert_eq!(r.verdict, Verdict::Invalid, "{mode:?}");
+            assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
+            assert_eq!(expl(&r, 0, CheckKind::Revocation), BY_SUB_SIGNER_REVOKED);
+        }
+    }
+
+    #[test]
+    fn look_alike_intermediates_never_hide_a_crl_signer() {
+        // Re-review (round 3): 64 or more of them used to fill the path cap
+        // before the real Signer Sub CA, so the revoking CRL was dropped and
+        // int-stale.crl passed. Their key doesn't verify the signer, so the
+        // real issuer is tried first.
+        for mode in [RevocationMode::Require, RevocationMode::BestEffort] {
+            for n in [63, 64, 100] {
+                let r = signer_under_sub(sub_look_alikes(n), mode);
+                let e = expl(&r, 0, CheckKind::Revocation);
+                assert_ne!(r.verdict, Verdict::Valid, "{n} {mode:?}: {e}");
+                assert_eq!(r.certs[0].badge(), CertBadge::Revoked, "{n} {mode:?}: {e}");
+                assert_eq!(e, BY_SUB_SIGNER_REVOKED);
+            }
+        }
+    }
+
+    #[test]
+    fn intermediates_copying_the_real_key_block_a_pass() {
+        // Copies of Rusty Signer Sub CA, its key included, that may only sign
+        // CRLs. (A real attacker's copies would carry a broken signature
+        // instead; either way their paths fail.) Their key verifies the CRL
+        // signer, so they rank with the real one and, first in the pool,
+        // can fill the path cap: then no pass is possible.
+        let sub = cert("signer-sub.pem");
+        let copies = |n: u16| -> Vec<Arc<Certificate>> {
+            (0..n)
+                .map(|i| {
+                    let mut c =
+                        (*with_cert_ext(&sub, oids::KEY_USAGE, true, &[0x03, 0x02, 0x01, 0x02]))
+                            .clone();
+                    c.der.extend(i.to_be_bytes());
+                    Arc::new(c)
+                })
+                .collect()
+        };
+        for mode in [RevocationMode::Require, RevocationMode::BestEffort] {
+            // 63 leave room for the real path.
+            let r = signer_under_sub(copies(63), mode);
+            assert_eq!(r.certs[0].badge(), CertBadge::Revoked, "{mode:?}");
+            let r = signer_under_sub(copies(64), mode);
+            assert_ne!(r.verdict, Verdict::Valid, "{mode:?}");
+            assert_eq!(status(&r, 0, CheckKind::Revocation), Status::Unsupported);
+            assert_eq!(
+                expl(&r, 0, CheckKind::Revocation),
+                "Rusty ASN.1 reached a limit before it could check every CRL from Rusty Test Issuing CA: it builds at most 64 paths for a CRL signing certificate, and more were possible."
+            );
+        }
     }
 }
