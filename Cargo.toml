@@ -53,3 +53,24 @@ cbc = { version = "=0.2.1", features = ["alloc"] }
 des = "=0.9.0"
 rc2 = "=0.9.0"
 zeroize = { version = "=1.9.2", features = ["alloc"] }
+
+# Password-based key derivation runs 600,000 iterations; unoptimised it takes
+# seconds per test in debug builds (M3 pre-flight PF25).
+[profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.des]
+opt-level = 3
+[profile.dev.package.rc2]
+opt-level = 3
