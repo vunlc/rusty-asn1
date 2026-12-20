@@ -1854,6 +1854,38 @@ mod tests {
     }
 
     #[test]
+    fn report_text_escapes_certificate_names() {
+        // Final review M9 (a): a hostile CN and issuer in the [n], Subject
+        // and Issuer lines, and a hostile SAN when there is no CN.
+        let name = |cn: &str| {
+            crate::name::Name::from_der(&crate::name::encode_for_test(&[&[("2.5.4.3", 0x0c, cn)]]))
+                .unwrap()
+        };
+        let mut c = leaf();
+        c.subject = name("Evil\nPASS");
+        c.issuer = name("Evil\nIssuer");
+        let txt = crate::report::to_text(&run_cert(c, vec![cert("root.pem")]));
+        assert!(txt.contains("\n[1] Evil\\0APASS (Leaf)\n"), "{txt}");
+        assert!(txt.contains("\n    Subject: CN=Evil\\0APASS\n"), "{txt}");
+        assert!(txt.contains("\n    Issuer: CN=Evil\\0AIssuer\n"), "{txt}");
+        assert!(!txt.contains("\nPASS"), "{txt}");
+
+        let mut c = leaf();
+        c.subject = crate::name::Name::from_der(&crate::name::encode_for_test(&[])).unwrap();
+        let san = c
+            .extensions
+            .iter_mut()
+            .find(|e| e.oid == crate::oids::SUBJECT_ALT_NAME)
+            .unwrap();
+        san.value = vec![
+            0x30, 0x0b, 0x82, 0x09, b'e', b'v', b'i', b'l', b'\n', b'P', b'A', b'S', b'S',
+        ];
+        let txt = crate::report::to_text(&run_cert(c, vec![cert("root.pem")]));
+        assert!(txt.contains("\n[1] evil\\0APASS (Leaf)\n"), "{txt}");
+        assert!(!txt.contains("\nPASS"), "{txt}");
+    }
+
+    #[test]
     fn report_text_for_missing_issuer() {
         let r = run_anchors("leaf.pem", &["root.pem"], &[]);
         let fp = crate::cert::colon_hex(&cert("leaf.pem").fingerprint_sha256());

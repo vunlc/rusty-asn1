@@ -919,6 +919,27 @@ mod tests {
         assert!(!check.explanation.contains('\n'), "{}", check.explanation);
     }
 
+    #[test]
+    fn san_names_in_a_mismatch_are_escaped() {
+        // Final review M9 (b): a hostile dNSName in the list of SAN names.
+        let mut c = leaf();
+        let san = c
+            .extensions
+            .iter_mut()
+            .find(|e| e.oid == crate::oids::SUBJECT_ALT_NAME)
+            .unwrap();
+        let name = b"evil\nPASS \x1b[2Jok";
+        let mut value = vec![0x30, name.len() as u8 + 2, 0x82, name.len() as u8];
+        value.extend_from_slice(name);
+        san.value = value;
+        let check = hostname_check(&c, "api.example.test");
+        assert_eq!(check.status, Status::Fail);
+        assert_eq!(
+            check.explanation,
+            "api.example.test doesn't match any name in the SAN (evil\\0APASS \\1B[2Jok)."
+        );
+    }
+
     // ----- name constraints -----
 
     fn der(tag: u8, content: &[u8]) -> Vec<u8> {
