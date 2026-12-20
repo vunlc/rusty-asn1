@@ -1510,6 +1510,27 @@ mod tests {
     }
 
     #[test]
+    fn an_old_revoked_ocsp_answer_still_revokes() {
+        // Fix-wave re-review N1: BestEffort, no CRL, a revoked answer
+        // without nextUpdate made 2026-12-20, fetched at 2040.
+        let f = map(&[], &[(OCSP_URL, raw("ocsp-revoked-no-next.der"))]);
+        let anchors = root_anchors();
+        let pool = CertPool::new("bundle.pem", vec![cert("int.pem")]);
+        let input = input("leaf-revoked.pem", &anchors, vec![&pool]);
+        let (r, fetched) = validate_online(&input, &f, &Fetched::default());
+        assert_ne!(r.verdict, Verdict::Valid);
+        assert_eq!(r.certs[0].badge(), CertBadge::Revoked);
+        assert!(
+            fetched
+                .log
+                .iter()
+                .any(|e| e.url == OCSP_URL && e.outcome == Ok("OCSP: revoked".to_string())),
+            "{:?}",
+            fetched.log
+        );
+    }
+
+    #[test]
     fn ocsp_answer_for_another_certificate_is_never_good() {
         // The responder answers about leaf-revoked when asked about leaf.
         let f = map(

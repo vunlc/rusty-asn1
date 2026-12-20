@@ -306,9 +306,6 @@ pub fn check_response(
     }
     let this_update = to_chrono(&single.this_update)?;
     let next_update = single.next_update.as_ref().map(to_chrono).transpose()?;
-    if !is_current(this_update, next_update, time) {
-        return Err("The OCSP response is out of date.".into());
-    }
     let status = match &single.cert_status {
         CertStatus::Good(_) => OcspStatus::Good,
         CertStatus::Unknown(_) => OcspStatus::Unknown,
@@ -319,6 +316,15 @@ pub fn check_response(
                 .and_then(|r| RevocationReason::from_code(r as u8)),
         },
     };
+    // A revocation at or before `time` counts whatever the answer's age
+    // (ruling F-n, as for CRLs under T12-d): revoked certificates stay
+    // revoked. Anything else, a revocation dated later included, speaks
+    // only for the period the answer is current.
+    let revoked_by_then =
+        matches!(status, OcspStatus::Revoked { time: at, .. } if at <= time + CLOCK_SKEW);
+    if !revoked_by_then && !is_current(this_update, next_update, time) {
+        return Err("The OCSP response is out of date.".into());
+    }
     Ok(OcspAnswer {
         status,
         this_update,
@@ -570,5 +576,25 @@ mod tests {
         assert!(matches!(chosen.cert_status, CertStatus::Unknown(_)));
         let responses = [good];
         assert!(single_for(&responses, &cert("leaf-revoked.pem"), &int).is_none());
+    }
+
+    #[test]
+    fn a_revocation_counts_whatever_the_answer_s_age() {
+        // Fix-wave re-review N1: a revoked answer without nextUpdate (made
+        // 2026-12-20, revoked since 2025-06-01) still counts days or years
+        // later, and at a typed date before it was made; it is never
+        // thrown away as out of date.
+        let (leaf, int) = (cert("leaf-revoked.pem"), cert("int.pem"));
+        let der = raw("ocsp-revoked-no-next.der");
+        for at in ["2026-12-22", "2040-01-01", "2026-06-01"] {
+            let r = check_status(&der, &leaf, &int, t(at));
+            assert!(matches!(r, Ok(OcspStatus::Revoked { .. })), "{at}: {r:?}");
+        }
+        // Before the revocation, the answer says nothing about that time
+        // unless it is current then, like a good one (N2); here it isn't.
+        assert_eq!(
+            check_status(&der, &leaf, &int, t("2025-01-01")).unwrap_err(),
+            "The OCSP response is out of date."
+        );
     }
 }
