@@ -325,3 +325,79 @@ fn unlock_runs_as_a_job() {
         pki_core::workspace::KeyState::Ready(_)
     ));
 }
+
+/// A harness that steps 1/60 s a frame, so two clicks a few frames apart are a double-click.
+fn fast_harness() -> Harness {
+    egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_eframe(|cc| rusty_asn1::app::RustyApp::new_for_test(&cc.egui_ctx, temp_dir()))
+}
+
+fn steps(h: &mut Harness, n: usize) {
+    for _ in 0..n {
+        h.step();
+    }
+}
+
+/// T11: double-clicking the detail title opens the rename field; Enter on the unchanged name saves
+/// nothing, so `workspace.json` isn't written and the verdict made from the workspace stays.
+#[test]
+fn enter_on_the_unchanged_name_saves_nothing() {
+    use rusty_asn1::pki::validate_view;
+    let mut h = fast_harness();
+    let (root_key, _, _, leaf) = with_ca_and_leaf(&mut h);
+    let dir = h.state().ws.open.as_ref().unwrap().root.clone();
+    let der = h
+        .state()
+        .ws
+        .open
+        .as_ref()
+        .unwrap()
+        .cert(&leaf)
+        .unwrap()
+        .cert
+        .der
+        .clone();
+    {
+        let app = h.state_mut();
+        app.settings.validate.trust = rusty_asn1::state::TrustPref::Workspace;
+        app.settings.validate.purpose = "tls-server".into();
+        app.pki.validate.hostname = "api.example.test".into();
+        validate_view::set_target_from_bytes(app, "api.example.test".into(), &der).unwrap();
+        validate_view::run(app);
+    }
+    keys_screen(&mut h);
+    h.state_mut().ws.keys.selected = Some(root_key);
+    // Let the clicks made so far age out, so they can't count towards a double-click.
+    steps(&mut h, 40);
+    assert!(
+        validate_view::has_result(h.state()),
+        "{:?}",
+        h.state().toasts
+    );
+    let generation = h.state().ws.open.as_ref().unwrap().generation;
+    let json = std::fs::read(dir.join("workspace.json")).ok();
+
+    // The detail panel's title: the rightmost label with the key's name (the other is its row).
+    for _ in 0..2 {
+        h.query_all_by_label("root")
+            .max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
+            .expect("the key's name")
+            .click();
+        steps(&mut h, 2);
+    }
+    assert!(
+        h.query_by_label("Key name").is_some(),
+        "the double-click opens the rename field"
+    );
+    h.key_press(egui::Key::Enter);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Key name").is_none(), "the field closed");
+
+    let ws = h.state().ws.open.as_ref().unwrap();
+    assert_eq!(ws.display_name(&root_key), "root");
+    assert_eq!(ws.generation, generation, "nothing was saved");
+    assert_eq!(std::fs::read(dir.join("workspace.json")).ok(), json);
+    assert!(validate_view::has_result(h.state()), "the verdict stays");
+}
