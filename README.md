@@ -96,7 +96,7 @@ The validator fails closed: a case that should fail must fail or be reported as 
 **Workspaces**
 - A workspace is a folder you choose. It holds five subfolders, `keys`, `certs`, `requests`, `crls` and `templates`, and a `workspace.json` with what the files themselves can't hold: item names and comments, which CAs you trust, and each CA's CRL number and revocations. Everything else is plain PEM files that OpenSSL reads, and `workspace.json` is written with sorted keys, so a workspace works well in git.
 - Create one with New workspace… (the folder must be empty) or open one with Open workspace…, from the switcher at the top of the sidebar, which also lists recent workspaces. One workspace is open at a time, and the last one is opened again when the app starts. The status bar shows the folder and how many keys, certificates, requests and CRLs it holds.
-- The folder is read when the workspace opens and again whenever the window regains focus, so files added, changed or removed outside the app are picked up. A certificate and its key are linked by their public key, not by file name. Names and comments of items whose files are gone are dropped, and a toast says so.
+- The folder is read when the workspace opens and again whenever the window regains focus, so files added, changed or removed outside the app, `workspace.json` included, are picked up. A certificate and its key are linked by their public key, not by file name. Names and comments of items whose files are gone are dropped, and a toast says so.
 - Private keys are stored unencrypted, as PKCS#8 PEM files with permissions 0600 (owner only); a verify-only key keeps the PEM label it was imported with. The Keys screen says so once, until you click Got it.
 - The sidebar has Keys, Certificates, Requests, CRLs and Templates screens. The Keys, Requests and CRLs lists can be filtered and sorted by name or date. Keys and certificates can be renamed and given a comment. Every item can be exported and deleted (after a confirmation), and certificates, requests and CRLs can be opened in the ASN.1 workbench.
 
@@ -148,7 +148,7 @@ The validator fails closed: a case that should fail must fail or be reported as 
 - DSA, brainpool, Ed448, X25519 and X448 keys are verify-only: they can't sign certificates, requests or CRLs.
 - Name constraints can't be edited for directory names (only DNS names, email addresses, URIs and IP address ranges).
 - Changes made to the folder outside the app are picked up when the window regains focus, not while it has focus.
-- Two copies of the app working on one workspace can overwrite each other's changes to `workspace.json`.
+- Changes to `workspace.json` made by another copy of the app, or by git, are picked up when the window regains focus. An action that would overwrite them is refused, the workspace is reloaded, and the action must be done again.
 
 ## Build and run
 

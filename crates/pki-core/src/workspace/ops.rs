@@ -17,6 +17,7 @@ use const_oid::ObjectIdentifier;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::meta;
 use super::meta::{ItemMeta, Meta, Revocation, ca_id};
 use super::{
     ItemId, KeyState, NOT_HERE, SignedData, Slot, Workspace, WorkspaceError, delete_file,
@@ -46,6 +47,8 @@ const SELF_SIGNED_NEEDS_KEY: &str =
     "Self-signed certificates need the private key. Choose a key from this workspace.";
 const REMOVE_FROM_CRL: &str =
     "Remove from CRL is only for delta CRLs, which Rusty ASN.1 doesn't make.";
+const CHANGED_OUTSIDE: &str = "workspace.json was changed outside the app. The workspace has been \
+                              reloaded; do that again.";
 const TEMPLATE_GONE: &str = "This template isn't in the workspace any more.";
 /// Longest chain `chain_of` follows.
 const MAX_CHAIN: usize = 16;
@@ -809,6 +812,8 @@ impl Workspace {
             crls,
             notices,
         } = imported;
+        // Before anything is written, so nothing is left unnamed.
+        self.check_meta()?;
         let mut pending = Vec::new();
         for (parsed, name) in &keys {
             let key = &parsed.key;
@@ -896,11 +901,8 @@ impl Workspace {
         }
         // What was written stays, named, even when a later item failed.
         if summary.added > 0 {
-            match save_meta(&self.root, &meta) {
-                Ok(()) => {
-                    self.meta = meta;
-                    self.generation += 1;
-                }
+            match self.store_meta(meta) {
+                Ok(()) => self.generation += 1,
                 Err(e) => failed = failed.or(Some(e)),
             }
         }
@@ -1068,6 +1070,8 @@ impl Workspace {
     /// Deletes the item's file and its name, comment and trust. Asking
     /// first is the app's job; there is no undo.
     pub fn delete(&mut self, id: &ItemId) -> Result<(), WorkspaceError> {
+        // Before the file goes, so its name and trust can be removed with it.
+        self.check_meta()?;
         let file = match self.slot(id).ok_or_else(not_here)? {
             Slot::Key(i) => &self.keys[i].file,
             Slot::Cert(i) => &self.certs[i].file,
@@ -1088,10 +1092,7 @@ impl Workspace {
         meta.items.remove(&id.hex());
         meta.trusted.remove(&id.hex());
         meta.generated_crls.remove(&id.hex());
-        let saved = save_meta(&self.root, &meta);
-        if saved.is_ok() {
-            self.meta = meta;
-        }
+        let saved = self.store_meta(meta);
         self.generation += 1;
         self.rescan_noting();
         saved
@@ -1286,6 +1287,8 @@ impl Workspace {
         if self.slot(&id).is_some() {
             return Err(self.already_here("item", &id));
         }
+        // Before the file is written, so a key is never left unnamed.
+        self.check_meta()?;
         let rel = write_new(&self.root, sub, stem, PEM_EXT, contents, sub == "keys")?;
         let mut meta = self.meta.clone();
         meta.items.insert(
@@ -1297,7 +1300,7 @@ impl Workspace {
             },
         );
         also(&mut meta);
-        if let Err(e) = save_meta(&self.root, &meta) {
+        if let Err(e) = self.store_meta(meta) {
             if sub == "keys" {
                 // Never lose a key over its name: the file is the truth.
                 self.rescan_noting();
@@ -1307,9 +1310,10 @@ impl Workspace {
                 )));
             }
             let _ = delete_file(&self.root, &rel);
+            // A refused save rescans, which may have listed the file.
+            self.rescan_noting();
             return Err(e);
         }
-        self.meta = meta;
         self.generation += 1;
         self.rescan_noting();
         if self.slot(&id).is_none() {
@@ -1329,10 +1333,38 @@ impl Workspace {
 
     /// Saves `meta` and makes it current.
     fn commit_meta(&mut self, meta: Meta) -> Result<(), WorkspaceError> {
-        save_meta(&self.root, &meta)?;
-        self.meta = meta;
+        self.store_meta(meta)?;
         self.generation += 1;
         Ok(())
+    }
+
+    /// Saves `meta` as `workspace.json` and makes it current, after
+    /// `check_meta`. `generation` is the caller's to change.
+    pub(super) fn store_meta(&mut self, meta: Meta) -> Result<(), WorkspaceError> {
+        self.check_meta()?;
+        self.meta_seen = save_meta(&self.root, &meta)?;
+        self.meta = meta;
+        Ok(())
+    }
+
+    /// Refuses when `workspace.json` isn't the version last read or saved:
+    /// it changed outside the app, and saving would overwrite that. The
+    /// workspace is reloaded with a rescan first; a file that can't be read
+    /// is refused with why, and isn't saved over until it can be.
+    pub(super) fn check_meta(&mut self) -> Result<(), WorkspaceError> {
+        if meta::read(&self.root).0 == self.meta_seen {
+            self.meta_blocked = None;
+            return Ok(());
+        }
+        self.rescan_noting();
+        match self.meta_blocked.clone() {
+            Some(why) => {
+                // Said by the refusal; not twice.
+                self.notices.retain(|n| *n != why);
+                Err(refused(why))
+            }
+            None => Err(refused(CHANGED_OUTSIDE)),
+        }
     }
 }
 

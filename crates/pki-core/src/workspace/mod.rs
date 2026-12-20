@@ -30,7 +30,7 @@ use crate::sig::{self, SigOutcome};
 use crate::spec::template::Template;
 use crate::store::CertPool;
 
-pub(crate) use files::save_meta;
+use files::save_meta;
 pub use files::{delete_file, slug, write_new};
 pub use meta::{CaState, ItemMeta, Meta, Revocation, ca_id};
 pub use ops::{ExportFormat, ExportTask, ImportSummary, IssueInput, IssueSubjectKey, RequestInput};
@@ -144,6 +144,11 @@ pub struct Workspace {
     index: HashMap<ItemId, Slot>,
     /// Notices from operations, kept for `take_notices`.
     notices: Vec<String>,
+    /// The version of `workspace.json` last read or saved.
+    meta_seen: meta::MetaStamp,
+    /// Why `workspace.json` couldn't be read at the last rescan: `meta` is
+    /// the copy from before, and isn't saved over the file until it can be.
+    meta_blocked: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -214,7 +219,8 @@ impl Workspace {
             ))
         })?;
         // Read before anything is created, so a bad file changes nothing.
-        let loaded = meta::load(root)?;
+        let (mut meta_seen, loaded) = meta::read(root);
+        let loaded = loaded?;
         for sub in SUBFOLDERS {
             files::create_folder(root, sub)?;
         }
@@ -222,7 +228,7 @@ impl Workspace {
             Some(meta) => meta,
             None => {
                 let meta = Meta::default();
-                save_meta(root, &meta)?;
+                meta_seen = save_meta(root, &meta)?;
                 meta
             }
         };
@@ -238,14 +244,18 @@ impl Workspace {
             cache: scan::Cache::default(),
             index: HashMap::new(),
             notices: Vec::new(),
+            meta_seen,
+            meta_blocked: None,
         };
         let notices = ws.scan();
         Ok((ws, notices))
     }
 
     /// Reads the folder again. Notices are about files that are new or
-    /// changed since the last scan, and metadata dropped because its item
-    /// is gone. `generation` increases when anything changed.
+    /// changed since the last scan, metadata dropped because its item is
+    /// gone, and a `workspace.json` that can't be read. `workspace.json` is
+    /// read again when it changed outside the app. `generation` increases
+    /// when anything changed.
     pub fn rescan(&mut self) -> Vec<String> {
         self.scan()
     }
@@ -539,8 +549,7 @@ impl Workspace {
         if *entry == ItemMeta::default() {
             meta.items.remove(&id.hex());
         }
-        save_meta(&self.root, &meta)?;
-        self.meta = meta;
+        self.store_meta(meta)?;
         self.generation += 1;
         Ok(())
     }
@@ -1336,10 +1345,163 @@ mod tests {
         let err = Workspace::open(dir.path()).err().unwrap().to_string();
         assert!(err.starts_with("workspace.json can't be read: "), "{err}");
         assert!(
-            err.ends_with(". Fix or remove it, then open the workspace again."),
+            err.ends_with(
+                ". Fix it, or move it out of the folder to start again. Names, comments, \
+                 trust and revocations recorded in it are lost if you do."
+            ),
             "{err}"
         );
         assert_eq!(fs::read(dir.path().join("workspace.json")).unwrap(), b"{");
+    }
+
+    const CHANGED_OUTSIDE: &str = "workspace.json was changed outside the app. The workspace \
+                                   has been reloaded; do that again.";
+
+    /// Changes `workspace.json` as another program would.
+    fn edit_outside(root: &Path, change: impl FnOnce(&mut Meta)) {
+        let mut meta = on_disk(root);
+        change(&mut meta);
+        put(
+            root,
+            "workspace.json",
+            &serde_json::to_vec_pretty(&meta).unwrap(),
+        );
+    }
+
+    #[test]
+    fn outside_meta_edits_are_picked_up_by_a_rescan() {
+        let (dir, mut ws) = new_ws();
+        let root = dir.path();
+        copy(root, "root.pem", "certs/root.pem");
+        ws.rescan();
+        let id = id_of("root.pem");
+        assert!(!ws.is_trusted(&id));
+        let generation = ws.generation;
+        edit_outside(root, |m| {
+            m.trusted.insert(id.hex());
+        });
+        assert!(ws.rescan().is_empty());
+        assert!(ws.is_trusted(&id));
+        assert_eq!(ws.trusted_cas().len(), 1);
+        assert!(ws.generation > generation);
+        // Unchanged since: nothing to do.
+        let generation = ws.generation;
+        assert!(ws.rescan().is_empty());
+        assert_eq!(ws.generation, generation);
+        // A removed file is a version too: an empty one, saved over freely.
+        fs::remove_file(root.join("workspace.json")).unwrap();
+        ws.rescan();
+        assert!(!ws.is_trusted(&id));
+        assert!(ws.generation > generation);
+        ws.set_name(&id, "Root").unwrap();
+        assert_eq!(on_disk(root).items[&id.hex()].name, "Root");
+    }
+
+    #[test]
+    fn saving_over_an_outside_edit_is_refused() {
+        let (dir, mut ws) = new_ws();
+        let root = dir.path();
+        copy(root, "root.pem", "certs/root.pem");
+        copy(root, "int.pem", "certs/int.pem");
+        ws.rescan();
+        let (root_id, int_id) = (id_of("root.pem"), id_of("int.pem"));
+        ws.set_name(&root_id, "Root").unwrap();
+        let records = CaState {
+            crl_number: 7,
+            revoked: vec![Revocation {
+                serial: "1001".into(),
+                date: chrono::DateTime::UNIX_EPOCH,
+                reason: "keyCompromise".into(),
+                invalidity_date: None,
+            }],
+        };
+        // A teammate's trust and revocation, from a git pull.
+        edit_outside(root, |m| {
+            m.trusted.insert(int_id.hex());
+            m.cas.insert("ab".repeat(32), records.clone());
+        });
+        let generation = ws.generation;
+        let err = ws.set_name(&root_id, "Renamed").unwrap_err().to_string();
+        assert_eq!(err, CHANGED_OUTSIDE);
+        // Nothing is lost, and the workspace is the file now.
+        let disk = on_disk(root);
+        assert!(disk.trusted.contains(&int_id.hex()));
+        assert_eq!(disk.cas.get(&"ab".repeat(32)), Some(&records));
+        assert_eq!(disk.items[&root_id.hex()].name, "Root");
+        assert_eq!(ws.meta, disk);
+        assert!(ws.is_trusted(&int_id));
+        assert!(ws.generation > generation);
+        // Done again, it is saved along with the outside change.
+        ws.set_name(&root_id, "Renamed").unwrap();
+        let disk = on_disk(root);
+        assert!(disk.trusted.contains(&int_id.hex()));
+        assert_eq!(disk.cas.get(&"ab".repeat(32)), Some(&records));
+        assert_eq!(disk.items[&root_id.hex()].name, "Renamed");
+
+        // The same for every kind of save: trust …
+        edit_outside(root, |m| {
+            m.trusted.remove(&int_id.hex());
+        });
+        let err = ws.set_trusted(&root_id, true).unwrap_err().to_string();
+        assert_eq!(err, CHANGED_OUTSIDE);
+        assert!(on_disk(root).trusted.is_empty());
+        assert!(!ws.is_trusted(&int_id));
+        // … a new key, whose file isn't written …
+        edit_outside(root, |m| m.items.clear());
+        let key = PrivateKey::generate(KeyAlgorithm::P256).unwrap();
+        let err = ws
+            .add_key("New", key, chrono::DateTime::UNIX_EPOCH)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, CHANGED_OUTSIDE);
+        assert_eq!(fs::read_dir(root.join("keys")).unwrap().count(), 0);
+        assert!(ws.keys.is_empty());
+        assert_eq!(ws.display_name(&root_id), "Rusty Test Root CA");
+        // … and a delete, whose file stays.
+        edit_outside(root, |m| {
+            m.trusted.insert(root_id.hex());
+        });
+        let err = ws.delete(&root_id).unwrap_err().to_string();
+        assert_eq!(err, CHANGED_OUTSIDE);
+        assert!(root.join("certs/root.pem").exists());
+        assert!(ws.is_trusted(&root_id));
+        assert!(ws.take_notices().is_empty());
+    }
+
+    #[test]
+    fn unreadable_meta_on_rescan_keeps_memory_and_the_file() {
+        let (dir, mut ws) = new_ws();
+        let root = dir.path();
+        copy(root, "root.pem", "certs/root.pem");
+        ws.rescan();
+        let id = id_of("root.pem");
+        ws.set_name(&id, "Root").unwrap();
+        let before = ws.meta.clone();
+        put(root, "workspace.json", b"{");
+        let notices = ws.rescan();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        // The same notice as when opening.
+        let opened = Workspace::open(root).err().unwrap().to_string();
+        assert_eq!(notices[0], opened);
+        assert_eq!(ws.meta, before);
+        assert_eq!(ws.display_name(&id), "Root");
+        // Said once.
+        assert!(ws.rescan().is_empty());
+        // Never saved over, and refused with why.
+        let err = ws.set_name(&id, "Other").unwrap_err().to_string();
+        assert_eq!(err, opened);
+        assert!(ws.take_notices().is_empty());
+        assert!(ws.set_trusted(&id, true).is_err());
+        assert_eq!(fs::read(root.join("workspace.json")).unwrap(), b"{");
+        assert_eq!(ws.meta, before);
+        // Readable again, it is read.
+        let mut fixed = before.clone();
+        fixed.items.get_mut(&id.hex()).unwrap().name = "Fixed".into();
+        put(root, "workspace.json", &serde_json::to_vec(&fixed).unwrap());
+        assert!(ws.rescan().is_empty());
+        assert_eq!(ws.display_name(&id), "Fixed");
+        ws.set_name(&id, "Other").unwrap();
+        assert_eq!(on_disk(root).items[&id.hex()].name, "Other");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
-use super::meta::{META_FILE, Meta};
+use super::meta::{META_FILE, Meta, MetaStamp};
 use super::{SUBFOLDERS, WorkspaceError};
 
 const MAX_SLUG: usize = 64;
@@ -145,8 +145,8 @@ pub fn delete_file(root: &Path, rel: &Path) -> Result<(), WorkspaceError> {
 }
 
 /// Replaces `workspace.json`: a new temporary file, written and synced, is
-/// renamed over it.
-pub(crate) fn save_meta(root: &Path, meta: &Meta) -> Result<(), WorkspaceError> {
+/// renamed over it. Returns the version written.
+pub(super) fn save_meta(root: &Path, meta: &Meta) -> Result<MetaStamp, WorkspaceError> {
     let not_saved = |e: &dyn std::fmt::Display| {
         WorkspaceError::Io(format!("{META_FILE} couldn't be saved: {e}."))
     };
@@ -177,7 +177,7 @@ pub(crate) fn save_meta(root: &Path, meta: &Meta) -> Result<(), WorkspaceError> 
     if let Ok(dir) = fs::File::open(root) {
         let _ = dir.sync_all();
     }
-    Ok(())
+    Ok(MetaStamp::of(&json))
 }
 
 /// Creates `root/sub` if it is missing (0700 for `keys/` on Unix).

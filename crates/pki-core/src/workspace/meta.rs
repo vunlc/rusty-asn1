@@ -20,6 +20,10 @@ pub const META_FILE: &str = "workspace.json";
 /// The `workspace.json` format this version reads and writes.
 const VERSION: u32 = 1;
 
+/// What to do about a `workspace.json` that can't be read.
+const FIX: &str = "Fix it, or move it out of the folder to start again. Names, comments, trust \
+                   and revocations recorded in it are lost if you do.";
+
 const NEWER: &str =
     "This workspace was saved by a newer version of Rusty ASN.1. Update Rusty ASN.1 to open it.";
 
@@ -86,38 +90,77 @@ pub fn ca_id(cert: &Certificate) -> String {
     hex::encode(h.finalize())
 }
 
+/// Which version of `workspace.json` is on disk: SHA-256 of its bytes, or
+/// that there is none. A file that can't be read at all is `Unreadable`,
+/// which never matches a version the workspace has seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MetaStamp {
+    Missing,
+    Hash([u8; 32]),
+    Unreadable,
+}
+
+impl MetaStamp {
+    pub(super) fn of(bytes: &[u8]) -> MetaStamp {
+        MetaStamp::Hash(Sha256::digest(bytes).into())
+    }
+}
+
 /// Reads `workspace.json`; `None` when there is none. A file that can't be
 /// read is an error, and is left as it is.
+#[cfg(test)]
 pub(super) fn load(root: &Path) -> Result<Option<Meta>, WorkspaceError> {
+    read(root).1
+}
+
+/// Reads `workspace.json`: which version is on disk, and what it holds
+/// (`None` when there is none). A file that can't be read is an error, and
+/// is left as it is.
+pub(super) fn read(root: &Path) -> (MetaStamp, Result<Option<Meta>, WorkspaceError>) {
     let path = root.join(META_FILE);
     // Parser errors may quote the file.
     let unreadable = |detail: String| {
         WorkspaceError::Refused(format!(
-            "{META_FILE} can't be read: {}. Fix or remove it, then open the workspace again.",
+            "{META_FILE} can't be read: {}. {FIX}",
             crate::escape_text(&detail)
         ))
     };
     // A FIFO or device would block or never end.
     match fs::metadata(&path) {
         Ok(m) if m.is_file() => {}
-        Ok(_) => return Err(unreadable("it isn't a file".into())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(unreadable(e.to_string())),
+        Ok(_) => {
+            return (
+                MetaStamp::Unreadable,
+                Err(unreadable("it isn't a file".into())),
+            );
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (MetaStamp::Missing, Ok(None)),
+        Err(e) => return (MetaStamp::Unreadable, Err(unreadable(e.to_string()))),
     }
-    let file = fs::File::open(&path).map_err(|e| unreadable(e.to_string()))?;
     let mut bytes = Vec::new();
-    file.take(MAX_INPUT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| unreadable(e.to_string()))?;
-    if bytes.len() > MAX_INPUT_BYTES {
-        return Err(unreadable("it is larger than 16 MiB".into()));
+    let read = fs::File::open(&path).and_then(|file| {
+        file.take(MAX_INPUT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+    });
+    match read {
+        Ok(_) => {}
+        // Deleted since it was looked at.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (MetaStamp::Missing, Ok(None)),
+        Err(e) => return (MetaStamp::Unreadable, Err(unreadable(e.to_string()))),
     }
-    let meta: Meta = serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+    let stamp = MetaStamp::of(&bytes);
+    if bytes.len() > MAX_INPUT_BYTES {
+        return (stamp, Err(unreadable("it is larger than 16 MiB".into())));
+    }
+    let meta: Meta = match serde_json::from_slice(&bytes) {
+        Ok(meta) => meta,
+        Err(e) => return (stamp, Err(unreadable(e.to_string()))),
+    };
     // A newer format may hold fields a save here would drop.
     if meta.version > VERSION {
-        return Err(WorkspaceError::Refused(NEWER.into()));
+        return (stamp, Err(WorkspaceError::Refused(NEWER.into())));
     }
-    Ok(Some(meta))
+    (stamp, Ok(Some(meta)))
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::meta;
 use super::{
     ItemId, KeyState, SUBFOLDERS, SignedData, Slot, Workspace, WorkspaceError, WsCert, WsCrl,
     WsCsr, WsFile, WsKey, WsTemplate,
@@ -181,13 +182,14 @@ impl Cache {
 }
 
 impl Workspace {
-    /// Reads the folders, rebuilds the lists and links, and drops metadata
-    /// of items that are gone. Returns notices.
+    /// Reads `workspace.json` again if it changed, reads the folders,
+    /// rebuilds the lists and links, and drops metadata of items that are
+    /// gone. Returns notices.
     pub(super) fn scan(&mut self) -> Vec<String> {
         let mut notices = Vec::new();
+        let mut changed = self.reload_meta(&mut notices);
         let mut previous = std::mem::take(&mut self.cache.files);
         let mut stat_notes = BTreeMap::new();
-        let mut changed = false;
         let mut complete = true;
         for sub in SUBFOLDERS {
             let (names, listed) = self.list_folder(sub, &mut notices);
@@ -236,6 +238,34 @@ impl Workspace {
             self.generation += 1;
         }
         notices
+    }
+
+    /// Replaces `meta` with `workspace.json` when the file isn't the version
+    /// last read or saved (a missing file is one version). When it can't be
+    /// read, `meta` stays as it was, a notice says why (once), and saves are
+    /// refused until it can be. Returns whether `meta` was replaced.
+    fn reload_meta(&mut self, notices: &mut Vec<String>) -> bool {
+        let (stamp, loaded) = meta::read(&self.root);
+        if stamp == self.meta_seen {
+            self.meta_blocked = None;
+            return false;
+        }
+        match loaded {
+            Ok(meta) => {
+                self.meta = meta.unwrap_or_default();
+                self.meta_seen = stamp;
+                self.meta_blocked = None;
+                true
+            }
+            Err(e) => {
+                let why = e.to_string();
+                if self.meta_blocked.as_ref() != Some(&why) {
+                    notices.push(why.clone());
+                }
+                self.meta_blocked = Some(why);
+                false
+            }
+        }
     }
 
     /// The names in `sub`, sorted, without dot files: at most `max_files`.

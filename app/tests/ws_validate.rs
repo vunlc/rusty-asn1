@@ -309,6 +309,32 @@ fn workspace_change_clears_verdict() {
     assert!(!rusty_asn1::commands::enabled(h.state(), "export-report"));
 }
 
+/// FW-1: `workspace.json` changed outside the app (a git pull that stops trusting the root) is read on
+/// the next rescan, which clears the verdict; validating again uses the new trust.
+#[test]
+fn outside_workspace_json_edit_clears_verdict() {
+    let mut h = harness();
+    let (root, _) = valid_with_workspace_cas(&mut h);
+    clear_toasts(&mut h);
+    let path = ws(&mut h).root.join("workspace.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    meta["trusted"] = serde_json::json!([]);
+    std::fs::write(&path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+    rusty_asn1::workspace::rescan(h.state_mut());
+    h.run();
+    assert!(!ws(&mut h).is_trusted(&root));
+    assert!(h.state().pki.validate.result.is_none());
+    validate_view::run(h.state_mut());
+    h.run();
+    assert_ne!(verdict(&h), Some(Verdict::Valid));
+    assert!(
+        toasts(&h).contains(&NO_TRUSTED_CA.to_string()),
+        "{:?}",
+        toasts(&h)
+    );
+}
+
 #[test]
 fn reopened_workspace_clears_verdict() {
     let mut h = harness();
