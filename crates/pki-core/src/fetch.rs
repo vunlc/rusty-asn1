@@ -95,3 +95,18 @@ pub struct FetchLogEntry {
     pub url: String,
     pub outcome: Result<String, String>,
 }
+
+/// Everything fetched so far (stub: the data only; Task 12 adds `validate_online`).
+#[derive(Debug, Clone, Default)]
+pub struct Fetched {
+    pub certs: Vec<std::sync::Arc<crate::cert::Certificate>>,
+    pub crls: Vec<std::sync::Arc<crate::crl::Crl>>,
+    pub ocsp: Vec<crate::validate::OcspEvidence>,
+    pub log: Vec<FetchLogEntry>,
+}
+
+impl Fetched {
+    pub fn requests(&self) -> usize {
+        self.log.len()
+    }
+}
