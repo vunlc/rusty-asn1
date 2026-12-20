@@ -233,7 +233,9 @@ pub(crate) fn check(
     // revocation from any responder settles it. A good answer still lets a
     // usable CRL that lists the certificate overrule it (step 5), and counts
     // only while it is current at the validation time (ruling F-f): it was
-    // judged when fetched, perhaps for another time.
+    // judged when fetched, perhaps for another time. Like a CRL entry, a
+    // revocation dated after the validation time isn't one yet: such an
+    // answer says the certificate was good then, and counts as good.
     let mut ocsp_note = None;
     let mut ocsp_good = None;
     if !input.ocsp.is_empty() {
@@ -246,7 +248,7 @@ pub(crate) fn check(
         for e in answers {
             let url = sanitize_text(&e.url);
             match &e.outcome {
-                Ok(OcspStatus::Revoked { time: at, reason }) => {
+                Ok(OcspStatus::Revoked { time: at, reason }) if *at <= input.time => {
                     return Check::revoked(format!(
                         "Revoked on {} ({}), according to the OCSP responder at {url}.",
                         time::display(*at),
@@ -258,7 +260,7 @@ pub(crate) fn check(
                         "its answer is out of date at the validation time".to_string()
                     });
                 }
-                Ok(OcspStatus::Good) => {
+                Ok(OcspStatus::Good | OcspStatus::Revoked { .. }) => {
                     ocsp_good.get_or_insert(url);
                 }
                 Ok(OcspStatus::Unknown) => {
@@ -3412,5 +3414,89 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Valid);
         // One CRL from each of the two issuers checked.
         assert!(cache.crls_visited() <= 4, "{}", cache.crls_visited());
+    }
+
+    // ----- an OCSP revocation dated after the validation time (N2) -----
+
+    #[test]
+    fn an_ocsp_revocation_after_the_validation_time_is_not_a_revocation() {
+        // Like a CRL entry dated later: at the validation time the
+        // certificate wasn't revoked yet, so the answer counts as good,
+        // and only while it is current.
+        let leaf = cert("leaf.pem");
+        let revoked_2030 = Ok(OcspStatus::Revoked {
+            time: t("2030-01-01"),
+            reason: None,
+        });
+        let mut current = ocsp_between(&leaf, t("2026-05-30"), Some(t("2026-06-06")));
+        current.outcome = revoked_2030.clone();
+        let run = |e: OcspEvidence| {
+            run_with(
+                leaf.clone(),
+                vec![cert("int.pem")],
+                vec![crl("root.crl")],
+                vec![e],
+                RevocationMode::BestEffort,
+                "2026-06-01",
+            )
+        };
+        let r = run(current);
+        let c = find(&r, 0, CheckKind::Revocation);
+        assert!(!c.revoked);
+        assert_eq!(c.status, Status::Pass);
+        assert_eq!(
+            c.explanation,
+            "Not revoked according to the OCSP responder at http://ocsp.example.test."
+        );
+        let mut stale = ocsp_between(&leaf, t("2030-01-01"), Some(t("2030-01-08")));
+        stale.outcome = revoked_2030;
+        let r = run(stale);
+        let c = find(&r, 0, CheckKind::Revocation);
+        assert!(!c.revoked);
+        assert_eq!(c.status, Status::NotChecked);
+        assert!(
+            c.explanation
+                .ends_with("its answer is out of date at the validation time."),
+            "{}",
+            c.explanation
+        );
+    }
+
+    #[test]
+    fn a_signer_revoked_only_later_still_signs_a_revoking_crl() {
+        // Fix-wave re-review N2: the separate CRL signer is reported revoked
+        // by OCSP as of 2030, after the validation time. That once read as
+        // a genuine revocation, so under F-e the signer was "not found",
+        // its CRL revoking the leaf was dropped and an older CRL passed.
+        let signer = cert("int-crlsigner.pem");
+        let root = cert("root.pem");
+        for mode in [RevocationMode::BestEffort, RevocationMode::Require] {
+            let ocsp = OcspEvidence {
+                url: "http://ocsp.example.test".into(),
+                cert_sha256: signer.fingerprint_sha256(),
+                issuer_spki_sha256: root.spki.sha256(),
+                outcome: Ok(OcspStatus::Revoked {
+                    time: t("2030-01-01"),
+                    reason: None,
+                }),
+                this_update: Some(t("2030-01-01")),
+                next_update: Some(t("2030-01-08")),
+            };
+            let r = run_with(
+                cert("leaf-revoked.pem"),
+                vec![cert("int.pem"), signer.clone()],
+                vec![
+                    crl("int-by-signer.crl"),
+                    crl("int-empty-old.crl"),
+                    crl("root.crl"),
+                ],
+                vec![ocsp],
+                mode,
+                "2026-06-01",
+            );
+            let e = expl(&r, 0, CheckKind::Revocation);
+            assert_ne!(r.verdict, Verdict::Valid, "{mode:?}: {e}");
+            assert_eq!(r.certs[0].badge(), CertBadge::Revoked, "{mode:?}: {e}");
+        }
     }
 }
