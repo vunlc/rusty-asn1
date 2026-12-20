@@ -78,14 +78,42 @@ pub fn no_well_defined_expiry() -> DateTime<Utc> {
     parse_generalized_time(NO_WELL_DEFINED_EXPIRY.as_bytes()).expect("a valid constant")
 }
 
-/// DER time: UTCTime for years 1950 to 2049, GeneralizedTime otherwise.
-/// Fractions of a second are dropped.
-pub fn encode_time(t: DateTime<Utc>) -> Vec<u8> {
-    if (1950..2050).contains(&t.year()) {
-        crate::der_write::tlv(0x17, t.format("%y%m%d%H%M%SZ").to_string().as_bytes())
+/// A time outside the years 0000 to 9999, which DER can't write.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("A date in the year {0} can't be written. Choose a date between the years 0000 and 9999.")]
+pub struct YearOutOfRange(pub i32);
+
+fn in_range(t: DateTime<Utc>) -> Result<(), YearOutOfRange> {
+    if (0..=9999).contains(&t.year()) {
+        Ok(())
     } else {
-        crate::der_write::tlv(0x18, t.format("%Y%m%d%H%M%SZ").to_string().as_bytes())
+        Err(YearOutOfRange(t.year()))
     }
+}
+
+/// DER time: UTCTime for years 1950 to 2049, GeneralizedTime otherwise.
+/// Fractions of a second are dropped; a year outside 0000 to 9999 is refused.
+pub fn encode_time(t: DateTime<Utc>) -> Result<Vec<u8>, YearOutOfRange> {
+    in_range(t)?;
+    if (1950..2050).contains(&t.year()) {
+        Ok(crate::der_write::tlv(
+            0x17,
+            t.format("%y%m%d%H%M%SZ").to_string().as_bytes(),
+        ))
+    } else {
+        encode_generalized_time(t)
+    }
+}
+
+/// A DER GeneralizedTime whatever the year, for fields that must be one
+/// (such as a CRL entry's invalidityDate). Fractions of a second are
+/// dropped; a year outside 0000 to 9999 is refused.
+pub fn encode_generalized_time(t: DateTime<Utc>) -> Result<Vec<u8>, YearOutOfRange> {
+    in_range(t)?;
+    Ok(crate::der_write::tlv(
+        0x18,
+        t.format("%Y%m%d%H%M%SZ").to_string().as_bytes(),
+    ))
 }
 
 pub fn display(t: DateTime<Utc>) -> String {
@@ -169,11 +197,33 @@ mod tests {
             ),
         ];
         for (t, want) in cases {
-            let der = encode_time(t);
+            let der = encode_time(t).unwrap();
             assert_eq!(der, want);
             assert_eq!(read_time(&DerReader::new(&der).read().unwrap()).unwrap(), t);
         }
         let frac = at(b"20260601120000.987Z");
-        assert_eq!(encode_time(frac), b"\x17\x0d260601120000Z");
+        assert_eq!(encode_time(frac).unwrap(), b"\x17\x0d260601120000Z");
+    }
+
+    #[test]
+    fn generalized_time_and_year_guard() {
+        use chrono::TimeZone;
+        let at = |s: &[u8]| parse_generalized_time(s).unwrap();
+        assert_eq!(
+            encode_generalized_time(at(b"20260601120000.5Z")).unwrap(),
+            b"\x18\x0f20260601120000Z"
+        );
+        let year_zero = at(b"00000101000000Z");
+        assert_eq!(encode_time(year_zero).unwrap(), b"\x18\x0f00000101000000Z");
+        let after = Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap();
+        let before = Utc.with_ymd_and_hms(-1, 12, 31, 0, 0, 0).unwrap();
+        for t in [after, before] {
+            assert_eq!(encode_time(t), Err(YearOutOfRange(t.year())));
+            assert_eq!(encode_generalized_time(t), Err(YearOutOfRange(t.year())));
+        }
+        assert_eq!(
+            YearOutOfRange(10000).to_string(),
+            "A date in the year 10000 can't be written. Choose a date between the years 0000 and 9999."
+        );
     }
 }
