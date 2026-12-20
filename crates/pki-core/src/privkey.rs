@@ -6,7 +6,7 @@
 //! encodes are returned in `Zeroizing` buffers, and `Debug` never shows key
 //! material.
 
-use crate::alg::{AlgorithmId, SigHash, read_algorithm};
+use crate::alg::{AlgorithmId, SigHash, read_algorithm, sig_hash_of};
 use crate::der_util::{self, DerReader, Tlv};
 use crate::der_write;
 use crate::key::{KeyKind, Spki};
@@ -336,35 +336,38 @@ impl PrivateKey {
         }
     }
 
-    /// Signs `message`: RSA PKCS#1 v1.5 or ECDSA with `hash`, or Ed25519
-    /// (which takes no `hash`).
-    pub fn sign(&self, message: &[u8], hash: Option<SigHash>) -> Result<Signed, KeyError> {
+    /// The AlgorithmIdentifier [`PrivateKey::sign`] writes for `hash`, without
+    /// signing. `None` means the key's [`PrivateKey::default_hash`]; Ed25519
+    /// takes no hash, so it refuses `Some`.
+    pub fn signature_algorithm(&self, hash: Option<SigHash>) -> Result<AlgorithmId, KeyError> {
         if !self.can_sign() {
             return Err(KeyError::CantSign(self.family()));
         }
-        if let PrivateKey::Ed25519(k) = self {
+        if let PrivateKey::Ed25519(_) = self {
             if hash.is_some() {
                 return Err(KeyError::Unsupported(ED25519_NO_HASH.into()));
             }
-            use signature::Signer;
-            return Ok(Signed {
-                algorithm: AlgorithmId {
-                    oid: oids::ED25519,
-                    params: None,
-                },
-                signature: k.sign(message).to_bytes().to_vec(),
+            return Ok(AlgorithmId {
+                oid: oids::ED25519,
+                params: None,
             });
         }
-        let Some(hash) = hash.filter(|h| self.hashes().contains(h)) else {
+        let Some(hash) = hash
+            .or(self.default_hash())
+            .filter(|h| self.hashes().contains(h))
+        else {
             return Err(KeyError::Unsupported(choose_hash(self.hashes())));
         };
-        let digest = match hash {
-            SigHash::Sha256 => Sha256::digest(message).to_vec(),
-            SigHash::Sha384 => Sha384::digest(message).to_vec(),
-            SigHash::Sha512 => Sha512::digest(message).to_vec(),
-        };
-        let ecdsa = |signature| Signed {
-            algorithm: AlgorithmId {
+        Ok(match self {
+            PrivateKey::Rsa(_) => AlgorithmId {
+                oid: match hash {
+                    SigHash::Sha256 => oids::SHA256_WITH_RSA,
+                    SigHash::Sha384 => oids::SHA384_WITH_RSA,
+                    SigHash::Sha512 => oids::SHA512_WITH_RSA,
+                },
+                params: Some(der_write::null()),
+            },
+            _ => AlgorithmId {
                 oid: match hash {
                     SigHash::Sha256 => oids::ECDSA_WITH_SHA256,
                     SigHash::Sha384 => oids::ECDSA_WITH_SHA384,
@@ -373,39 +376,51 @@ impl PrivateKey {
                 // RFC 5758 §3.2: no parameters, not even NULL.
                 params: None,
             },
+        })
+    }
+
+    /// Signs `message`: RSA PKCS#1 v1.5 or ECDSA with `hash` (`None`: the
+    /// key's default hash), or Ed25519 (which takes no `hash`). The
+    /// algorithm is the one [`PrivateKey::signature_algorithm`] gives.
+    pub fn sign(&self, message: &[u8], hash: Option<SigHash>) -> Result<Signed, KeyError> {
+        let algorithm = self.signature_algorithm(hash)?;
+        let signed = |signature| Signed {
+            algorithm: algorithm.clone(),
             signature,
         };
-        Ok(match self {
+        if let PrivateKey::Ed25519(k) = self {
+            use signature::Signer;
+            return Ok(signed(k.sign(message).to_bytes().to_vec()));
+        }
+        let hash = sig_hash_of(&algorithm).expect("an RSA or ECDSA algorithm names its hash");
+        let digest = match hash {
+            SigHash::Sha256 => Sha256::digest(message).to_vec(),
+            SigHash::Sha384 => Sha384::digest(message).to_vec(),
+            SigHash::Sha512 => Sha512::digest(message).to_vec(),
+        };
+        Ok(signed(match self {
             PrivateKey::Rsa(k) => {
                 use rsa::Pkcs1v15Sign;
-                let (scheme, oid) = match hash {
-                    SigHash::Sha256 => (Pkcs1v15Sign::new::<Sha256>(), oids::SHA256_WITH_RSA),
-                    SigHash::Sha384 => (Pkcs1v15Sign::new::<Sha384>(), oids::SHA384_WITH_RSA),
-                    SigHash::Sha512 => (Pkcs1v15Sign::new::<Sha512>(), oids::SHA512_WITH_RSA),
+                let scheme = match hash {
+                    SigHash::Sha256 => Pkcs1v15Sign::new::<Sha256>(),
+                    SigHash::Sha384 => Pkcs1v15Sign::new::<Sha384>(),
+                    SigHash::Sha512 => Pkcs1v15Sign::new::<Sha512>(),
                 };
                 // The random number generator blinds the private-key operation.
-                let signature =
-                    k.sign_with_rng(&mut SysRng, scheme, &digest)
-                        .map_err(|e| match e {
-                            rsa::Error::Rng => KeyError::Rng,
-                            _ => KeyError::Unsupported("This RSA key couldn't sign.".into()),
-                        })?;
-                Signed {
-                    algorithm: AlgorithmId {
-                        oid,
-                        params: Some(der_write::null()),
-                    },
-                    signature,
-                }
+                k.sign_with_rng(&mut SysRng, scheme, &digest)
+                    .map_err(|e| match e {
+                        rsa::Error::Rng => KeyError::Rng,
+                        _ => KeyError::Unsupported("This RSA key couldn't sign.".into()),
+                    })?
             }
-            PrivateKey::P256(k) => ecdsa(ecdsa_sign!(p256::NistP256, k, &digest)),
-            PrivateKey::P384(k) => ecdsa(ecdsa_sign!(p384::NistP384, k, &digest)),
-            PrivateKey::P521(k) => ecdsa(ecdsa_sign!(p521::NistP521, k, &digest)),
-            PrivateKey::Secp256k1(k) => ecdsa(ecdsa_sign!(k256::Secp256k1, k, &digest)),
+            PrivateKey::P256(k) => ecdsa_sign!(p256::NistP256, k, &digest),
+            PrivateKey::P384(k) => ecdsa_sign!(p384::NistP384, k, &digest),
+            PrivateKey::P521(k) => ecdsa_sign!(p521::NistP521, k, &digest),
+            PrivateKey::Secp256k1(k) => ecdsa_sign!(k256::Secp256k1, k, &digest),
             PrivateKey::Ed25519(_) | PrivateKey::VerifyOnly { .. } => {
                 unreachable!("handled above")
             }
-        })
+        }))
     }
 
     /// PKCS#8 PrivateKeyInfo; a verify-only key gives the DER it was read from.
@@ -924,10 +939,12 @@ mod tests {
             KeyError::Unsupported("Ed25519 keys sign without a separate hash.".into())
         );
         let p256 = PrivateKey::generate(KeyAlgorithm::P256).unwrap();
+        // `None` is the key's default hash.
         assert_eq!(
-            p256.sign(b"tbs", None).unwrap_err(),
-            KeyError::Unsupported("Choose SHA-256, SHA-384 or SHA-512 for this key.".into())
+            p256.signature_algorithm(None).unwrap().oid,
+            oids::ECDSA_WITH_SHA256
         );
+        signs_and_verifies(&p256, None);
         let p521 = load("p521.key").unwrap().key;
         assert_eq!(p521.default_hash(), Some(SigHash::Sha512));
         assert_eq!(
@@ -953,6 +970,44 @@ mod tests {
         let ed = load("ed25519.key").unwrap().key;
         let s = ed.sign(b"tbs", None).unwrap();
         assert_eq!(hex::encode(s.algorithm.to_der()), "300506032b6570");
+    }
+
+    #[test]
+    fn signature_algorithm_matches_sign() {
+        let rsa = load("rsa2048.key").unwrap().key;
+        let p521 = load("p521.key").unwrap().key;
+        let ed = load("ed25519.key").unwrap().key;
+        for (key, hash) in [
+            (&rsa, None),
+            (&rsa, Some(SigHash::Sha512)),
+            (&p521, None),
+            (&p521, Some(SigHash::Sha384)),
+            (&ed, None),
+        ] {
+            assert_eq!(
+                key.signature_algorithm(hash).unwrap(),
+                key.sign(b"tbs", hash).unwrap().algorithm,
+                "{} with {hash:?}",
+                key.describe()
+            );
+        }
+        assert_eq!(
+            rsa.signature_algorithm(None).unwrap().oid,
+            oids::SHA256_WITH_RSA
+        );
+        assert_eq!(
+            p521.signature_algorithm(None).unwrap().oid,
+            oids::ECDSA_WITH_SHA512
+        );
+        assert_eq!(
+            p521.signature_algorithm(Some(SigHash::Sha256)).unwrap_err(),
+            KeyError::Unsupported("Choose SHA-384 or SHA-512 for this key.".into())
+        );
+        let dsa = load("dsa2048.key").unwrap().key;
+        assert!(matches!(
+            dsa.signature_algorithm(None),
+            Err(KeyError::CantSign(_))
+        ));
     }
 
     #[test]

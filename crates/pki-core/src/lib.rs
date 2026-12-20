@@ -3,6 +3,7 @@
 pub mod alg;
 pub mod build;
 pub mod cert;
+pub mod create;
 pub mod crl;
 pub mod csr;
 pub mod der_util;
