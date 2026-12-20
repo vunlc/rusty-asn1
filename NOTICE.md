@@ -32,6 +32,8 @@ These are linked into the application (versions from `Cargo.lock`). All are pure
 | ecdsa | 0.17.1 | Apache-2.0 OR MIT |
 | dsa | 0.7.0 | Apache-2.0 OR MIT |
 | crypto-bigint | 0.7.12 | Apache-2.0 OR MIT |
+| sha1 | 0.11.0 | MIT OR Apache-2.0 |
+| sha2 | 0.11.3 | MIT OR Apache-2.0 |
 | signature | 3.0.0 | Apache-2.0 OR MIT |
 | ed25519-dalek | 3.0.0 | BSD-3-Clause |
 | curve25519-dalek | 5.1.0 | BSD-3-Clause |
