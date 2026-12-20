@@ -426,6 +426,110 @@ pub fn tint_selection(ui: &mut Ui) {
     visuals.selection.stroke.color = text;
 }
 
+/// A column a table can be sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortKey {
+    #[default]
+    Name,
+    /// The screen's date column (Keys: created, CRLs: next update).
+    Date,
+}
+
+/// How a table is sorted: by name ascending until a column header is clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SortState {
+    pub key: SortKey,
+    pub descending: bool,
+}
+
+impl SortState {
+    /// Sort `rows` by name (ignoring case), or by date with rows without one last; a tie falls back to the
+    /// name. A descending sort reverses the order.
+    pub fn apply<T>(
+        &self,
+        rows: &mut [T],
+        name: impl Fn(&T) -> String,
+        date: impl Fn(&T) -> Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        rows.sort_by_cached_key(|r| {
+            (
+                match self.key {
+                    SortKey::Name => None,
+                    SortKey::Date => date(r),
+                },
+                name(r).to_lowercase(),
+            )
+        });
+        if self.descending {
+            rows.reverse();
+        }
+    }
+
+    fn click(&mut self, key: SortKey) {
+        if self.key == key {
+            self.descending = !self.descending;
+        } else {
+            *self = SortState {
+                key,
+                descending: false,
+            };
+        }
+    }
+}
+
+/// A table's column header. With a `key` it is a button that sorts by the column (a second click flips the
+/// order), and the sorted column shows an arrow; without, a plain weak label.
+pub fn sort_header(ui: &mut Ui, title: &str, sort: &mut SortState, key: Option<SortKey>) {
+    let Some(key) = key else {
+        ui.label(crate::pki::detail::weak(ui, title));
+        return;
+    };
+    let active = sort.key == key;
+    let text = if active {
+        RichText::new(title).strong()
+    } else {
+        crate::pki::detail::weak(ui, title)
+    };
+    let arrow = active.then(|| {
+        let image =
+            Image::new(icons::ui(ui.ctx(), "chevron-down")).fit_to_exact_size(vec2(12.0, 12.0));
+        if sort.descending {
+            image
+        } else {
+            image.rotate(std::f32::consts::PI, vec2(0.5, 0.5))
+        }
+    });
+    let tip = if active && !sort.descending {
+        format!("Sort by {} descending", title.to_lowercase())
+    } else {
+        format!("Sort by {}", title.to_lowercase())
+    };
+    let button = match arrow {
+        Some(arrow) => Button::new((text, arrow)),
+        None => Button::new(text),
+    }
+    .frame(false);
+    if ui.add(button).on_hover_text(tip).clicked() {
+        sort.click(key);
+    }
+}
+
+/// A filter field with the filter icon, named `hint` for assistive tools.
+pub fn filter_field(ui: &mut Ui, text: &mut String, hint: &str) {
+    ui.horizontal(|ui| {
+        ui.add(crate::pki::detail::icon(
+            icons::ui(ui.ctx(), "filter"),
+            16.0,
+        ));
+        ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(hint)
+                .desired_width(300.0),
+        )
+        .accessible_name(hint);
+    });
+}
+
 /// Error text.
 pub fn crimson(text: impl Into<String>) -> RichText {
     RichText::new(text.into()).color(crate::theme::Palette::PATINA.crimson)

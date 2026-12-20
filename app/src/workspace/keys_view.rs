@@ -33,6 +33,7 @@ const GONE: &str = "This key isn't in the workspace any more.";
 #[derive(Default)]
 pub struct KeysState {
     pub filter: String,
+    pub sort: super::SortState,
     /// The key whose detail is shown.
     pub selected: Option<ItemId>,
     /// The New key panel, while open.
@@ -161,8 +162,13 @@ fn poll_generation(app: &mut RustyApp) {
 
 /// The keys to list: those the filter matches (name, type and comment, ignoring case), sorted by name.
 pub fn rows(ws: &Workspace, filter: &str) -> Vec<ItemId> {
+    rows_sorted(ws, filter, super::SortState::default())
+}
+
+/// Like [`rows`], in the order `sort` asks for.
+pub fn rows_sorted(ws: &Workspace, filter: &str, sort: super::SortState) -> Vec<ItemId> {
     let query = filter.trim().to_lowercase();
-    let mut rows: Vec<(String, ItemId)> = ws
+    let mut rows: Vec<ItemId> = ws
         .keys
         .iter()
         .filter(|k| {
@@ -175,10 +181,17 @@ pub fn rows(ws: &Workspace, filter: &str) -> Vec<ItemId> {
                 .iter()
                 .any(|s| s.to_lowercase().contains(&query))
         })
-        .map(|k| (ws.display_name(&k.id).to_lowercase(), k.id))
+        .map(|k| k.id)
         .collect();
-    rows.sort();
-    rows.into_iter().map(|(_, id)| id).collect()
+    sort.apply(
+        &mut rows,
+        |id| ws.display_name(id),
+        |id| {
+            let key = ws.key(id)?;
+            ws.created(id).or(key.file.modified)
+        },
+    );
+    rows
 }
 
 /// "RSA" and "4096", "EC" and "P-384", "Ed25519" and "–": the Type and Size cells, from the key's data.
@@ -404,24 +417,22 @@ fn list(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
         empty_list(ui, actions);
         return;
     }
-    ui.horizontal(|ui| {
-        ui.add(icon(icons::ui(ui.ctx(), "filter"), 16.0));
-        ui.add(
-            TextEdit::singleline(&mut app.ws.keys.filter)
-                .hint_text("Filter keys")
-                .desired_width(300.0),
-        )
-        .accessible_name("Filter keys");
-    });
+    super::filter_field(ui, &mut app.ws.keys.filter, "Filter keys");
     ui.add_space(6.0);
     let Some(ws) = app.ws.open.as_ref() else {
         return;
     };
-    let shown: Vec<RowData> = rows(ws, &app.ws.keys.filter)
+    let shown: Vec<RowData> = rows_sorted(ws, &app.ws.keys.filter, app.ws.keys.sort)
         .iter()
         .filter_map(|id| row_data(ws, id))
         .collect();
-    table(ui, &shown, app.ws.keys.selected, actions);
+    table(
+        ui,
+        &shown,
+        app.ws.keys.selected,
+        &mut app.ws.keys.sort,
+        actions,
+    );
 }
 
 fn empty_list(ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -451,12 +462,14 @@ fn empty_list(ui: &mut Ui, actions: &mut Vec<Action>) {
     });
 }
 
-fn table(ui: &mut Ui, shown: &[RowData], selected: Option<ItemId>, actions: &mut Vec<Action>) {
-    // A light steel tint marks the selected row, with the text unchanged.
-    let text = ui.visuals().text_color();
-    let visuals = ui.visuals_mut();
-    visuals.selection.bg_fill = Palette::PATINA.steel.gamma_multiply(0.18);
-    visuals.selection.stroke.color = text;
+fn table(
+    ui: &mut Ui,
+    shown: &[RowData],
+    selected: Option<ItemId>,
+    sort: &mut super::SortState,
+    actions: &mut Vec<Action>,
+) {
+    super::tint_selection(ui);
     TableBuilder::new(ui)
         .striped(false)
         .sense(Sense::click())
@@ -466,10 +479,14 @@ fn table(ui: &mut Ui, shown: &[RowData], selected: Option<ItemId>, actions: &mut
         .column(Column::exact(190.0))
         .column(Column::exact(90.0))
         .header(24.0, |mut header| {
-            for title in ["Name", "Type", "Size", "Used by", "Created"] {
-                header.col(|ui| {
-                    ui.label(weak(ui, title));
-                });
+            for (title, key) in [
+                ("Name", Some(super::SortKey::Name)),
+                ("Type", None),
+                ("Size", None),
+                ("Used by", None),
+                ("Created", Some(super::SortKey::Date)),
+            ] {
+                header.col(|ui| super::sort_header(ui, title, sort, key));
             }
         })
         .body(|body| {

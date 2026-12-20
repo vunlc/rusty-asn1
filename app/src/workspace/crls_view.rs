@@ -29,6 +29,8 @@ const DATE_FORMAT: &str = "%Y-%m-%d";
 
 #[derive(Default)]
 pub struct CrlsState {
+    pub filter: String,
+    pub sort: super::SortState,
     /// The CRL whose detail is shown.
     pub selected: Option<ItemId>,
     /// The Generate CRL panel, while open.
@@ -143,9 +145,12 @@ struct RowData {
     this_update: String,
     next_update: String,
     entries: usize,
+    issuer: String,
+    next: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-fn rows(ws: &Workspace) -> Vec<RowData> {
+fn rows(ws: &Workspace, filter: &str, sort: super::SortState) -> Vec<RowData> {
+    let query = filter.trim().to_lowercase();
     let mut rows: Vec<RowData> = ws
         .crls
         .iter()
@@ -159,9 +164,16 @@ fn rows(ws: &Workspace) -> Vec<RowData> {
                 .next_update
                 .map_or_else(|| "–".to_owned(), |t| t.format(DATE_FORMAT).to_string()),
             entries: w.crl.entries.len(),
+            issuer: w.crl.issuer.display(),
+            next: w.crl.next_update,
+        })
+        .filter(|r| {
+            query.is_empty()
+                || r.name.to_lowercase().contains(&query)
+                || r.issuer.to_lowercase().contains(&query)
         })
         .collect();
-    rows.sort_by_cached_key(|r| r.name.to_lowercase());
+    sort.apply(&mut rows, |r| r.name.clone(), |r| r.next);
     rows
 }
 
@@ -252,11 +264,28 @@ fn list(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
         );
         return;
     }
-    let shown = rows(ws);
-    table(ui, &shown, app.ws.crls.selected, actions);
+    super::filter_field(ui, &mut app.ws.crls.filter, "Filter CRLs");
+    ui.add_space(6.0);
+    let Some(ws) = app.ws.open.as_ref() else {
+        return;
+    };
+    let shown = rows(ws, &app.ws.crls.filter, app.ws.crls.sort);
+    table(
+        ui,
+        &shown,
+        app.ws.crls.selected,
+        &mut app.ws.crls.sort,
+        actions,
+    );
 }
 
-fn table(ui: &mut Ui, shown: &[RowData], selected: Option<ItemId>, actions: &mut Vec<Action>) {
+fn table(
+    ui: &mut Ui,
+    shown: &[RowData],
+    selected: Option<ItemId>,
+    sort: &mut super::SortState,
+    actions: &mut Vec<Action>,
+) {
     super::tint_selection(ui);
     TableBuilder::new(ui)
         .striped(false)
@@ -267,16 +296,14 @@ fn table(ui: &mut Ui, shown: &[RowData], selected: Option<ItemId>, actions: &mut
         .column(Column::exact(90.0))
         .column(Column::exact(60.0))
         .header(24.0, |mut header| {
-            for title in [
-                "Name",
-                "CRL number",
-                "This update",
-                "Next update",
-                "Entries",
+            for (title, key) in [
+                ("Name", Some(super::SortKey::Name)),
+                ("CRL number", None),
+                ("This update", None),
+                ("Next update", Some(super::SortKey::Date)),
+                ("Entries", None),
             ] {
-                header.col(|ui| {
-                    ui.label(weak(ui, title));
-                });
+                header.col(|ui| super::sort_header(ui, title, sort, key));
             }
         })
         .body(|body| {
@@ -533,7 +560,7 @@ fn records(ui: &mut Ui, ws: &Workspace, ca: &Certificate) {
                     })
                     .map(|c| escape_text(&ws.display_name(&c.id)));
                 row.col(|ui| {
-                    ui.add(Label::new(mono(&record.serial)).truncate());
+                    ui.add(Label::new(mono(escape_text(&record.serial))).truncate());
                 });
                 row.col(|ui| match &name {
                     Some(name) => {

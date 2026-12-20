@@ -353,3 +353,146 @@ fn builtin_name_is_refused_for_a_user_template() {
     );
     assert!(h.state().ws.open.as_ref().unwrap().templates.is_empty());
 }
+
+fn y_of(h: &Harness, label: &str) -> f32 {
+    h.get_by_label(label).rect().min.y
+}
+
+fn click_header(h: &mut Harness, title: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, title)
+        .click();
+    h.run();
+}
+
+fn make_request(h: &mut Harness, name: &str) {
+    let now = h.state().now();
+    let key = add_key(
+        h,
+        &format!("{name}-key"),
+        pki_core::privkey::KeyAlgorithm::P256,
+    );
+    let ws = h.state_mut().ws.open.as_mut().unwrap();
+    let input = pki_core::workspace::RequestInput {
+        name: name.into(),
+        key,
+        subject: pki_core::spec::subject::SubjectInput::Rows(vec![
+            pki_core::spec::subject::SubjectRow::new("CN", name),
+        ]),
+        extensions: builtin_templates().remove(1).extensions,
+        hash: None,
+    };
+    ws.create_request(&input, now).unwrap();
+}
+
+#[test]
+fn requests_filter_and_sort() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    make_request(&mut h, "alpha");
+    make_request(&mut h, "zeta");
+    h.state_mut().screen = Screen::Requests;
+    h.run();
+    assert!(y_of(&h, "alpha") < y_of(&h, "zeta"));
+    click_header(&mut h, "Name");
+    assert!(h.state().ws.requests.sort.descending);
+    assert!(y_of(&h, "zeta") < y_of(&h, "alpha"), "the order flips");
+    type_into(&mut h, "Filter requests", "zet");
+    assert!(has(&h, "zeta"));
+    assert!(!has(&h, "alpha"));
+}
+
+#[test]
+fn crls_filter_and_sort() {
+    let mut h = harness();
+    revoked_leaf(&mut h);
+    for _ in 0..2 {
+        rusty_asn1::workspace::crls_view::open_generate(h.state_mut());
+        h.run();
+        click_last(&mut h, "Generate");
+    }
+    assert_eq!(h.state().ws.open.as_ref().unwrap().crls.len(), 2);
+    h.state_mut().ws.crls.selected = None;
+    h.run();
+    assert!(y_of(&h, "CRL 1 from Test Root") < y_of(&h, "CRL 2 from Test Root"));
+    click_header(&mut h, "Name");
+    assert!(y_of(&h, "CRL 2 from Test Root") < y_of(&h, "CRL 1 from Test Root"));
+    click_header(&mut h, "Next update");
+    assert_eq!(
+        h.state().ws.crls.sort.key,
+        rusty_asn1::workspace::SortKey::Date
+    );
+    assert!(
+        !h.state().ws.crls.sort.descending,
+        "a new column starts ascending"
+    );
+    type_into(&mut h, "Filter CRLs", "CRL 2");
+    assert!(has(&h, "CRL 2 from Test Root"));
+    assert!(!has(&h, "CRL 1 from Test Root"));
+}
+
+#[test]
+fn keys_sort_and_click_row() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    add_key(&mut h, "alpha", pki_core::privkey::KeyAlgorithm::P256);
+    add_key(&mut h, "zeta", pki_core::privkey::KeyAlgorithm::P256);
+    h.state_mut().screen = Screen::Keys;
+    h.run();
+    assert!(y_of(&h, "alpha") < y_of(&h, "zeta"));
+    click_header(&mut h, "Name");
+    assert!(y_of(&h, "zeta") < y_of(&h, "alpha"));
+    click_header(&mut h, "Created");
+    assert_eq!(
+        h.state().ws.keys.sort.key,
+        rusty_asn1::workspace::SortKey::Date
+    );
+    // Clicking the name in a row selects the key.
+    h.get_by_label("zeta").click();
+    h.run();
+    let ws = h.state().ws.open.as_ref().unwrap();
+    let zeta = ws
+        .keys
+        .iter()
+        .find(|k| ws.display_name(&k.id) == "zeta")
+        .unwrap()
+        .id;
+    assert_eq!(h.state().ws.keys.selected, Some(zeta));
+}
+
+#[test]
+fn switching_templates_asks_about_unsaved_changes() {
+    let mut h = harness();
+    let dir = with_workspace(&mut h);
+    h.state_mut().screen = Screen::Templates;
+    h.run();
+    click_header(&mut h, "TLS server");
+    click_last(&mut h, "Duplicate");
+    click_header(&mut h, "CA");
+    // Nothing was changed yet, so the editor was replaced without asking.
+    assert!(h.state().ws.templates.editing.is_none());
+
+    click_last(&mut h, "Duplicate");
+    type_into(&mut h, "Comment", "changed");
+    click_header(&mut h, "TLS client");
+    assert!(has(&h, "Save changes to \"CA copy\"?"));
+    assert_eq!(editing(&h).name, "CA copy", "still being edited");
+    click_last(&mut h, "Cancel");
+    assert!(h.state().ws.templates.pending.is_none());
+    assert!(editing(&h).comment.ends_with("changed"));
+
+    click_header(&mut h, "TLS client");
+    click_last(&mut h, "Discard");
+    assert!(h.state().ws.templates.editing.is_none());
+    assert!(!dir.join("templates/ca-copy.json").exists());
+
+    click_header(&mut h, "CA");
+    click_last(&mut h, "Duplicate");
+    type_into(&mut h, "Comment", "kept");
+    click_header(&mut h, "TLS client");
+    click_last(&mut h, "Save");
+    assert!(dir.join("templates/ca-copy.json").is_file());
+    assert_eq!(
+        h.state().ws.templates.selected,
+        Some(TemplateRef::BuiltIn("TLS client".into()))
+    );
+}

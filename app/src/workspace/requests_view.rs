@@ -10,7 +10,7 @@ use crate::icons;
 use crate::pki::detail::{
     DetailAction, DetailCtx, icon, icon_button, primary_button, show_item, weak,
 };
-use egui::{Align, Label, Layout, Sense, TextEdit, Ui};
+use egui::{Align, Label, Layout, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 use pki_core::escape_text;
 use pki_core::source::{Item, PkiObject};
@@ -23,6 +23,7 @@ const NONE: &str = "–";
 #[derive(Default)]
 pub struct RequestsState {
     pub filter: String,
+    pub sort: super::SortState,
     /// The request whose detail is shown.
     pub selected: Option<ItemId>,
 }
@@ -54,7 +55,7 @@ fn is_signed(ws: &Workspace, w: &WsCsr) -> bool {
         .any(|c| c.cert.spki.der == w.csr.spki.der && c.cert.subject.matches(&w.csr.subject))
 }
 
-fn rows(ws: &Workspace, filter: &str) -> Vec<RowData> {
+fn rows(ws: &Workspace, filter: &str, sort: super::SortState) -> Vec<RowData> {
     let query = filter.trim().to_lowercase();
     let mut rows: Vec<RowData> = ws
         .requests
@@ -72,7 +73,7 @@ fn rows(ws: &Workspace, filter: &str) -> Vec<RowData> {
                 || r.subject.to_lowercase().contains(&query)
         })
         .collect();
-    rows.sort_by_cached_key(|r| r.name.to_lowercase());
+    sort.apply(&mut rows, |r| r.name.clone(), |_| None);
     rows
 }
 
@@ -179,24 +180,28 @@ fn list(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
         );
         return;
     }
-    ui.horizontal(|ui| {
-        ui.add(icon(icons::ui(ui.ctx(), "filter"), 16.0));
-        ui.add(
-            TextEdit::singleline(&mut app.ws.requests.filter)
-                .hint_text("Filter requests")
-                .desired_width(300.0),
-        )
-        .accessible_name("Filter requests");
-    });
+    super::filter_field(ui, &mut app.ws.requests.filter, "Filter requests");
     ui.add_space(6.0);
     let Some(ws) = app.ws.open.as_ref() else {
         return;
     };
-    let shown = rows(ws, &app.ws.requests.filter);
-    table(ui, &shown, app.ws.requests.selected, actions);
+    let shown = rows(ws, &app.ws.requests.filter, app.ws.requests.sort);
+    table(
+        ui,
+        &shown,
+        app.ws.requests.selected,
+        &mut app.ws.requests.sort,
+        actions,
+    );
 }
 
-fn table(ui: &mut Ui, shown: &[RowData], selected: Option<ItemId>, actions: &mut Vec<Action>) {
+fn table(
+    ui: &mut Ui,
+    shown: &[RowData],
+    selected: Option<ItemId>,
+    sort: &mut super::SortState,
+    actions: &mut Vec<Action>,
+) {
     super::tint_selection(ui);
     TableBuilder::new(ui)
         .striped(false)
@@ -206,10 +211,13 @@ fn table(ui: &mut Ui, shown: &[RowData], selected: Option<ItemId>, actions: &mut
         .column(Column::exact(50.0))
         .column(Column::exact(60.0))
         .header(24.0, |mut header| {
-            for title in ["Name", "Subject", "Key", "Signed"] {
-                header.col(|ui| {
-                    ui.label(weak(ui, title));
-                });
+            for (title, key) in [
+                ("Name", Some(super::SortKey::Name)),
+                ("Subject", None),
+                ("Key", None),
+                ("Signed", None),
+            ] {
+                header.col(|ui| super::sort_header(ui, title, sort, key));
             }
         })
         .body(|body| {

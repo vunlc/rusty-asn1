@@ -40,12 +40,38 @@ pub struct TemplatesState {
     pub error: Option<String>,
     /// The template file the Delete confirmation asks about.
     pub delete: Option<PathBuf>,
+    /// What the editor held when it was opened or last saved, to tell unsaved changes.
+    saved: Option<(Template, ExtText)>,
+    /// A change of template waiting for the answer to "Save changes?".
+    pub pending: Option<Pending>,
+}
+
+/// What replaces the editor's template, once the unsaved changes are dealt with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending {
+    Select(TemplateRef),
+    New,
+    Duplicate(TemplateRef),
 }
 
 impl TemplatesState {
     /// Whether the Delete confirmation is open.
     pub fn modal_open(&self) -> bool {
-        self.delete.is_some()
+        self.delete.is_some() || self.pending.is_some()
+    }
+
+    /// Whether the editor holds changes that aren't saved.
+    pub fn dirty(&self) -> bool {
+        match (&self.editing, &self.saved) {
+            (Some((t, x, _)), Some((st, sx))) => t != st || x != sx,
+            _ => false,
+        }
+    }
+
+    fn open_editor(&mut self, template: Template, path: Option<PathBuf>) {
+        let text = ExtText::from_spec(&template.extensions);
+        self.saved = Some((template.clone(), text.clone()));
+        self.editing = Some((template, text, path));
     }
 }
 
@@ -73,21 +99,17 @@ fn find(app: &RustyApp, which: &TemplateRef) -> Option<Template> {
     }
 }
 
-fn editor_of(template: Template, path: Option<PathBuf>) -> (Template, ExtText, Option<PathBuf>) {
-    let text = ExtText::from_spec(&template.extensions);
-    (template, text, path)
-}
-
 /// Select a template in the list: one of the workspace's opens in the editor, a built-in shows its summary.
 fn select(app: &mut RustyApp, which: TemplateRef) {
+    let template = find(app, &which);
     let state = &mut app.ws.templates;
     state.error = None;
     state.editing = None;
-    if let TemplateRef::User(path) = &which {
-        let template = find(app, &which);
-        app.ws.templates.editing = template.map(|t| editor_of(t, Some(path.clone())));
+    state.saved = None;
+    if let (TemplateRef::User(path), Some(t)) = (&which, template) {
+        state.open_editor(t, Some(path.clone()));
     }
-    app.ws.templates.selected = Some(which);
+    state.selected = Some(which);
 }
 
 /// Start a template of the workspace's own, with nothing in it but defaults.
@@ -99,7 +121,7 @@ pub fn new_template(app: &mut RustyApp) {
     let state = &mut app.ws.templates;
     state.selected = None;
     state.error = None;
-    state.editing = Some(editor_of(template, None));
+    state.open_editor(template, None);
 }
 
 /// Copy a template as `{name} copy` into the editor; it is saved with Save.
@@ -112,7 +134,7 @@ pub fn duplicate(app: &mut RustyApp, from: TemplateRef) {
     let state = &mut app.ws.templates;
     state.selected = None;
     state.error = None;
-    state.editing = Some(editor_of(template, None));
+    state.open_editor(template, None);
 }
 
 /// Save the template in the editor. The text fields are checked as the New certificate panel checks them;
@@ -150,7 +172,7 @@ pub fn save_editing(app: &mut RustyApp) {
             let state = &mut app.ws.templates;
             state.error = None;
             state.selected = Some(TemplateRef::User(path.clone()));
-            state.editing = Some(editor_of(saved.unwrap_or(template), Some(path)));
+            state.open_editor(saved.unwrap_or(template), Some(path));
             app.toast(format!("Saved template {name}."));
         }
         Err(e) => app.ws.templates.error = Some(e),
@@ -180,12 +202,30 @@ pub fn delete_confirmed(app: &mut RustyApp) {
             }
             if state.editing.as_ref().and_then(|e| e.2.as_ref()) == Some(&path) {
                 state.editing = None;
+                state.saved = None;
             }
             app.toast(format!("Deleted {name}."));
         }
         Err(e) => app.toast(e.to_string()),
     }
     super::drain_notices(app);
+}
+
+/// Replace the editor's template; with unsaved changes in the editor, ask first.
+pub fn change(app: &mut RustyApp, to: Pending) {
+    if app.ws.templates.dirty() {
+        app.ws.templates.pending = Some(to);
+    } else {
+        run(app, to);
+    }
+}
+
+fn run(app: &mut RustyApp, to: Pending) {
+    match to {
+        Pending::Select(which) => select(app, which),
+        Pending::New => new_template(app),
+        Pending::Duplicate(from) => duplicate(app, from),
+    }
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustyApp) {
@@ -222,11 +262,12 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     }
     egui::CentralPanel::default().show(ui, |ui| list(ui, app, &mut actions));
     delete_modal(&ctx, app);
+    pending_modal(&ctx, app);
     for action in actions {
         match action {
-            Action::Select(which) => select(app, which),
-            Action::New => new_template(app),
-            Action::Duplicate(from) => duplicate(app, from),
+            Action::Select(which) => change(app, Pending::Select(which)),
+            Action::New => change(app, Pending::New),
+            Action::Duplicate(from) => change(app, Pending::Duplicate(from)),
             Action::Save => save_editing(app),
             Action::Delete(path) => app.ws.templates.delete = Some(path),
         }
@@ -476,5 +517,60 @@ fn delete_modal(ctx: &egui::Context, app: &mut RustyApp) {
         delete_confirmed(app);
     } else if cancel {
         app.ws.templates.delete = None;
+    }
+}
+
+/// "Save changes?" before another template replaces the one in the editor.
+fn pending_modal(ctx: &egui::Context, app: &mut RustyApp) {
+    let Some(to) = app.ws.templates.pending.clone() else {
+        return;
+    };
+    let name = app
+        .ws
+        .templates
+        .editing
+        .as_ref()
+        .map(|e| e.0.name.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| "this template".to_owned(), |n| format!("\"{n}\""));
+    let (mut save, mut discard, mut cancel) = (false, false, false);
+    let modal = egui::Modal::new(egui::Id::NULL.with("template_unsaved")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        let color = ui.visuals().strong_text_color();
+        ui.label(
+            RichText::new(format!("Save changes to {name}?"))
+                .font(egui::FontId::new(16.0, fonts::semibold()))
+                .color(color),
+        );
+        ui.add_space(4.0);
+        ui.label("Your changes will be lost if you don't save them.");
+        ui.add_space(12.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.add(primary_button("save", "Save")).clicked() {
+                save = true;
+            }
+            if ui.button("Discard").clicked() {
+                discard = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if modal.should_close() && !save && !discard {
+        cancel = true;
+    }
+    if save {
+        app.ws.templates.pending = None;
+        save_editing(app);
+        // Only a saved template is replaced; a problem stays in the editor.
+        if !app.ws.templates.dirty() && app.ws.templates.error.is_none() {
+            run(app, to);
+        }
+    } else if discard {
+        app.ws.templates.pending = None;
+        run(app, to);
+    } else if cancel {
+        app.ws.templates.pending = None;
     }
 }
