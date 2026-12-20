@@ -522,7 +522,7 @@ impl PrivateKey {
 
 /// PEM like `pem::encode`, built in `Zeroizing` buffers sized up front so no
 /// copy of the key is left behind by a reallocation.
-fn secret_pem(label: &str, der: &[u8]) -> Zeroizing<String> {
+pub(crate) fn secret_pem(label: &str, der: &[u8]) -> Zeroizing<String> {
     use base64ct::{Base64, Encoding};
     let b64_len = Base64::encoded_len(der);
     let mut b64 = Zeroizing::new(vec![0u8; b64_len]);

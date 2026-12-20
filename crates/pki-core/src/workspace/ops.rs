@@ -1,0 +1,1885 @@
+//! Operations that change a workspace: adding keys, making requests,
+//! issuing, renewing and revoking certificates, CRLs, import, export,
+//! trust, deletion and templates.
+//!
+//! Every new object is made (and checked) in memory first, then written to
+//! a new file, then named in `workspace.json`, then picked up by a rescan.
+//! A failure before the metadata is saved leaves nothing behind.
+
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use super::meta::{ItemMeta, Meta, Revocation, ca_id};
+use super::{
+    ItemId, KeyState, NOT_HERE, SignedData, Slot, Workspace, WorkspaceError, cert_name,
+    delete_file, name_or_dn, save_meta, slug, write_new,
+};
+use crate::alg::{SigHash, sig_hash_of};
+use crate::cert::{Certificate, colon_hex};
+use crate::create::{self, CertParams, CreateError, RevokedEntry, Signer};
+use crate::crl::RevocationReason;
+use crate::escape_text;
+use crate::import::Imported;
+use crate::key::Spki;
+use crate::pbe::PBES2_ITERATIONS;
+use crate::pem;
+use crate::pkcs7;
+use crate::pkcs12;
+use crate::privkey::{PrivateKey, secret_pem};
+use crate::spec::extensions::{ExtContext, ExtensionSpec, encode_extensions};
+use crate::spec::subject::{SubjectInput, common_name};
+use crate::spec::template::{TEMPLATE_FORMAT, Template, ValiditySpec};
+
+const ENTER_NAME: &str = "Enter a name.";
+const ENTER_PASSWORD: &str = "Enter a password.";
+const SELF_SIGNED_NEEDS_KEY: &str =
+    "Self-signed certificates need the private key. Choose a key from this workspace.";
+const REMOVE_FROM_CRL: &str =
+    "Remove from CRL is only for delta CRLs, which Rusty ASN.1 doesn't make.";
+const TEMPLATE_GONE: &str = "This template isn't in the workspace any more.";
+/// Longest chain `chain_of` follows.
+const MAX_CHAIN: usize = 16;
+/// Longest time to a CRL's next update.
+const MAX_CRL_DAYS: u32 = 3650;
+const PEM_EXT: &str = ".pem";
+
+/// What a new certificate request says.
+#[derive(Debug, Clone)]
+pub struct RequestInput {
+    pub name: String,
+    pub key: ItemId,
+    pub subject: SubjectInput,
+    pub extensions: ExtensionSpec,
+    /// `None`: the key's default hash.
+    pub hash: Option<SigHash>,
+}
+
+/// Where a new certificate's subject public key comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueSubjectKey {
+    Key(ItemId),
+    Request {
+        csr: ItemId,
+        /// Add the request's extensions after the form's, skipping any the
+        /// form already sets.
+        use_request_extensions: bool,
+    },
+}
+
+/// What a new certificate says, and who signs it.
+#[derive(Debug, Clone)]
+pub struct IssueInput {
+    pub name: String,
+    pub from: IssueSubjectKey,
+    pub subject: SubjectInput,
+    pub extensions: ExtensionSpec,
+    pub validity: ValiditySpec,
+    pub start: DateTime<Utc>,
+    /// `None`: self-signed.
+    pub signer: Option<ItemId>,
+    /// `None`: the signing key's default hash.
+    pub hash: Option<SigHash>,
+    /// `None`: a random serial.
+    pub serial: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Pem,
+    Der,
+    PemChain,
+    Pkcs7,
+    Pkcs12 { legacy: bool },
+    KeyPem,
+    KeyDer,
+    KeyEncrypted,
+    PublicKeyPem,
+    PublicKeyDer,
+}
+
+impl ExportFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Pem => "PEM",
+            ExportFormat::Der => "DER",
+            ExportFormat::PemChain => "PEM with chain",
+            ExportFormat::Pkcs7 => "PKCS#7 (.p7b)",
+            ExportFormat::Pkcs12 { legacy: false } => "PKCS#12 (.p12)",
+            ExportFormat::Pkcs12 { legacy: true } => "PKCS#12, compatible with older systems",
+            ExportFormat::KeyPem => "Private key (PKCS#8 PEM)",
+            ExportFormat::KeyDer => "Private key (PKCS#8 DER)",
+            ExportFormat::KeyEncrypted => "Encrypted private key (PKCS#8 PEM)",
+            ExportFormat::PublicKeyPem => "Public key (PEM)",
+            ExportFormat::PublicKeyDer => "Public key (DER)",
+        }
+    }
+
+    /// The file name extension, with its dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Pem | ExportFormat::PemChain => ".pem",
+            ExportFormat::Der => ".der",
+            ExportFormat::Pkcs7 => ".p7b",
+            ExportFormat::Pkcs12 { .. } => ".p12",
+            ExportFormat::KeyPem | ExportFormat::KeyEncrypted => ".key.pem",
+            ExportFormat::KeyDer => ".key.der",
+            ExportFormat::PublicKeyPem => ".pub.pem",
+            ExportFormat::PublicKeyDer => ".pub.der",
+        }
+    }
+
+    pub fn needs_password(self) -> bool {
+        matches!(
+            self,
+            ExportFormat::Pkcs12 { .. } | ExportFormat::KeyEncrypted
+        )
+    }
+
+    /// Whether the file can hold a private key.
+    pub fn is_private(self) -> bool {
+        matches!(
+            self,
+            ExportFormat::Pkcs12 { .. }
+                | ExportFormat::KeyPem
+                | ExportFormat::KeyDer
+                | ExportFormat::KeyEncrypted
+        )
+    }
+}
+
+/// What an import added.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub added: usize,
+    /// Items already in the workspace, not written again.
+    pub duplicates: usize,
+    pub notices: Vec<String>,
+}
+
+/// One item of an import, ready to write.
+struct Pending {
+    id: ItemId,
+    sub: &'static str,
+    stem: String,
+    contents: Zeroizing<Vec<u8>>,
+    /// The PKCS#12 friendlyName; empty for none.
+    name: String,
+    /// Already in the workspace.
+    known: bool,
+}
+
+fn refused(text: impl Into<String>) -> WorkspaceError {
+    WorkspaceError::Refused(text.into())
+}
+
+fn not_here() -> WorkspaceError {
+    refused(NOT_HERE)
+}
+
+/// The trimmed name, or a refusal when nothing is left.
+fn item_name(name: &str) -> Result<&str, WorkspaceError> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err(refused(ENTER_NAME))
+    } else {
+        Ok(name)
+    }
+}
+
+/// INTEGER content bytes without leading zero bytes, so `00 80` and `80`
+/// compare equal.
+fn strip_zeros(serial: &[u8]) -> &[u8] {
+    let start = serial.iter().position(|&b| b != 0).unwrap_or(serial.len());
+    &serial[start..]
+}
+
+/// Whether a stored hex serial is `serial`.
+fn same_serial(stored: &str, serial: &[u8]) -> bool {
+    hex::decode(stored).is_ok_and(|s| strip_zeros(&s) == strip_zeros(serial))
+}
+
+/// A key's id as a scan gives it: SHA-256 of its public key, else of the
+/// file's bytes.
+fn key_id(key: &PrivateKey, file: &[u8]) -> ItemId {
+    key.spki().map_or_else(
+        || ItemId(Sha256::digest(file).into()),
+        |spki| ItemId(spki.sha256()),
+    )
+}
+
+fn self_signed(cert: &Certificate) -> bool {
+    cert.is_self_issued() && SignedData::of_cert(cert).verified_by(&cert.spki)
+}
+
+/// A revocation from `workspace.json` for a new CRL. Anything unreadable
+/// refuses the CRL rather than leave the revocation out.
+fn revoked_entry(r: &Revocation) -> Result<RevokedEntry, WorkspaceError> {
+    let fix = "Fix it in workspace.json, then generate the CRL again.";
+    let Some(serial) = hex::decode(&r.serial).ok().filter(|s| !s.is_empty()) else {
+        return Err(refused(format!(
+            "A revocation in workspace.json has a serial number Rusty ASN.1 can't read \
+             (\"{}\"). {fix}",
+            escape_text(&r.serial)
+        )));
+    };
+    let Some(reason) = RevocationReason::from_rfc_name(&r.reason) else {
+        return Err(refused(format!(
+            "The revocation of serial {} in workspace.json has a reason Rusty ASN.1 can't \
+             read (\"{}\"). {fix}",
+            colon_hex(&serial),
+            escape_text(&r.reason)
+        )));
+    };
+    Ok(RevokedEntry {
+        serial,
+        date: r.date,
+        reason,
+        invalidity_date: r.invalidity_date,
+    })
+}
+
+/// Replaces `rel` with `contents`: a hidden temporary file in the same
+/// folder, written and synced, is renamed over it.
+fn replace_file(root: &Path, rel: &Path, contents: &[u8]) -> Result<(), WorkspaceError> {
+    let not_saved =
+        |e: &io::Error| WorkspaceError::Io(format!("{} couldn't be saved: {e}.", rel.display()));
+    let target = root.join(rel);
+    let folder = target.parent().unwrap_or(root);
+    let mut attempt = 0;
+    let (tmp, mut file) = loop {
+        let tmp = folder.join(format!(".save.{}-{attempt}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
+            Err(e) => return Err(not_saved(&e)),
+        }
+    };
+    let written = file
+        .write_all(contents)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&tmp, &target)
+        });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(not_saved(&e));
+    }
+    Ok(())
+}
+
+impl Workspace {
+    /// Writes a new key file (0600) and names it.
+    pub fn add_key(
+        &mut self,
+        name: &str,
+        key: PrivateKey,
+        now: DateTime<Utc>,
+    ) -> Result<ItemId, WorkspaceError> {
+        let name = item_name(name)?;
+        // An encrypted copy, once unlocked, has another id but the same key.
+        if let Some(spki) = key.spki()
+            && let Some(existing) = self.key_for_spki(&spki)
+        {
+            return Err(self.already_here("key", &existing.id));
+        }
+        let pem = key.storage_pem()?;
+        let id = key_id(&key, pem.as_bytes());
+        self.add_file(id, "keys", name, pem.as_bytes(), name, now, |_| {})
+    }
+
+    /// Makes a PKCS#10 request signed by a workspace key.
+    pub fn create_request(
+        &mut self,
+        input: &RequestInput,
+        now: DateTime<Utc>,
+    ) -> Result<ItemId, WorkspaceError> {
+        let name = item_name(&input.name)?;
+        let key = self.unlocked_key(&input.key)?;
+        // Fails as `create_csr` would for a key that can't sign, before the
+        // public key is needed.
+        key.signature_algorithm(input.hash)
+            .map_err(|e| CreateError::Refused(e.to_string()))?;
+        let spki = key
+            .spki()
+            .ok_or(CreateError::SelfCheck("certificate request"))?;
+        // A request has no issuer yet, so it can't name the issuer's key.
+        let mut spec = input.extensions.clone();
+        spec.authority_key_id = false;
+        let extensions = encode_extensions(
+            &spec,
+            &ExtContext {
+                subject_cn: common_name(&input.subject),
+                subject_spki: &spki,
+                issuer: None,
+            },
+        )
+        .map_err(CreateError::from)?;
+        let csr = create::create_csr(&input.subject, &key, &extensions, input.hash)?;
+        let id = ItemId(Sha256::digest(&csr.der).into());
+        let pem = pem::encode("CERTIFICATE REQUEST", &csr.der);
+        self.add_file(id, "requests", name, pem.as_bytes(), name, now, |_| {})
+    }
+
+    /// Issues a certificate, self-signed or signed by a workspace CA. A
+    /// self-signed CA certificate is trusted.
+    pub fn issue(
+        &mut self,
+        input: &IssueInput,
+        now: DateTime<Utc>,
+    ) -> Result<ItemId, WorkspaceError> {
+        let name = item_name(&input.name)?;
+        let (spki, subject_key, request_extensions) = match input.from {
+            IssueSubjectKey::Key(id) => {
+                let k = self.key(&id).ok_or_else(not_here)?;
+                let spki = k.spki.clone().ok_or_else(|| {
+                    refused(format!(
+                        "{} is locked. Unlock it to use its public key.",
+                        self.shown(&id)
+                    ))
+                })?;
+                (spki, Some(id), Vec::new())
+            }
+            IssueSubjectKey::Request {
+                csr,
+                use_request_extensions,
+            } => {
+                let w = self.csr(&csr).ok_or_else(not_here)?;
+                let (spki, _) = create::csr_spki_and_subject(&w.csr)?;
+                let extensions = if use_request_extensions {
+                    w.csr.requested_extensions().map_err(|e| {
+                        refused(format!("{e} Issue it without the request's extensions."))
+                    })?
+                } else {
+                    Vec::new()
+                };
+                (spki, w.key, extensions)
+            }
+        };
+        let (not_before, not_after) = input
+            .validity
+            .range(input.start)
+            .map_err(CreateError::from)?;
+        let (key, ca, ca_name) = match input.signer {
+            None => {
+                let key = subject_key
+                    .and_then(|k| self.ready_key(&k))
+                    .filter(|k| k.can_sign())
+                    .ok_or_else(|| refused(SELF_SIGNED_NEEDS_KEY))?;
+                (key, None, escape_text(name))
+            }
+            Some(ca) => {
+                let w = self.cert(&ca).ok_or_else(not_here)?;
+                let key = self.cert_key(&ca).ok_or_else(|| self.no_ca_key(&ca))?;
+                (key, Some(w.cert.clone()), self.shown(&ca))
+            }
+        };
+        let mut extensions = encode_extensions(
+            &input.extensions,
+            &ExtContext {
+                subject_cn: common_name(&input.subject),
+                subject_spki: &spki,
+                issuer: ca.as_deref(),
+            },
+        )
+        .map_err(CreateError::from)?;
+        // The form wins; each extension appears once.
+        for e in request_extensions {
+            if !extensions.iter().any(|x| x.oid == e.oid) {
+                extensions.push(e);
+            }
+        }
+        let serial = match &input.serial {
+            Some(serial) => serial.clone(),
+            None => create::random_serial()?,
+        };
+        let params = CertParams {
+            subject: input.subject.clone(),
+            spki,
+            serial,
+            not_before,
+            not_after,
+            extensions,
+            hash: input.hash,
+        };
+        let signer = match &ca {
+            None => Signer::SelfSigned(&key),
+            Some(ca) => Signer::Ca {
+                cert: ca,
+                key: &key,
+            },
+        };
+        let cert = create::create_certificate(&params, signer)?;
+        self.check_serial_unused(&cert, &ca_name)?;
+        let trusted =
+            input.signer.is_none() && matches!(cert.basic_constraints(), Ok(Some(bc)) if bc.ca);
+        self.add_cert(&cert, name, now, trusted)
+    }
+
+    /// A certificate like `cert` with new dates and a random serial, signed
+    /// by the same issuer, named "… (renewed)". The old one stays. A trusted
+    /// self-signed certificate's renewal is trusted too.
+    pub fn renew(
+        &mut self,
+        cert: &ItemId,
+        validity: &ValiditySpec,
+        start: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemId, WorkspaceError> {
+        let old = self.cert(cert).ok_or_else(not_here)?.cert.clone();
+        let name = self.display_name(cert);
+        let cant = || {
+            refused(format!(
+                "The issuer of {} and its key must be in this workspace to renew it.",
+                escape_text(&name)
+            ))
+        };
+        let (key, ca, issuer) = match self.issuer_of(cert) {
+            Some(ca) => (
+                self.cert_key(&ca).ok_or_else(cant)?,
+                Some(self.cert(&ca).ok_or_else(not_here)?.cert.clone()),
+                ca,
+            ),
+            None if old.is_self_issued() => (self.cert_key(cert).ok_or_else(cant)?, None, *cert),
+            None => return Err(cant()),
+        };
+        let (not_before, not_after) = validity.range(start).map_err(CreateError::from)?;
+        // The same hash as before, when this key signs with it.
+        let hash = sig_hash_of(&old.signature_alg).filter(|h| key.hashes().contains(h));
+        let params =
+            create::renew_params(&old, not_before, not_after, create::random_serial()?, hash);
+        let signer = match &ca {
+            None => Signer::SelfSigned(&key),
+            Some(ca) => Signer::Ca {
+                cert: ca,
+                key: &key,
+            },
+        };
+        let new = create::create_certificate(&params, signer)?;
+        self.check_serial_unused(&new, &self.shown(&issuer))?;
+        let trusted = self.is_trusted(cert) && self_signed(&new);
+        self.add_cert(&new, &format!("{name} (renewed)"), now, trusted)
+    }
+
+    /// The workspace certificate that issued `cert`: its subject matches
+    /// and its key verifies the signature. Never `cert` itself.
+    pub fn issuer_of(&self, cert: &ItemId) -> Option<ItemId> {
+        let c = &self.cert(cert)?.cert;
+        self.issuer_candidates(&c.issuer, SignedData::of_cert(c))
+            .into_iter()
+            .find(|id| id != cert)
+    }
+
+    /// The revocation recorded for `cert` by its issuer.
+    pub fn revocation(&self, cert: &ItemId) -> Option<&Revocation> {
+        let (ca, serial) = self.ca_and_serial(cert).ok()?;
+        self.meta
+            .cas
+            .get(&ca)?
+            .revoked
+            .iter()
+            .find(|r| same_serial(&r.serial, &serial))
+    }
+
+    /// Records a revocation with the issuing CA, for its next CRL.
+    pub fn revoke(
+        &mut self,
+        cert: &ItemId,
+        reason: RevocationReason,
+        date: DateTime<Utc>,
+    ) -> Result<(), WorkspaceError> {
+        if reason == RevocationReason::RemoveFromCrl {
+            return Err(refused(REMOVE_FROM_CRL));
+        }
+        let (ca, serial) = self.ca_and_serial(cert)?;
+        if self.revocation(cert).is_some() {
+            return Err(refused(format!("{} is already revoked.", self.shown(cert))));
+        }
+        let mut meta = self.meta.clone();
+        meta.cas.entry(ca).or_default().revoked.push(Revocation {
+            serial: hex::encode(serial),
+            date,
+            reason: reason.rfc_name().to_string(),
+            invalidity_date: None,
+        });
+        self.commit_meta(meta)
+    }
+
+    pub fn unrevoke(&mut self, cert: &ItemId) -> Result<(), WorkspaceError> {
+        let (ca, serial) = self.ca_and_serial(cert)?;
+        let mut meta = self.meta.clone();
+        let revoked = meta.cas.get_mut(&ca).map(|state| &mut state.revoked);
+        let Some((revoked, at)) = revoked.and_then(|revoked| {
+            let at = revoked
+                .iter()
+                .position(|r| same_serial(&r.serial, &serial))?;
+            Some((revoked, at))
+        }) else {
+            return Err(refused(format!("{} isn't revoked.", self.shown(cert))));
+        };
+        revoked.remove(at);
+        self.commit_meta(meta)
+    }
+
+    /// A CRL from `ca` listing its revocations, numbered one higher than
+    /// the last, valid from `now` for `next_update_days`.
+    pub fn generate_crl(
+        &mut self,
+        ca: &ItemId,
+        next_update_days: u32,
+        hash: Option<SigHash>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemId, WorkspaceError> {
+        if !(1..=MAX_CRL_DAYS).contains(&next_update_days) {
+            return Err(refused(format!(
+                "Choose a next update between 1 and {MAX_CRL_DAYS} days."
+            )));
+        }
+        let ca_cert = self.cert(ca).ok_or_else(not_here)?.cert.clone();
+        let key = self.cert_key(ca).ok_or_else(|| self.no_ca_key(ca))?;
+        let ca_key = ca_id(&ca_cert);
+        let mut state = self.meta.cas.get(&ca_key).cloned().unwrap_or_default();
+        let entries = state
+            .revoked
+            .iter()
+            .map(revoked_entry)
+            .collect::<Result<Vec<_>, _>>()?;
+        state.crl_number = state
+            .crl_number
+            .checked_add(1)
+            .ok_or_else(|| refused("This CA has run out of CRL numbers."))?;
+        let next_update = now
+            .checked_add_signed(Duration::days(i64::from(next_update_days)))
+            .ok_or(CreateError::Refused(
+                "The CRL's next update is too far in the future.".into(),
+            ))?;
+        let crl = create::create_crl(
+            &ca_cert,
+            &key,
+            &entries,
+            state.crl_number,
+            now,
+            next_update,
+            hash,
+        )?;
+        let number = state.crl_number;
+        let ca_name = self.display_name(ca);
+        let id = ItemId(crl.fingerprint_sha256());
+        let pem = pem::encode("X509 CRL", &crl.der);
+        self.add_file(
+            id,
+            "crls",
+            &format!("{}-crl-{number}", slug(&ca_name)),
+            pem.as_bytes(),
+            &format!("CRL {number} from {ca_name}"),
+            now,
+            |meta| {
+                meta.cas.insert(ca_key, state);
+            },
+        )
+    }
+
+    /// Writes what was read from a file into the workspace folders. Items
+    /// already here count as duplicates and aren't written. The source file
+    /// isn't touched.
+    pub fn import(
+        &mut self,
+        imported: Imported,
+        now: DateTime<Utc>,
+    ) -> Result<ImportSummary, WorkspaceError> {
+        let Imported {
+            keys,
+            certs,
+            csrs,
+            crls,
+            notices,
+        } = imported;
+        let mut pending = Vec::new();
+        for (parsed, name) in &keys {
+            let key = &parsed.key;
+            let pem = key.storage_pem()?;
+            let spki = key.spki();
+            // Named like its certificate when the file names only that.
+            let stem = name.clone().or_else(|| {
+                let spki = spki.as_ref()?;
+                certs
+                    .iter()
+                    .find(|(c, _)| c.spki.der == spki.der)
+                    .map(|(c, n)| n.clone().unwrap_or_else(|| cert_name(c)))
+            });
+            let id = key_id(key, pem.as_bytes());
+            pending.push(Pending {
+                id,
+                sub: "keys",
+                stem: stem.unwrap_or_else(|| "key".into()),
+                contents: Zeroizing::new(pem.as_bytes().to_vec()),
+                name: name.clone().unwrap_or_default(),
+                known: self.slot(&id).is_some()
+                    || spki.is_some_and(|s| self.key_for_spki(&s).is_some()),
+            });
+        }
+        for (cert, name) in &certs {
+            pending.push(self.pending(
+                ItemId(cert.fingerprint_sha256()),
+                "certs",
+                name.clone().unwrap_or_else(|| cert_name(cert)),
+                pem::encode("CERTIFICATE", &cert.der),
+                name.clone(),
+            ));
+        }
+        for csr in &csrs {
+            pending.push(self.pending(
+                ItemId(Sha256::digest(&csr.der).into()),
+                "requests",
+                name_or_dn(&csr.subject),
+                pem::encode("CERTIFICATE REQUEST", &csr.der),
+                None,
+            ));
+        }
+        for crl in &crls {
+            pending.push(self.pending(
+                ItemId(crl.fingerprint_sha256()),
+                "crls",
+                format!("CRL from {}", name_or_dn(&crl.issuer)),
+                pem::encode("X509 CRL", &crl.der),
+                None,
+            ));
+        }
+
+        let mut summary = ImportSummary {
+            notices,
+            ..ImportSummary::default()
+        };
+        let mut meta = self.meta.clone();
+        let mut seen = HashSet::new();
+        let mut failed = None;
+        for p in pending {
+            if p.known || !seen.insert(p.id) {
+                summary.duplicates += 1;
+                continue;
+            }
+            if let Err(e) = write_new(
+                &self.root,
+                p.sub,
+                &p.stem,
+                PEM_EXT,
+                &p.contents,
+                p.sub == "keys",
+            ) {
+                failed = Some(e);
+                break;
+            }
+            meta.items.insert(
+                p.id.hex(),
+                ItemMeta {
+                    name: p.name,
+                    comment: String::new(),
+                    created: Some(now),
+                },
+            );
+            summary.added += 1;
+        }
+        // What was written stays, named, even when a later item failed.
+        if summary.added > 0 {
+            match save_meta(&self.root, &meta) {
+                Ok(()) => {
+                    self.meta = meta;
+                    self.generation += 1;
+                }
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        summary.notices.extend(self.rescan());
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(summary),
+        }
+    }
+
+    /// `cert` and its issuers, leaf first, found with `issuer_of`: at most
+    /// 16, ending at a self-issued certificate or one whose issuer isn't
+    /// here.
+    pub fn chain_of(&self, cert: &ItemId) -> Vec<Arc<Certificate>> {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next = Some(*cert);
+        while let Some(id) = next {
+            if chain.len() == MAX_CHAIN || !seen.insert(id) {
+                break;
+            }
+            let Some(w) = self.cert(&id) else { break };
+            chain.push(w.cert.clone());
+            if w.cert.is_self_issued() {
+                break;
+            }
+            next = self.issuer_of(&id);
+        }
+        chain
+    }
+
+    /// The bytes of `id` in `format`. `password` is needed by the formats
+    /// that encrypt.
+    pub fn export(
+        &self,
+        id: &ItemId,
+        format: ExportFormat,
+        password: Option<&str>,
+    ) -> Result<Vec<u8>, WorkspaceError> {
+        self.export_with(id, format, password, PBES2_ITERATIONS)
+    }
+
+    /// `export` with a chosen number of PBKDF2 rounds for the formats that
+    /// encrypt with PBES2.
+    pub(crate) fn export_with(
+        &self,
+        id: &ItemId,
+        format: ExportFormat,
+        password: Option<&str>,
+        iterations: u32,
+    ) -> Result<Vec<u8>, WorkspaceError> {
+        use ExportFormat::*;
+        let slot = self.slot(id).ok_or_else(not_here)?;
+        let applies = match slot {
+            Slot::Key(_) => matches!(
+                format,
+                KeyPem | KeyDer | KeyEncrypted | PublicKeyPem | PublicKeyDer
+            ),
+            Slot::Cert(_) => matches!(
+                format,
+                Pem | Der | PemChain | Pkcs7 | Pkcs12 { .. } | PublicKeyPem | PublicKeyDer
+            ),
+            Slot::Csr(_) => matches!(format, Pem | Der | PublicKeyPem | PublicKeyDer),
+            Slot::Crl(_) => matches!(format, Pem | Der),
+        };
+        if !applies {
+            return Err(refused(format!(
+                "This item can't be exported as {}.",
+                format.label()
+            )));
+        }
+        let password = match password {
+            _ if !format.needs_password() => "",
+            Some(p) if !p.is_empty() => p,
+            _ => return Err(refused(ENTER_PASSWORD)),
+        };
+        let public = |spki: &Spki| match format {
+            PublicKeyPem => pem::encode("PUBLIC KEY", &spki.der).into_bytes(),
+            _ => spki.der.clone(),
+        };
+        let pem_or_der = |label: &str, der: &[u8]| match format {
+            Pem => pem::encode(label, der).into_bytes(),
+            _ => der.to_vec(),
+        };
+        Ok(match slot {
+            Slot::Key(i) => {
+                let k = &self.keys[i];
+                if matches!(format, PublicKeyPem | PublicKeyDer) {
+                    let spki = k.spki.as_ref().ok_or_else(|| self.locked(id))?;
+                    return Ok(public(spki));
+                }
+                let KeyState::Ready(key) = &k.state else {
+                    return Err(self.locked(id));
+                };
+                match format {
+                    KeyEncrypted => pem::encode(
+                        "ENCRYPTED PRIVATE KEY",
+                        &key.to_encrypted_pkcs8_der_with(password, iterations)?,
+                    )
+                    .into_bytes(),
+                    KeyPem => secret_pem("PRIVATE KEY", &key.export_pkcs8_der()?)
+                        .as_bytes()
+                        .to_vec(),
+                    _ => key.export_pkcs8_der()?.to_vec(),
+                }
+            }
+            Slot::Cert(i) => {
+                let cert = &self.certs[i].cert;
+                match format {
+                    PemChain => self
+                        .chain_of(id)
+                        .iter()
+                        .map(|c| pem::encode("CERTIFICATE", &c.der))
+                        .collect::<String>()
+                        .into_bytes(),
+                    Pkcs7 => pkcs7::certs_only(&self.chain_of(id)),
+                    Pkcs12 { legacy } => pkcs12::write_pfx_with(
+                        self.cert_key(id).as_deref(),
+                        &self.chain_of(id),
+                        &self.display_name(id),
+                        password,
+                        legacy,
+                        iterations,
+                    )?,
+                    PublicKeyPem | PublicKeyDer => public(&cert.spki),
+                    _ => pem_or_der("CERTIFICATE", &cert.der),
+                }
+            }
+            Slot::Csr(i) => {
+                let csr = &self.requests[i].csr;
+                match format {
+                    PublicKeyPem | PublicKeyDer => public(&csr.spki),
+                    _ => pem_or_der("CERTIFICATE REQUEST", &csr.der),
+                }
+            }
+            Slot::Crl(i) => pem_or_der("X509 CRL", &self.crls[i].crl.der),
+        })
+    }
+
+    /// Trusts a certificate as an anchor for validation, or stops.
+    pub fn set_trusted(&mut self, cert: &ItemId, trusted: bool) -> Result<(), WorkspaceError> {
+        match self.slot(cert) {
+            Some(Slot::Cert(_)) => {}
+            Some(_) => return Err(refused("Only certificates can be trusted.")),
+            None => return Err(not_here()),
+        }
+        let mut meta = self.meta.clone();
+        let changed = if trusted {
+            meta.trusted.insert(cert.hex())
+        } else {
+            meta.trusted.remove(&cert.hex())
+        };
+        if !changed {
+            return Ok(());
+        }
+        self.commit_meta(meta)
+    }
+
+    /// Deletes the item's file and its name, comment and trust. Asking
+    /// first is the app's job; there is no undo.
+    pub fn delete(&mut self, id: &ItemId) -> Result<(), WorkspaceError> {
+        let file = match self.slot(id).ok_or_else(not_here)? {
+            Slot::Key(i) => &self.keys[i].file,
+            Slot::Cert(i) => &self.certs[i].file,
+            Slot::Csr(i) => &self.requests[i].file,
+            Slot::Crl(i) => &self.crls[i].file,
+        };
+        if file.objects_in_file > 1 {
+            return Err(refused(format!(
+                "{} holds {} items. Remove this one in the workbench, or delete the file \
+                 yourself.",
+                escape_text(&file.path.to_string_lossy()),
+                file.objects_in_file
+            )));
+        }
+        let path = file.path.clone();
+        delete_file(&self.root, &path)?;
+        let mut meta = self.meta.clone();
+        meta.items.remove(&id.hex());
+        meta.trusted.remove(&id.hex());
+        let saved = save_meta(&self.root, &meta);
+        if saved.is_ok() {
+            self.meta = meta;
+        }
+        self.generation += 1;
+        self.rescan();
+        saved
+    }
+
+    /// Saves a template as `templates/{slug(name)}.json`. `existing` is the
+    /// template being edited: saved under the same name it is replaced,
+    /// under a new name the old file is removed once the new one is
+    /// written. Returns the path relative to the workspace.
+    pub fn save_template(
+        &mut self,
+        template: &Template,
+        existing: Option<&Path>,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let name = item_name(&template.name)?;
+        if let Some(old) = existing
+            && !self.templates.iter().any(|t| t.path == old)
+        {
+            return Err(refused(TEMPLATE_GONE));
+        }
+        let mut template = template.clone();
+        template.format = TEMPLATE_FORMAT.to_string();
+        template.name = name.to_string();
+        let json = template.to_json();
+        // It must read back as the template it is.
+        Template::from_json(&json).map_err(CreateError::from)?;
+        let file_name = format!("{}.json", slug(name));
+        let path = match existing {
+            Some(old) if old.file_name().is_some_and(|n| *n == *file_name) => {
+                replace_file(&self.root, old, &json)?;
+                old.to_path_buf()
+            }
+            Some(old) => {
+                let path = write_new(&self.root, "templates", name, ".json", &json, false)?;
+                if let Err(e) = delete_file(&self.root, old) {
+                    self.rescan();
+                    return Err(e);
+                }
+                path
+            }
+            None => write_new(&self.root, "templates", name, ".json", &json, false)?,
+        };
+        self.rescan();
+        Ok(path)
+    }
+
+    pub fn delete_template(&mut self, path: &Path) -> Result<(), WorkspaceError> {
+        if !self.templates.iter().any(|t| t.path == path) {
+            return Err(refused(TEMPLATE_GONE));
+        }
+        delete_file(&self.root, path)?;
+        self.rescan();
+        Ok(())
+    }
+
+    /// A display name for messages, escaped.
+    fn shown(&self, id: &ItemId) -> String {
+        escape_text(&self.display_name(id))
+    }
+
+    fn already_here(&self, what: &str, id: &ItemId) -> WorkspaceError {
+        refused(format!(
+            "This {what} is already in the workspace as {}.",
+            self.shown(id)
+        ))
+    }
+
+    fn locked(&self, key: &ItemId) -> WorkspaceError {
+        refused(format!("{} is locked. Unlock it first.", self.shown(key)))
+    }
+
+    fn no_ca_key(&self, ca: &ItemId) -> WorkspaceError {
+        refused(format!(
+            "The private key of {} isn't in this workspace (or is locked).",
+            self.shown(ca)
+        ))
+    }
+
+    fn ready_key(&self, key: &ItemId) -> Option<Arc<PrivateKey>> {
+        match &self.key(key)?.state {
+            KeyState::Ready(k) => Some(k.clone()),
+            KeyState::Locked => None,
+        }
+    }
+
+    /// A workspace key that is unlocked.
+    fn unlocked_key(&self, key: &ItemId) -> Result<Arc<PrivateKey>, WorkspaceError> {
+        self.key(key).ok_or_else(not_here)?;
+        self.ready_key(key).ok_or_else(|| self.locked(key))
+    }
+
+    /// The unlocked private key of a certificate.
+    fn cert_key(&self, cert: &ItemId) -> Option<Arc<PrivateKey>> {
+        self.cert(cert)?.key.and_then(|k| self.ready_key(&k))
+    }
+
+    /// The `ca_id` of the CA that issued `cert`, and `cert`'s serial.
+    fn ca_and_serial(&self, cert: &ItemId) -> Result<(String, Vec<u8>), WorkspaceError> {
+        let c = self.cert(cert).ok_or_else(not_here)?;
+        let issuer = self.issuer_of(cert).ok_or_else(|| {
+            refused(format!(
+                "The CA that issued {} isn't in this workspace.",
+                self.shown(cert)
+            ))
+        })?;
+        let issuer = &self.cert(&issuer).ok_or_else(not_here)?.cert;
+        Ok((ca_id(issuer), c.cert.serial.clone()))
+    }
+
+    /// Refuses a certificate whose issuer already issued its serial.
+    fn check_serial_unused(&self, new: &Certificate, ca_name: &str) -> Result<(), WorkspaceError> {
+        let serial = strip_zeros(&new.serial);
+        let taken = self
+            .certs
+            .iter()
+            .any(|c| c.cert.issuer.matches(&new.issuer) && strip_zeros(&c.cert.serial) == serial);
+        if taken {
+            return Err(refused(format!(
+                "{ca_name} already issued serial {}. Choose another serial number.",
+                new.serial_hex()
+            )));
+        }
+        Ok(())
+    }
+
+    fn add_cert(
+        &mut self,
+        cert: &Certificate,
+        name: &str,
+        now: DateTime<Utc>,
+        trusted: bool,
+    ) -> Result<ItemId, WorkspaceError> {
+        let id = ItemId(cert.fingerprint_sha256());
+        let pem = pem::encode("CERTIFICATE", &cert.der);
+        self.add_file(id, "certs", name, pem.as_bytes(), name, now, |meta| {
+            if trusted {
+                meta.trusted.insert(id.hex());
+            }
+        })
+    }
+
+    /// One import item: duplicate when its id is already here.
+    fn pending(
+        &self,
+        id: ItemId,
+        sub: &'static str,
+        stem: String,
+        pem: String,
+        name: Option<String>,
+    ) -> Pending {
+        Pending {
+            id,
+            sub,
+            stem,
+            contents: Zeroizing::new(pem.into_bytes()),
+            name: name.unwrap_or_default(),
+            known: self.slot(&id).is_some(),
+        }
+    }
+
+    /// Writes a new object as `sub/{slug(stem)}.pem` (0600 in `keys/`),
+    /// names it in `workspace.json` with `also` applied to the metadata, and
+    /// rescans. When the metadata can't be saved the file is removed again.
+    #[allow(clippy::too_many_arguments)]
+    fn add_file(
+        &mut self,
+        id: ItemId,
+        sub: &'static str,
+        stem: &str,
+        contents: &[u8],
+        name: &str,
+        now: DateTime<Utc>,
+        also: impl FnOnce(&mut Meta),
+    ) -> Result<ItemId, WorkspaceError> {
+        if self.slot(&id).is_some() {
+            return Err(self.already_here("item", &id));
+        }
+        let rel = write_new(&self.root, sub, stem, PEM_EXT, contents, sub == "keys")?;
+        let mut meta = self.meta.clone();
+        meta.items.insert(
+            id.hex(),
+            ItemMeta {
+                name: name.to_string(),
+                comment: String::new(),
+                created: Some(now),
+            },
+        );
+        also(&mut meta);
+        if let Err(e) = save_meta(&self.root, &meta) {
+            let _ = delete_file(&self.root, &rel);
+            return Err(e);
+        }
+        self.meta = meta;
+        self.generation += 1;
+        self.rescan();
+        if self.slot(&id).is_none() {
+            return Err(WorkspaceError::Io(format!(
+                "{} was written, but the workspace didn't find it when reading it back.",
+                rel.display()
+            )));
+        }
+        Ok(id)
+    }
+
+    /// Saves `meta` and makes it current.
+    fn commit_meta(&mut self, meta: Meta) -> Result<(), WorkspaceError> {
+        save_meta(&self.root, &meta)?;
+        self.meta = meta;
+        self.generation += 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cert::Certificate;
+    use crate::ext::GeneralName;
+    use crate::import::{ImportOutcome, import_bytes};
+    use crate::oids;
+    use crate::pem::parse_blocks;
+    use crate::pkcs12::read_pfx;
+    use crate::privkey::KeyAlgorithm;
+    use crate::spec::subject::SubjectRow;
+    use crate::spec::template::{TEMPLATE_FORMAT, ValidityUnit, builtin_templates};
+    use crate::test_util::{fixture, raw_fixture};
+    use crate::workspace::KeyState;
+    use chrono::{Duration, TimeZone};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::sync::OnceLock;
+    use zeroize::Zeroizing;
+
+    const PW: &str = "rusty-test";
+
+    /// 2026-06-01T00:00:00Z.
+    fn t() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap()
+    }
+
+    fn template(name: &str) -> Template {
+        builtin_templates()
+            .into_iter()
+            .find(|t| t.name == name)
+            .unwrap()
+    }
+
+    fn cn(name: &str) -> SubjectInput {
+        SubjectInput::Rows(vec![SubjectRow::new("CN", name)])
+    }
+
+    fn id_of(name: &str) -> ItemId {
+        ItemId(Sha256::digest(fixture(name)).into())
+    }
+
+    fn refusal<T: std::fmt::Debug>(r: Result<T, WorkspaceError>) -> String {
+        match r {
+            Err(
+                WorkspaceError::Refused(text) | WorkspaceError::Create(CreateError::Refused(text)),
+            ) => text,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn done(outcome: ImportOutcome) -> Imported {
+        match outcome {
+            ImportOutcome::Done(imported) => imported,
+            ImportOutcome::NeedsPassword { what } => panic!("needs a password for {what}"),
+        }
+    }
+
+    /// One RSA 2048 key for every test: generating it is slow in debug builds.
+    fn rsa_2048() -> PrivateKey {
+        static DER: OnceLock<Zeroizing<Vec<u8>>> = OnceLock::new();
+        let der = DER.get_or_init(|| {
+            PrivateKey::generate(KeyAlgorithm::Rsa(2048))
+                .unwrap()
+                .to_pkcs8_der()
+                .unwrap()
+        });
+        PrivateKey::from_der(der).unwrap().key
+    }
+
+    fn issue_input(
+        name: &str,
+        from: IssueSubjectKey,
+        subject: &str,
+        template_name: &str,
+        signer: Option<ItemId>,
+    ) -> IssueInput {
+        let t_ = template(template_name);
+        IssueInput {
+            name: name.into(),
+            from,
+            subject: cn(subject),
+            extensions: t_.extensions,
+            validity: t_.validity,
+            start: t(),
+            signer,
+            hash: None,
+            serial: None,
+        }
+    }
+
+    fn files_in(root: &Path, sub: &str) -> usize {
+        fs::read_dir(root.join(sub)).unwrap().count()
+    }
+
+    /// A temp workspace with "Test Root" (P-256, self-signed CA) and
+    /// "api.example.test" (RSA 2048, TLS server) signed by it.
+    struct Pki {
+        dir: tempfile::TempDir,
+        ws: Workspace,
+        root: ItemId,
+        root_key: ItemId,
+        leaf: ItemId,
+        leaf_key: ItemId,
+    }
+
+    fn pki() -> Pki {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ws, notices) = Workspace::open(dir.path()).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        let root_key = ws
+            .add_key(
+                "root",
+                PrivateKey::generate(KeyAlgorithm::P256).unwrap(),
+                t(),
+            )
+            .unwrap();
+        let root = ws
+            .issue(
+                &issue_input(
+                    "Test Root",
+                    IssueSubjectKey::Key(root_key),
+                    "Test Root",
+                    "CA",
+                    None,
+                ),
+                t(),
+            )
+            .unwrap();
+        let leaf_key = ws.add_key("api", rsa_2048(), t()).unwrap();
+        let leaf = ws
+            .issue(
+                &issue_input(
+                    "api.example.test",
+                    IssueSubjectKey::Key(leaf_key),
+                    "api.example.test",
+                    "TLS server",
+                    Some(root),
+                ),
+                t(),
+            )
+            .unwrap();
+        Pki {
+            dir,
+            ws,
+            root,
+            root_key,
+            leaf,
+            leaf_key,
+        }
+    }
+
+    impl Pki {
+        fn cert(&self, id: &ItemId) -> Arc<Certificate> {
+            self.ws.cert(id).unwrap().cert.clone()
+        }
+    }
+
+    #[test]
+    fn issue_self_signed_ca_and_leaf() {
+        let mut p = pki();
+        let root = p.dir.path();
+        assert!(root.join("certs/test-root.pem").exists());
+        assert!(root.join("keys/root.pem").exists());
+        assert_eq!(
+            p.ws.cert(&p.root).unwrap().file.path,
+            Path::new("certs/test-root.pem")
+        );
+        assert!(p.ws.is_trusted(&p.root));
+        assert!(!p.ws.is_trusted(&p.leaf));
+        assert_eq!(p.ws.cert(&p.root).unwrap().key, Some(p.root_key));
+        assert_eq!(p.ws.cert(&p.leaf).unwrap().key, Some(p.leaf_key));
+        assert_eq!(p.ws.display_name(&p.root), "Test Root");
+        assert_eq!(p.ws.display_name(&p.root_key), "root");
+        assert_eq!(p.ws.created(&p.root), Some(t()));
+        assert_eq!(p.ws.created(&p.leaf_key), Some(t()));
+        assert_eq!(p.ws.issuer_of(&p.leaf), Some(p.root));
+        assert_eq!(p.ws.issuer_of(&p.root), None);
+        let chain: Vec<_> =
+            p.ws.chain_of(&p.leaf)
+                .iter()
+                .map(|c| c.der.clone())
+                .collect();
+        assert_eq!(
+            chain,
+            vec![p.cert(&p.leaf).der.clone(), p.cert(&p.root).der.clone()]
+        );
+        assert_eq!(p.ws.chain_of(&p.root).len(), 1);
+        let leaf = p.cert(&p.leaf);
+        assert_eq!(
+            leaf.subject.common_name().as_deref(),
+            Some("api.example.test")
+        );
+        assert_eq!(
+            leaf.subject_alt_names().unwrap(),
+            Some(vec![GeneralName::Dns("api.example.test".into())])
+        );
+        assert_eq!(leaf.serial.len(), 16);
+        assert_eq!(leaf.not_before, t());
+        assert_eq!(leaf.not_after, t() + Duration::days(365));
+        // Written to disk and named in workspace.json.
+        let (again, _) = Workspace::open(root).unwrap();
+        assert_eq!(again.display_name(&p.leaf), "api.example.test");
+        assert!(again.is_trusted(&p.root));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(root.join("keys/api.pem"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Refusals write nothing.
+        let mut blank = issue_input(
+            "  ",
+            IssueSubjectKey::Key(p.leaf_key),
+            "x",
+            "TLS server",
+            Some(p.root),
+        );
+        assert_eq!(refusal(p.ws.issue(&blank, t())), "Enter a name.");
+        assert_eq!(
+            refusal(p.ws.add_key(" ", PrivateKey::generate(KeyAlgorithm::P256).unwrap(), t())),
+            "Enter a name."
+        );
+        blank.name = "x".into();
+        fs::write(root.join("certs/fixture-root.pem"), raw_fixture("root.pem")).unwrap();
+        p.ws.rescan();
+        let other = id_of("root.pem");
+        blank.signer = Some(other);
+        assert_eq!(
+            refusal(p.ws.issue(&blank, t())),
+            "The private key of Rusty Test Root CA isn't in this workspace (or is locked)."
+        );
+        // Self-signed needs the subject's private key.
+        let csr_der = raw_fixture("req.csr");
+        p.ws.import(done(import_bytes(&csr_der, None).unwrap()), t())
+            .unwrap();
+        let csr = p.ws.requests[0].id;
+        let mut self_signed = issue_input(
+            "x",
+            IssueSubjectKey::Request {
+                csr,
+                use_request_extensions: false,
+            },
+            "x",
+            "CA",
+            None,
+        );
+        assert_eq!(
+            refusal(p.ws.issue(&self_signed, t())),
+            "Self-signed certificates need the private key. Choose a key from this workspace."
+        );
+        self_signed.from = IssueSubjectKey::Key(ItemId([7; 32]));
+        assert!(p.ws.issue(&self_signed, t()).is_err());
+        assert_eq!(files_in(root, "certs"), 3);
+        // The same key twice is refused.
+        assert_eq!(
+            refusal(p.ws.add_key("again", rsa_2048(), t())),
+            "This key is already in the workspace as api."
+        );
+        assert_eq!(files_in(root, "keys"), 2);
+    }
+
+    #[test]
+    fn create_request_writes_a_verified_csr() {
+        let mut p = pki();
+        let mut ext = template("TLS server").extensions;
+        ext.basic_constraints = crate::spec::extensions::BasicConstraintsSpec::Omit;
+        let input = RequestInput {
+            name: "api request".into(),
+            key: p.leaf_key,
+            subject: cn("api.example.test"),
+            extensions: ext,
+            hash: None,
+        };
+        let id = p.ws.create_request(&input, t()).unwrap();
+        let w = p.ws.csr(&id).unwrap();
+        assert_eq!(w.file.path, Path::new("requests/api-request.pem"));
+        assert_eq!(w.key, Some(p.leaf_key));
+        assert_eq!(p.ws.display_name(&id), "api request");
+        let exts = w.csr.requested_extensions().unwrap();
+        assert!(exts.iter().any(|e| e.oid == oids::SUBJECT_ALT_NAME));
+        // A request has no issuer yet.
+        assert!(!exts.iter().any(|e| e.oid == oids::AUTHORITY_KEY_IDENTIFIER));
+        let mut blank = input.clone();
+        blank.name = String::new();
+        assert_eq!(refusal(p.ws.create_request(&blank, t())), "Enter a name.");
+    }
+
+    #[test]
+    fn issue_from_request() {
+        let mut p = pki();
+        let summary =
+            p.ws.import(
+                done(import_bytes(&raw_fixture("req.csr"), None).unwrap()),
+                t(),
+            )
+            .unwrap();
+        assert_eq!((summary.added, summary.duplicates), (1, 0));
+        let csr_id = p.ws.requests[0].id;
+        let csr = p.ws.csr(&csr_id).unwrap().csr.clone();
+        // The TLS client template sets no subjectAltName: it comes from the request.
+        let mut input = issue_input(
+            "req",
+            IssueSubjectKey::Request {
+                csr: csr_id,
+                use_request_extensions: true,
+            },
+            "ignored",
+            "TLS client",
+            Some(p.root),
+        );
+        input.subject = SubjectInput::Der(csr.subject.der.clone());
+        let id = p.ws.issue(&input, t()).unwrap();
+        let cert = p.cert(&id);
+        assert_eq!(cert.subject.der, csr.subject.der);
+        assert_eq!(cert.spki, csr.spki);
+        assert!(
+            cert.subject_alt_names()
+                .unwrap()
+                .unwrap()
+                .contains(&GeneralName::Dns("req.example.test".into()))
+        );
+        // Each extension once.
+        let mut seen: Vec<_> = cert.extensions.iter().map(|e| e.oid).collect();
+        let total = seen.len();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), total);
+        assert_eq!(p.ws.issuer_of(&id), Some(p.root));
+
+        // Without the request's extensions there is no SAN.
+        input.name = "req 2".into();
+        input.from = IssueSubjectKey::Request {
+            csr: csr_id,
+            use_request_extensions: false,
+        };
+        let id = p.ws.issue(&input, t()).unwrap();
+        assert_eq!(p.cert(&id).subject_alt_names().unwrap(), None);
+    }
+
+    #[test]
+    fn duplicate_serial_refused() {
+        let mut p = pki();
+        let root = p.dir.path().to_path_buf();
+        let mut input = issue_input(
+            "one",
+            IssueSubjectKey::Key(p.leaf_key),
+            "one.example.test",
+            "TLS server",
+            Some(p.root),
+        );
+        input.serial = Some(vec![0x10, 0x01]);
+        let one = p.ws.issue(&input, t()).unwrap();
+        assert_eq!(p.cert(&one).serial, vec![0x10, 0x01]);
+        let (files, certs) = (files_in(&root, "certs"), p.ws.certs.len());
+        input.name = "two".into();
+        input.subject = cn("two.example.test");
+        assert_eq!(
+            refusal(p.ws.issue(&input, t())),
+            "Test Root already issued serial 10:01. Choose another serial number."
+        );
+        assert_eq!(files_in(&root, "certs"), files);
+        assert_eq!(p.ws.certs.len(), certs);
+        // Another CA may use the same serial.
+        let mut other = issue_input(
+            "Other Root",
+            IssueSubjectKey::Key(p.leaf_key),
+            "Other Root",
+            "CA",
+            None,
+        );
+        other.serial = Some(vec![0x10, 0x01]);
+        p.ws.issue(&other, t()).unwrap();
+    }
+
+    #[test]
+    fn revoke_and_crl() {
+        let mut p = pki();
+        let root = p.dir.path().to_path_buf();
+        let leaf_serial = p.cert(&p.leaf).serial.clone();
+        assert!(p.ws.revocation(&p.leaf).is_none());
+        p.ws.revoke(&p.leaf, RevocationReason::KeyCompromise, t())
+            .unwrap();
+        let r = p.ws.revocation(&p.leaf).unwrap();
+        assert_eq!(r.reason, "keyCompromise");
+        assert_eq!(r.date, t());
+        assert_eq!(r.serial, hex::encode(&leaf_serial));
+        assert_eq!(
+            refusal(p.ws.revoke(&p.leaf, RevocationReason::Superseded, t())),
+            "api.example.test is already revoked."
+        );
+        assert_eq!(
+            refusal(p.ws.revoke(&p.root, RevocationReason::Superseded, t())),
+            "The CA that issued Test Root isn't in this workspace."
+        );
+
+        let crl1 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(p.ws.display_name(&crl1), "CRL 1 from Test Root");
+        assert_eq!(p.ws.created(&crl1), Some(t()));
+        let w = p.ws.crl(&crl1).unwrap();
+        assert_eq!(w.file.path, Path::new("crls/test-root-crl-1.pem"));
+        assert_eq!(w.issuer, Some(p.root));
+        assert_eq!(w.crl.crl_number().as_deref(), Some("1"));
+        assert_eq!(w.crl.this_update, t());
+        assert_eq!(w.crl.next_update, Some(t() + Duration::days(30)));
+        let entry = w.crl.find(&leaf_serial).unwrap();
+        assert_eq!(entry.reason(), Some(RevocationReason::KeyCompromise));
+        assert_eq!(entry.revocation_date, t());
+
+        let crl2 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert_eq!(p.ws.display_name(&crl2), "CRL 2 from Test Root");
+        assert_eq!(
+            p.ws.crl(&crl2).unwrap().crl.crl_number().as_deref(),
+            Some("2")
+        );
+
+        p.ws.unrevoke(&p.leaf).unwrap();
+        assert!(p.ws.revocation(&p.leaf).is_none());
+        assert_eq!(
+            refusal(p.ws.unrevoke(&p.leaf)),
+            "api.example.test isn't revoked."
+        );
+        let crl3 = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        assert!(p.ws.crl(&crl3).unwrap().crl.entries.is_empty());
+
+        for days in [0, 3651] {
+            assert_eq!(
+                refusal(p.ws.generate_crl(&p.root, days, None, t())),
+                "Choose a next update between 1 and 3650 days."
+            );
+        }
+        // Only the CA's own key signs its CRLs.
+        assert_eq!(
+            refusal(p.ws.generate_crl(&p.leaf, 30, None, t())),
+            "api.example.test isn't allowed to sign CRLs (its key usage has no CRL signing)."
+        );
+
+        // A revocation whose reason can't be read stops the CRL (PF19).
+        p.ws.revoke(&p.leaf, RevocationReason::Superseded, t())
+            .unwrap();
+        let ca = super::super::ca_id(&p.cert(&p.root));
+        p.ws.meta.cas.get_mut(&ca).unwrap().revoked[0].reason = "bogus".into();
+        let crls = files_in(&root, "crls");
+        let err = refusal(p.ws.generate_crl(&p.root, 30, None, t()));
+        assert!(err.contains(&crate::cert::colon_hex(&leaf_serial)), "{err}");
+        assert!(err.contains("bogus"), "{err}");
+        assert_eq!(files_in(&root, "crls"), crls);
+        assert_eq!(p.ws.meta.cas[&ca].crl_number, 3);
+        let on_disk: super::super::Meta =
+            serde_json::from_slice(&fs::read(root.join("workspace.json")).unwrap()).unwrap();
+        assert_eq!(on_disk.cas[&ca].crl_number, 3);
+    }
+
+    #[test]
+    fn renew_writes_new_cert() {
+        let mut p = pki();
+        let validity = ValiditySpec {
+            amount: 365,
+            unit: ValidityUnit::Days,
+            ..Default::default()
+        };
+        let old = p.cert(&p.leaf);
+        let new = p.ws.renew(&p.leaf, &validity, t(), t()).unwrap();
+        assert_eq!(p.ws.display_name(&new), "api.example.test (renewed)");
+        let renewed = p.cert(&new);
+        assert_eq!(renewed.spki, old.spki);
+        assert_eq!(renewed.subject.der, old.subject.der);
+        assert_eq!(renewed.extensions.len(), old.extensions.len());
+        assert_ne!(renewed.serial, old.serial);
+        assert_eq!(renewed.signature_alg, old.signature_alg);
+        assert_eq!(p.ws.issuer_of(&new), Some(p.root));
+        assert!(p.ws.cert(&p.leaf).is_some());
+        assert!(!p.ws.is_trusted(&new));
+
+        // A trusted self-signed CA stays trusted when renewed (PF29).
+        let new_root = p.ws.renew(&p.root, &validity, t(), t()).unwrap();
+        assert_eq!(p.ws.display_name(&new_root), "Test Root (renewed)");
+        assert!(p.ws.is_trusted(&new_root));
+        assert!(p.cert(&new_root).is_self_issued());
+
+        // Without the issuer and its key, nothing is renewed.
+        fs::write(p.dir.path().join("certs/x.pem"), raw_fixture("leaf.pem")).unwrap();
+        p.ws.rescan();
+        let leaf = id_of("leaf.pem");
+        assert_eq!(
+            refusal(p.ws.renew(&leaf, &validity, t(), t())),
+            format!(
+                "The issuer of {} and its key must be in this workspace to renew it.",
+                p.ws.display_name(&leaf)
+            )
+        );
+    }
+
+    #[test]
+    fn import_pfx_matches_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ws, _) = Workspace::open(dir.path()).unwrap();
+        let raw = raw_fixture("m3/int.p12");
+        let summary = ws
+            .import(done(import_bytes(&raw, Some(PW)).unwrap()), t())
+            .unwrap();
+        assert_eq!((summary.added, summary.duplicates), (3, 0));
+        assert!(summary.notices.is_empty(), "{:?}", summary.notices);
+        assert_eq!(ws.keys.len(), 1);
+        assert_eq!(ws.certs.len(), 2);
+        let key = ws.keys[0].id;
+        assert!(matches!(ws.keys[0].state, KeyState::Ready(_)));
+        let int = id_of("int.pem");
+        assert_eq!(ws.cert(&int).unwrap().key, Some(key));
+        assert_eq!(ws.display_name(&int), "Rusty Test Issuing CA");
+        assert_eq!(ws.display_name(&key), "Rusty Test Issuing CA");
+        assert_eq!(ws.display_name(&id_of("root.pem")), "Rusty Test Root CA");
+        assert_eq!(ws.created(&id_of("root.pem")), Some(t()));
+        #[cfg(unix)]
+        assert_eq!(ws.keys[0].mode, Some(0o600));
+        let again = ws
+            .import(done(import_bytes(&raw, Some(PW)).unwrap()), t())
+            .unwrap();
+        assert_eq!((again.added, again.duplicates), (0, 3));
+        assert_eq!(
+            files_in(dir.path(), "keys") + files_in(dir.path(), "certs"),
+            3
+        );
+    }
+
+    #[test]
+    fn exports() {
+        let mut p = pki();
+        let leaf = p.cert(&p.leaf);
+        let root = p.cert(&p.root);
+        let spki = leaf.spki.der.clone();
+
+        let pem = p.ws.export(&p.leaf, ExportFormat::Pem, None).unwrap();
+        let blocks = parse_blocks(&pem).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].label, "CERTIFICATE");
+        assert_eq!(blocks[0].der, leaf.der);
+        assert_eq!(
+            p.ws.export(&p.leaf, ExportFormat::Der, None).unwrap(),
+            leaf.der
+        );
+
+        let chain =
+            parse_blocks(&p.ws.export(&p.leaf, ExportFormat::PemChain, None).unwrap()).unwrap();
+        let ders: Vec<_> = chain.iter().map(|b| b.der.clone()).collect();
+        assert_eq!(ders, vec![leaf.der.clone(), root.der.clone()]);
+
+        let p7b = p.ws.export(&p.leaf, ExportFormat::Pkcs7, None).unwrap();
+        assert_eq!(done(import_bytes(&p7b, None).unwrap()).certs.len(), 2);
+
+        let legacy =
+            p.ws.export(&p.leaf, ExportFormat::Pkcs12 { legacy: true }, Some("pw"))
+                .unwrap();
+        let pfx = read_pfx(&legacy, "pw").unwrap();
+        assert_eq!(pfx.keys.len(), 1);
+        assert_eq!(pfx.keys[0].0.key.spki().unwrap().der, spki);
+        assert_eq!(pfx.certs.len(), 2);
+        assert_eq!(pfx.certs[0].1.as_deref(), Some("api.example.test"));
+        let modern =
+            p.ws.export_with(
+                &p.leaf,
+                ExportFormat::Pkcs12 { legacy: false },
+                Some("pw"),
+                1000,
+            )
+            .unwrap();
+        assert_eq!(read_pfx(&modern, "pw").unwrap().keys.len(), 1);
+
+        // The one full-strength (600,000-round) case in this file.
+        let encrypted =
+            p.ws.export(&p.leaf_key, ExportFormat::KeyEncrypted, Some("pw"))
+                .unwrap();
+        let block = &parse_blocks(&encrypted).unwrap()[0];
+        assert_eq!(block.label, "ENCRYPTED PRIVATE KEY");
+        let key = PrivateKey::from_pem_block_with_password(block, "pw")
+            .unwrap()
+            .key;
+        assert_eq!(key.spki().unwrap().der, spki);
+
+        let plain =
+            p.ws.export(&p.leaf_key, ExportFormat::KeyDer, None)
+                .unwrap();
+        assert_eq!(
+            PrivateKey::from_der(&plain)
+                .unwrap()
+                .key
+                .spki()
+                .unwrap()
+                .der,
+            spki
+        );
+        let plain =
+            p.ws.export(&p.leaf_key, ExportFormat::KeyPem, None)
+                .unwrap();
+        let block = &parse_blocks(&plain).unwrap()[0];
+        assert_eq!(block.label, "PRIVATE KEY");
+        assert_eq!(
+            PrivateKey::from_pem_block(block)
+                .unwrap()
+                .key
+                .spki()
+                .unwrap()
+                .der,
+            spki
+        );
+
+        assert_eq!(
+            p.ws.export(&p.leaf_key, ExportFormat::PublicKeyDer, None)
+                .unwrap(),
+            spki
+        );
+        assert_eq!(
+            p.ws.export(&p.leaf, ExportFormat::PublicKeyDer, None)
+                .unwrap(),
+            spki
+        );
+        let public = parse_blocks(
+            &p.ws
+                .export(&p.leaf, ExportFormat::PublicKeyPem, None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (public[0].label.as_str(), &public[0].der),
+            ("PUBLIC KEY", &spki)
+        );
+
+        assert_eq!(
+            refusal(p.ws.export(&p.leaf, ExportFormat::Pkcs12 { legacy: false }, None)),
+            "Enter a password."
+        );
+        assert_eq!(
+            refusal(p.ws.export(&p.leaf_key, ExportFormat::KeyEncrypted, Some(""))),
+            "Enter a password."
+        );
+        let crl = p.ws.generate_crl(&p.root, 30, None, t()).unwrap();
+        let crl_pem = parse_blocks(&p.ws.export(&crl, ExportFormat::Pem, None).unwrap()).unwrap();
+        assert_eq!(crl_pem[0].label, "X509 CRL");
+        assert_eq!(
+            refusal(p.ws.export(&crl, ExportFormat::KeyPem, None)),
+            "This item can't be exported as Private key (PKCS#8 PEM)."
+        );
+        assert_eq!(
+            refusal(p.ws.export(&p.leaf_key, ExportFormat::Pem, None)),
+            "This item can't be exported as PEM."
+        );
+
+        use ExportFormat::*;
+        let all = [
+            Pem,
+            Der,
+            PemChain,
+            Pkcs7,
+            Pkcs12 { legacy: false },
+            Pkcs12 { legacy: true },
+            KeyPem,
+            KeyDer,
+            KeyEncrypted,
+            PublicKeyPem,
+            PublicKeyDer,
+        ];
+        let labels: Vec<_> = all.iter().map(|f| f.label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "PEM",
+                "DER",
+                "PEM with chain",
+                "PKCS#7 (.p7b)",
+                "PKCS#12 (.p12)",
+                "PKCS#12, compatible with older systems",
+                "Private key (PKCS#8 PEM)",
+                "Private key (PKCS#8 DER)",
+                "Encrypted private key (PKCS#8 PEM)",
+                "Public key (PEM)",
+                "Public key (DER)",
+            ]
+        );
+        let extensions: Vec<_> = all.iter().map(|f| f.extension()).collect();
+        assert_eq!(
+            extensions,
+            [
+                ".pem", ".der", ".pem", ".p7b", ".p12", ".p12", ".key.pem", ".key.der", ".key.pem",
+                ".pub.pem", ".pub.der",
+            ]
+        );
+        let passwords: Vec<_> = all.iter().map(|f| f.needs_password()).collect();
+        assert_eq!(
+            passwords,
+            [
+                false, false, false, false, true, true, false, false, true, false, false
+            ]
+        );
+        let private: Vec<_> = all.iter().map(|f| f.is_private()).collect();
+        assert_eq!(
+            private,
+            [
+                false, false, false, false, true, true, true, true, true, false, false
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_refuses_shared_files() {
+        let mut p = pki();
+        let root = p.dir.path().to_path_buf();
+        fs::write(root.join("certs/bundle.pem"), raw_fixture("bundle.pem")).unwrap();
+        p.ws.rescan();
+        assert_eq!(
+            refusal(p.ws.delete(&id_of("root.pem"))),
+            "certs/bundle.pem holds 4 items. Remove this one in the workbench, or delete the \
+             file yourself."
+        );
+        assert!(root.join("certs/bundle.pem").exists());
+
+        p.ws.set_trusted(&p.leaf, true).unwrap();
+        assert!(p.ws.is_trusted(&p.leaf));
+        let path = root.join(&p.ws.cert(&p.leaf).unwrap().file.path);
+        p.ws.delete(&p.leaf).unwrap();
+        assert!(!path.exists());
+        assert!(p.ws.cert(&p.leaf).is_none());
+        assert!(!p.ws.meta.items.contains_key(&p.leaf.hex()));
+        assert!(!p.ws.is_trusted(&p.leaf));
+        let (again, notices) = Workspace::open(&root).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(again.cert(&p.leaf).is_none());
+        assert!(!again.meta.items.contains_key(&p.leaf.hex()));
+        assert!(!again.meta.trusted.contains(&p.leaf.hex()));
+        assert_eq!(
+            refusal(p.ws.delete(&p.leaf)),
+            "This item isn't in the workspace any more."
+        );
+
+        // Trust can be taken back, and only certificates are trusted.
+        p.ws.set_trusted(&p.root, false).unwrap();
+        assert!(!p.ws.is_trusted(&p.root));
+        assert!(p.ws.set_trusted(&p.root_key, true).is_err());
+    }
+
+    #[test]
+    fn templates_saved_and_rescanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ws, _) = Workspace::open(dir.path()).unwrap();
+        let mut web = template("TLS server");
+        web.name = "Web".into();
+        let path = ws.save_template(&web, None).unwrap();
+        assert_eq!(path, Path::new("templates/web.json"));
+        assert_eq!(ws.templates.len(), 1);
+        assert_eq!(ws.templates[0].path, path);
+        assert_eq!(ws.templates[0].template, web);
+
+        // Saving over the template being edited keeps its file.
+        web.comment = "Edited".into();
+        let edited = ws.save_template(&web, Some(&path)).unwrap();
+        assert_eq!(edited, path);
+        assert_eq!(ws.templates.len(), 1);
+        assert_eq!(ws.templates[0].template.comment, "Edited");
+        // A new name moves it.
+        web.name = "Web server".into();
+        let moved = ws.save_template(&web, Some(&path)).unwrap();
+        assert_eq!(moved, Path::new("templates/web-server.json"));
+        assert!(!dir.path().join(&path).exists());
+        assert_eq!(ws.templates.len(), 1);
+
+        // A template made from scratch gets the format (PF23).
+        let blank = Template {
+            name: "Blank".into(),
+            ..Template::default()
+        };
+        let blank_path = ws.save_template(&blank, None).unwrap();
+        assert_eq!(blank_path, Path::new("templates/blank.json"));
+        let read = Template::from_json(&fs::read(dir.path().join(&blank_path)).unwrap()).unwrap();
+        assert_eq!(read.format, TEMPLATE_FORMAT);
+        assert_eq!(ws.templates.len(), 2);
+
+        let nameless = Template {
+            name: " ".into(),
+            ..Template::default()
+        };
+        assert_eq!(refusal(ws.save_template(&nameless, None)), "Enter a name.");
+
+        ws.delete_template(&moved).unwrap();
+        assert!(!dir.path().join(&moved).exists());
+        assert_eq!(ws.templates.len(), 1);
+        assert_eq!(ws.templates[0].path, blank_path);
+        assert!(ws.delete_template(Path::new("certs/x.json")).is_err());
+        assert!(ws.delete_template(&moved).is_err());
+    }
+}
