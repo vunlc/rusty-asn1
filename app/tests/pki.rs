@@ -627,3 +627,67 @@ fn offline_fetcher_reports_errors() {
             .is_some()
     );
 }
+
+// ---- Final review fixes ----
+
+/// An app that validated leaf-revoked.pem (plus its intermediate) against root.pem from a dropped
+/// file, with no tab open: the verdict is Valid because no CRL is known yet.
+fn validated_revoked_leaf() -> egui_kittest::Harness<'static, RustyApp> {
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap().keep();
+    let anchor = dir.join("root.pem");
+    std::fs::write(&anchor, fixture("root.pem")).unwrap();
+    {
+        let app = h.state_mut();
+        app.settings.validate.trust = TrustPref::AnchorFile;
+        app.settings.validate.anchor_file = Some(anchor);
+        app.settings.validate.purpose = "tls-server".into();
+        app.clock = Some(t("2026-06-01"));
+        let pem = [fixture("leaf-revoked.pem"), fixture("int.pem")].concat();
+        validate_view::set_target_from_bytes(app, "server.pem".into(), &pem).unwrap();
+        app.pki.validate.hostname = "api.example.test".into();
+        app.screen = Screen::Validate;
+    }
+    h.run();
+    validate_view::run(h.state_mut());
+    h.run();
+    assert_eq!(
+        h.state().pki.validate.result.as_ref().map(|r| r.verdict),
+        Some(pki_core::validate::Verdict::Valid)
+    );
+    h
+}
+
+#[test]
+fn a_crl_opened_on_the_workbench_leaves_nothing_to_export() {
+    let mut h = validated_revoked_leaf();
+    h.state_mut().screen = Screen::Workbench;
+    h.state_mut()
+        .open_bytes("int.crl".into(), fixture("int.crl"), None);
+    h.run();
+    assert!(!rusty_asn1::commands::enabled(h.state(), "export-report"));
+    let out = tempfile::tempdir().unwrap().keep().join("r.txt");
+    assert!(validate_view::export_report_to(h.state(), &out).is_err());
+    assert!(!out.exists());
+    assert!(h.state().pki.validate.result.is_none());
+    // Validating again shows what the CRL says.
+    h.state_mut().screen = Screen::Validate;
+    validate_view::run(h.state_mut());
+    h.run();
+    assert_eq!(
+        h.state().pki.validate.result.as_ref().map(|r| r.verdict),
+        Some(pki_core::validate::Verdict::Invalid)
+    );
+}
+
+#[test]
+fn a_stale_result_is_refused_in_the_same_frame() {
+    let mut h = validated_revoked_leaf();
+    // No frame runs between the change and the command: the command itself must notice.
+    h.state_mut()
+        .open_bytes("int.crl".into(), fixture("int.crl"), None);
+    assert!(!rusty_asn1::commands::enabled(h.state(), "export-report"));
+    let out = tempfile::tempdir().unwrap().keep().join("r.txt");
+    assert!(validate_view::export_report_to(h.state(), &out).is_err());
+    assert!(!out.exists());
+}

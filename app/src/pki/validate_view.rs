@@ -514,17 +514,24 @@ fn clear_result(st: &mut ValidateState) {
     st.pending = None;
 }
 
-/// Collect finished background work; called every frame.
-pub fn poll(app: &mut RustyApp) {
-    let Some(mut pending) = app.pki.validate.pending.take() else {
-        return;
-    };
-    // Work started for other inputs is of no use any more.
+/// Whether the result (or the running work) was made from the inputs as they are now.
+fn is_current(app: &RustyApp) -> bool {
     let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
-    if app.pki.validate.result_key.as_ref() != Some(&key) {
+    app.pki.validate.result_key.as_ref() == Some(&key)
+}
+
+/// Drop finished or running work made from other inputs, and collect finished background work.
+/// Called every frame, whatever the screen: an input changed on another screen (a CRL opened, a tab
+/// edited or closed) must not leave a verdict behind for the status bar or an export.
+pub fn poll(app: &mut RustyApp) {
+    let st = &app.pki.validate;
+    if (st.result.is_some() || st.pending.is_some()) && !is_current(app) {
         clear_result(&mut app.pki.validate);
         return;
     }
+    let Some(mut pending) = app.pki.validate.pending.take() else {
+        return;
+    };
     match &mut pending {
         Pending::Roots(job) => match job.poll() {
             None => app.pki.validate.pending = Some(pending),
@@ -563,13 +570,15 @@ pub fn poll(app: &mut RustyApp) {
     }
 }
 
+/// Whether there is a result for the inputs as they are now. A result made before an input changed
+/// is never offered, even in the frame of the change, before `poll` has dropped it.
 pub fn has_result(app: &RustyApp) -> bool {
-    app.pki.validate.result.is_some()
+    app.pki.validate.result.is_some() && is_current(app)
 }
 
 /// Write the plain-text report to `path`.
 pub fn export_report_to(app: &RustyApp, path: &Path) -> std::io::Result<()> {
-    let Some(result) = &app.pki.validate.result else {
+    let Some(result) = app.pki.validate.result.as_ref().filter(|_| is_current(app)) else {
         return Err(std::io::Error::other(
             "There is no validation result to export.",
         ));
@@ -600,6 +609,9 @@ pub fn trust_root(app: &mut RustyApp, cert: Arc<Certificate>) {
 /// The status-bar text of the screen.
 pub fn status_text(app: &RustyApp) -> Option<String> {
     let st = &app.pki.validate;
+    if st.result.is_none() || !is_current(app) {
+        return None;
+    }
     let at = st.validated_at?;
     let network = match st.fetched.requests() {
         0 => "no network used".to_string(),
@@ -1131,6 +1143,7 @@ fn checks_column(ui: &mut Ui, result: &ValidationResult, at_now: bool) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{JobRunner, spawn};
     use super::*;
 
     fn certs(file: &str) -> Vec<Arc<Certificate>> {
@@ -1354,6 +1367,56 @@ mod tests {
         set_fetched(&mut h.state_mut().pki.validate, Fetched::default());
         h.run();
         assert!(h.state().pki.validate.result.is_none());
+    }
+
+    /// `app` as `run` leaves it while `pending` works in the background: no verdict, the key noted.
+    fn start_pending(app: &mut RustyApp, pending: Pending) {
+        let key = inputs_key(&app.pki.validate, &app.settings.validate, &app.tabs);
+        clear_result(&mut app.pki.validate);
+        app.pki.validate.result_key = Some(key);
+        app.pki.validate.pending = Some(pending);
+    }
+
+    #[test]
+    fn online_work_finishing_after_an_input_changed_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = validated_app(&ctx, dir.path());
+        let valid = app.pki.validate.result.clone().unwrap();
+        let generation = app.pki.validate.fetch_generation;
+        // Finished already (inline), but only collected after the CRL tab is opened.
+        let job = spawn(&JobRunner::Inline, &ctx, move || -> OnlineFinished {
+            (
+                valid,
+                Fetched::default(),
+                parse_at("2026-06-01").unwrap(),
+                true,
+            )
+        });
+        start_pending(&mut app, Pending::Online(job));
+        app.open_bytes("int.crl".into(), fixture_bytes("int.crl"), None);
+        poll(&mut app);
+        assert!(app.pki.validate.result.is_none());
+        assert!(app.pki.validate.pending.is_none());
+        assert!(app.pki.validate.validated_at.is_none());
+        assert_eq!(app.pki.validate.fetch_generation, generation);
+        assert!(!has_result(&app));
+    }
+
+    #[test]
+    fn a_trust_store_load_finishing_after_an_input_changed_validates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = validated_app(&ctx, dir.path());
+        let root = certs("root.pem");
+        app.settings.validate.trust = TrustPref::OsRoots;
+        let job = spawn(&JobRunner::Inline, &ctx, move || Ok(root));
+        start_pending(&mut app, Pending::Roots(job));
+        app.pki.validate.hostname = "other.example.test".into();
+        poll(&mut app);
+        assert!(app.pki.validate.result.is_none());
+        assert!(app.pki.validate.pending.is_none());
+        assert!(!has_result(&app));
     }
 
     #[test]
