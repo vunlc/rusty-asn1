@@ -628,8 +628,9 @@ fn offline_fetcher_reports_errors() {
             .next()
             .is_some()
     );
+    // Nothing was sent, but a fetch was tried: the log says what happened.
     assert!(
-        h.query_all_by_label_contains("no network used")
+        h.query_all_by_label_contains("· no network requests in the last fetch")
             .next()
             .is_some()
     );
@@ -1025,4 +1026,67 @@ fn hostile_names_are_shown_escaped_once() {
     assert!(h.query_all_by_label(r"evil\E2\80\AEgpj.exe").count() >= 2);
     assert!(!shows(&h, r"\\E2"), "escaped twice");
     assert!(!shows_raw_controls(&h));
+}
+
+// ---- Fix-wave re-review follow-up ----
+
+use pki_core::validate::Verdict;
+
+fn verdict(h: &egui_kittest::Harness<'static, RustyApp>) -> Option<pki_core::validate::Verdict> {
+    h.state().pki.validate.result.as_ref().map(|r| r.verdict)
+}
+
+fn status(h: &egui_kittest::Harness<'static, RustyApp>) -> String {
+    validate_view::status_text(h.state()).unwrap_or_default()
+}
+
+#[test]
+fn status_bar_never_says_no_network_once_fetched_data_is_used() {
+    // N3: a second fetch where everything is still current sends nothing, but
+    // the verdict still rests on what the first fetch brought in.
+    let mut get = std::collections::HashMap::new();
+    get.insert(
+        "http://ca.example.test/int.cer".to_string(),
+        der_of("int.pem"),
+    );
+    get.insert(
+        "http://crl.example.test/int.crl".to_string(),
+        fixture("int.crl"),
+    );
+    get.insert(
+        "http://crl.example.test/root.crl".to_string(),
+        fixture("root.crl"),
+    );
+    let fetcher = Arc::new(MapFetcher {
+        get,
+        ..Default::default()
+    });
+    let mut h = online_harness(fetcher);
+    assert!(status(&h).ends_with("· no network used"), "{}", status(&h));
+    h.get_by_label("Fetch online…").click();
+    h.run();
+    assert_eq!(verdict(&h), Some(Verdict::Valid));
+    assert_eq!(h.state().pki.validate.fetched.requests(), 3);
+    assert!(
+        status(&h).ends_with("· 3 network requests in the last fetch"),
+        "{}",
+        status(&h)
+    );
+
+    validate_view::fetch_online(h.state_mut());
+    h.run();
+    assert_eq!(verdict(&h), Some(Verdict::Valid));
+    assert_eq!(h.state().pki.validate.fetched.requests(), 0);
+    assert!(!h.state().pki.validate.fetched.log.is_empty());
+    assert!(
+        status(&h).ends_with("· no network requests in the last fetch"),
+        "{}",
+        status(&h)
+    );
+    click_validate(&mut h);
+    assert!(
+        status(&h).ends_with("· no network requests in the last fetch"),
+        "{}",
+        status(&h)
+    );
 }

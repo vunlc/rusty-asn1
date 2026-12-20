@@ -720,10 +720,18 @@ pub fn status_text(app: &RustyApp) -> Option<String> {
         return None;
     }
     let at = st.validated_at?;
-    let network = match st.fetched.requests() {
-        0 => "no network used".to_string(),
-        1 => "1 network request".to_string(),
-        n => format!("{n} network requests"),
+    // "No network used" only while nothing has been fetched: a fetch that
+    // sent nothing (all still current, or network off) may leave a verdict
+    // that rests on earlier fetched data. The count is the latest fetch's
+    // requests actually sent (ruling P5).
+    let network = if st.fetched.log.is_empty() {
+        "no network used".to_string()
+    } else {
+        match st.fetched.requests() {
+            0 => "no network requests in the last fetch".to_string(),
+            1 => "1 network request in the last fetch".to_string(),
+            n => format!("{n} network requests in the last fetch"),
+        }
     };
     Some(format!(
         "Validated at {} UTC · {network}",
