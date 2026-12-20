@@ -120,15 +120,21 @@ fn open_inner(app: &mut RustyApp, dir: &Path, announce_made: bool) -> bool {
     }
 }
 
-/// Replace the open workspace; what the screens remember about the old one is dropped, and an import or
-/// export still running is cancelled, with a toast saying so.
+/// Replace the open workspace; what the screens remember about the old one is dropped, and an import,
+/// export or New certificate key generation still running is cancelled, with a toast saying so.
 fn set_open(app: &mut RustyApp, ws: Option<Workspace>) {
     if app.ws.transfer.busy() {
         app.toast(
             "The import or export that was running was cancelled because the workspace changed.",
         );
     }
-    if app.ws.keys.generating.is_some() {
+    if app.ws.keys.generating.is_some()
+        || app
+            .ws
+            .new_item
+            .as_ref()
+            .is_some_and(new_item::NewItemState::busy)
+    {
         app.toast("The key that was being generated was dropped because the workspace changed.");
     }
     let was_focused = app.ws.was_focused;
