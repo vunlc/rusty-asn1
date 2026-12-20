@@ -124,13 +124,26 @@ impl NameConstraintState {
             .or_else(|| self.excluded[f as usize].first().map(|(ca, _)| ca.as_str()))
     }
 
-    /// How many comparisons checking a name of form `f` takes.
+    /// The most work checking one name of form `f` takes: one unit per
+    /// constraint, except that a directoryName constraint costs one unit per
+    /// attribute in it, since matching compares the name RDN by RDN.
     fn cost(&self, f: Form) -> usize {
         self.permitted[f as usize]
             .iter()
-            .map(|(_, list)| list.len())
-            .sum::<usize>()
-            + self.excluded[f as usize].len()
+            .flat_map(|(_, list)| list)
+            .chain(self.excluded[f as usize].iter().map(|(_, c)| c))
+            .map(constraint_cost)
+            .fold(0, usize::saturating_add)
+    }
+
+    /// The work budget `names` needs; more than [`MAX_COMPARISONS`] is
+    /// Unsupported.
+    fn work(&self, names: &[GeneralName]) -> usize {
+        names
+            .iter()
+            .filter_map(Form::of_name)
+            .map(|f| self.cost(f))
+            .fold(0, usize::saturating_add)
     }
 
     /// The name-constraint check for `cert`; `None` when nothing constrains it.
@@ -180,12 +193,7 @@ impl NameConstraintState {
             ));
         }
 
-        let work: usize = names
-            .iter()
-            .filter_map(Form::of_name)
-            .map(|f| self.cost(f))
-            .fold(0, usize::saturating_add);
-        if work > MAX_COMPARISONS {
+        if self.work(&names) > MAX_COMPARISONS {
             return Some(unsupported(
                 "The certificate has too many names to check against the name constraints in force."
                     .to_string(),
@@ -315,6 +323,14 @@ fn name_text(n: &GeneralName) -> String {
     }
 }
 
+/// See [`NameConstraintState::cost`].
+fn constraint_cost(c: &Constraint) -> usize {
+    match c {
+        Constraint::Directory(base) => base.rdns.iter().map(|r| r.0.len()).sum::<usize>().max(1),
+        _ => 1,
+    }
+}
+
 /// Whether `name` is within the subtree `c`. Different forms never match.
 fn within(name: &GeneralName, c: &Constraint) -> bool {
     match (name, c) {
@@ -368,9 +384,12 @@ fn mapped_v4(ip: &[u8]) -> Option<&[u8]> {
     (ip.len() == 16 && ip[..10] == [0; 10] && ip[10..12] == [0xff, 0xff]).then(|| &ip[12..])
 }
 
-/// The IPv4 address in a deprecated IPv4-compatible IPv6 address (`::a.b.c.d`).
+/// The IPv4 address in a deprecated IPv4-compatible IPv6 address
+/// (`::a.b.c.d`). `::` and `::1` are the unspecified and loopback addresses,
+/// not compatible ones (RFC 4291 §2.5.5.1).
 fn compatible_v4(ip: &[u8]) -> Option<&[u8]> {
-    (ip.len() == 16 && ip[..12] == [0; 12]).then(|| &ip[12..])
+    (ip.len() == 16 && ip[..12] == [0; 12] && !matches!(ip[12..], [0, 0, 0, 0 | 1]))
+        .then(|| &ip[12..])
 }
 
 /// Whether a wildcard dNSName such as `*.example.test` covers a host inside
@@ -561,13 +580,24 @@ fn uri_host(uri: &str) -> UriHost<'_> {
     }
     if host.is_empty() {
         UriHost::None
-    } else if host.parse::<Ipv4Addr>().is_ok() {
+    } else if ends_in_number(host) {
         UriHost::Ip
     } else if valid_dns_name(host, false) {
         UriHost::Dns(host)
     } else {
         UriHost::Invalid
     }
+}
+
+/// WHATWG's "ends in a number": the last label, ignoring one trailing dot,
+/// is all digits or `0x` hex, so a URL parser reads the host as IPv4
+/// (`3221225985`, `192.0.2.1.`, `0xc0.0.2.1`, `010.0.0.1`).
+fn ends_in_number(host: &str) -> bool {
+    let last = strip_dot(host).rsplit('.').next().unwrap_or("");
+    if let Some(hex) = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether the host of `uri` is within the URI constraint `constraint`;
@@ -1504,5 +1534,126 @@ mod tests {
         assert_eq!(hostname_check(&c, "2001:db8::1").status, Status::Fail);
         assert_eq!(hostname_check(&c, "2001:db8::2").status, Status::Pass);
         assert_eq!(hostname_check(&c, "[2001:db8::2]").status, Status::Pass);
+    }
+
+    // ----- fix round 2 -----
+
+    /// The DER of a name with one CN attribute per value.
+    fn dn_der(values: &[String]) -> Vec<u8> {
+        let rdns: Vec<u8> = values
+            .iter()
+            .flat_map(|v| {
+                let mut atv = der(0x06, &[0x55, 0x04, 0x03]);
+                atv.extend(der(0x0c, v.as_bytes()));
+                der(0x31, &der(0x30, &atv))
+            })
+            .collect();
+        der(0x30, &rdns)
+    }
+
+    /// `depth - 1` shared RDNs, then `last`.
+    fn deep(depth: usize, last: &str) -> Vec<String> {
+        let mut v: Vec<String> = (1..depth).map(|_| "shared".to_string()).collect();
+        v.push(last.to_string());
+        v
+    }
+
+    #[test]
+    fn deep_directory_constraints_are_charged_per_attribute() {
+        // The attack shape: excluded subtrees and SAN directoryNames that
+        // agree on every RDN but the last, so each pair compares them all.
+        let (subtrees, names, depth) = (100, 100, 110);
+        let excluded: Vec<Constraint> = (0..subtrees)
+            .map(|i| {
+                Constraint::Directory(
+                    Name::from_der(&dn_der(&deep(depth, &format!("c{i}")))).unwrap(),
+                )
+            })
+            .collect();
+        let s = state(&[("CA", nc(Vec::new(), excluded))]);
+        let sans: Vec<Vec<u8>> = (0..names)
+            .map(|i| dn_der(&deep(depth, &format!("s{i}"))))
+            .collect();
+        let entries: Vec<(u8, &[u8])> = sans.iter().map(|d| (0xa4, d.as_slice())).collect();
+        let c = with_san(Some(&entries));
+        let san = c.subject_alt_names().unwrap().unwrap();
+        assert_eq!(san.len(), names);
+        let mut all = vec![GeneralName::Directory(c.subject.clone())];
+        all.extend(san);
+        // Every name (the subject too) is charged every subtree's RDNs.
+        assert_eq!(s.work(&all), (names + 1) * subtrees * depth);
+        assert!(s.work(&all) > MAX_COMPARISONS);
+        assert_eq!(
+            checked(&s, &c),
+            (
+                Status::Unsupported,
+                "The certificate has too many names to check against the name constraints in force."
+                    .to_string()
+            )
+        );
+        // A shallow version of the same shape is checked normally.
+        let shallow: Vec<Constraint> = (0..3)
+            .map(|i| {
+                Constraint::Directory(Name::from_der(&dn_der(&deep(4, &format!("c{i}")))).unwrap())
+            })
+            .collect();
+        let s = state(&[("CA", nc(Vec::new(), shallow))]);
+        assert_eq!(s.work(&all[..1]), 3 * 4);
+        assert_eq!(checked(&s, &c).0, Status::Pass);
+    }
+
+    #[test]
+    fn loopback_and_unspecified_are_not_ipv4_compatible() {
+        let all_v4 = state(&[(
+            "CA",
+            nc(
+                Vec::new(),
+                vec![Constraint::Ip {
+                    addr: vec![0; 4],
+                    mask: vec![0; 4],
+                }],
+            ),
+        )]);
+        let mut loopback = vec![0u8; 16];
+        loopback[15] = 1;
+        for ip in [loopback, vec![0u8; 16]] {
+            let c = with_san(Some(&[(0x87, &ip)]));
+            assert_eq!(checked(&all_v4, &c).0, Status::Pass, "{ip:?}");
+        }
+        let mut compatible = vec![0u8; 12];
+        compatible.extend([192, 0, 2, 5]);
+        let c = with_san(Some(&[(0x87, &compatible)]));
+        assert_eq!(checked(&all_v4, &c).0, Status::Fail);
+    }
+
+    #[test]
+    fn numeric_uri_hosts_are_ip_literals() {
+        let s = state(&[(
+            "CA",
+            nc(Vec::new(), vec![Constraint::Uri(".bad.test".into())]),
+        )]);
+        for u in [
+            "http://3221225985/",
+            "http://192.0.2.1./",
+            "http://0xc0.0.2.1/",
+            "http://010.0.0.1/",
+            "http://good.test.0x/",
+        ] {
+            let (status, text) = checked(&s, &with_san(Some(&[(0x86, u.as_bytes())])));
+            assert_eq!(status, Status::Fail, "{u}");
+            assert!(
+                text.ends_with(
+                    "'s host is an IP address, so it can't satisfy CA's name constraints."
+                ),
+                "{u}: {text}"
+            );
+        }
+        for u in ["http://good.test/", "http://1a.good.test/", "http://x.0xg/"] {
+            assert_eq!(
+                checked(&s, &with_san(Some(&[(0x86, u.as_bytes())]))).0,
+                Status::Pass,
+                "{u}"
+            );
+        }
     }
 }

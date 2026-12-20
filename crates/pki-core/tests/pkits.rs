@@ -17,13 +17,7 @@ use pki_core::validate::{
 /// `"{id} [{settings}]"`. The test asserts this is exactly the set of
 /// non-critical mismatches, so fixing the validator means deleting entries.
 /// A false Valid is never listed here: it always fails the test.
-const KNOWN_MISMATCHES: &[&str] = &[
-    // The parser rejects a signature BIT STRING with unused bits, so the
-    // case can't be validated at all (see KNOWN_PARSE_FAILURES).
-    "4.1.2 [-]",
-    "4.1.6 [-]",
-    "4.4.4 [-]",
-];
+const KNOWN_MISMATCHES: &[&str] = &[];
 
 const POLICY_1: &str = "2.16.840.1.101.3.2.1.48.1";
 const POLICY_2: &str = "2.16.840.1.101.3.2.1.48.2";
@@ -173,11 +167,7 @@ fn pkits_all_cases() {
 /// Files the parser rejects although they are well-formed PKITS data. Same
 /// contract as `KNOWN_MISMATCHES`: the test asserts this is exactly the set of
 /// parse failures.
-const KNOWN_PARSE_FAILURES: &[&str] = &[
-    "certs/BadSignedCACert.crt",
-    "certs/InvalidDSASignatureTest6EE.crt",
-    "crls/BadCRLSignatureCACRL.crl",
-];
+const KNOWN_PARSE_FAILURES: &[&str] = &[];
 
 #[test]
 fn pkits_all_files_parse() {

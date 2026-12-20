@@ -518,9 +518,11 @@ impl RevocationCache {
             return None;
         }
         self.signature_checks.set(done + 1);
+        // A signature BIT STRING with unused bits is malformed and never verifies.
         Some(
-            sig::verify(&crl.signature_alg, crl.tbs(), &crl.signature, key, dsa)
-                == SigOutcome::Valid,
+            crl.signature_unused_bits == 0
+                && sig::verify(&crl.signature_alg, crl.tbs(), &crl.signature, key, dsa)
+                    == SigOutcome::Valid,
         )
     }
 }

@@ -11,6 +11,10 @@ use const_oid::ObjectIdentifier;
 /// have one or two; the cap bounds comparison and display work.
 pub const MAX_RDN_ATTRIBUTES: usize = 64;
 
+/// The most relative distinguished names one name may hold. Real names have
+/// a handful; the cap bounds comparison and display work.
+pub const MAX_NAME_RDNS: usize = 128;
+
 fn err(detail: &str) -> ParseError {
     ParseError {
         what: "name",
@@ -261,6 +265,11 @@ impl Name {
         let mut rdns = Vec::new();
         let mut seq = DerReader::sub(tlv);
         while !seq.is_empty() {
+            if rdns.len() == MAX_NAME_RDNS {
+                return Err(err(&format!(
+                    "it has more than {MAX_NAME_RDNS} relative names"
+                )));
+            }
             let set = seq.read_tag(0x31)?;
             let mut atvs = Vec::new();
             let mut s = DerReader::sub(&set);
@@ -476,6 +485,20 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "This name can't be read: a relative name has more than 64 attributes."
+        );
+    }
+
+    #[test]
+    fn rdn_count_is_capped() {
+        let values: Vec<String> = (0..129).map(|i| format!("v{i}")).collect();
+        let rdns: Vec<Vec<(&str, u8, &str)>> =
+            values.iter().map(|v| vec![(CN, 12, v.as_str())]).collect();
+        let refs: Vec<&[(&str, u8, &str)]> = rdns.iter().map(Vec::as_slice).collect();
+        assert!(Name::from_der(&encode_for_test(&refs[..128])).is_ok());
+        let e = Name::from_der(&encode_for_test(&refs)).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "This name can't be read: it has more than 128 relative names."
         );
     }
 

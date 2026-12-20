@@ -573,6 +573,9 @@ fn verify_dsa(
 impl Certificate {
     /// Checks the certificate's signature with its own key (for self-signed roots).
     pub fn verify_self_signature(&self) -> SigOutcome {
+        if self.signature_unused_bits != 0 {
+            return SigOutcome::Invalid;
+        }
         verify(
             &self.signature_alg,
             self.tbs(),
@@ -1285,5 +1288,31 @@ mod tests {
             with_key(&root, &rsa_spki(vec![0x30, 0x00])),
             SigOutcome::Invalid
         );
+    }
+
+    /// `der` with its signature BIT STRING's unused-bits byte set to `unused`.
+    fn with_unused_bits(der: &[u8], unused: u8) -> Vec<u8> {
+        let mut r = DerReader::new(der);
+        let outer = r.read_tag(0x30).unwrap();
+        let mut o = DerReader::sub(&outer);
+        o.read().unwrap();
+        o.read().unwrap();
+        let sig = o.read().unwrap();
+        let mut out = der.to_vec();
+        out[sig.offset + sig.header_len] = unused;
+        out
+    }
+
+    #[test]
+    fn signature_with_unused_bits_parses_but_never_verifies() {
+        let root = fixture("root.pem");
+        assert_eq!(cert("root.pem").verify_self_signature(), SigOutcome::Valid);
+        let c = Certificate::from_der(&with_unused_bits(&root, 1)).expect("parses");
+        assert_ne!(c.verify_self_signature(), SigOutcome::Valid);
+        let csr = Csr::from_der(&with_unused_bits(&fixture("req.csr"), 3)).expect("parses");
+        assert_ne!(csr.verify_self_signature(), SigOutcome::Valid);
+        assert!(crate::crl::Crl::from_der(&with_unused_bits(&fixture("root.crl"), 7)).is_ok());
+        // An impossible count is still a parse error.
+        assert!(Certificate::from_der(&with_unused_bits(&root, 8)).is_err());
     }
 }
