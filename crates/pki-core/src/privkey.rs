@@ -145,7 +145,7 @@ fn unreadable(detail: &str) -> KeyError {
 }
 
 const ED25519_NO_HASH: &str = "Ed25519 keys sign without a separate hash.";
-const NOT_A_KEY: &str = "it isn't a PKCS#8, PKCS#1, SEC1 or DSA private key";
+pub(crate) const NOT_A_KEY: &str = "it isn't a PKCS#8, PKCS#1, SEC1 or DSA private key";
 const NO_CURVE: &str = "it names no curve";
 const EXPLICIT_CURVE: &str =
     "it gives its curve as explicit parameters, which Rusty ASN.1 can't read";
@@ -305,20 +305,26 @@ impl PrivateKey {
         password: &str,
         iterations: u32,
     ) -> Result<Vec<u8>, KeyError> {
-        let plain = match self {
-            PrivateKey::VerifyOnly { label, der, .. } if label == "EC PRIVATE KEY" => {
-                sec1_to_pkcs8(der)?
-            }
-            PrivateKey::VerifyOnly { label, der, .. } if label == "DSA PRIVATE KEY" => {
-                dsa_to_pkcs8(der)?
-            }
-            _ => self.to_pkcs8_der()?,
-        };
+        let plain = self.export_pkcs8_der()?;
         let (algorithm, ciphertext) = pbe::encrypt_pbes2(password, &plain, iterations)?;
         Ok(der_write::seq(&[
             &algorithm.to_der(),
             &der_write::octet_string(&ciphertext),
         ]))
+    }
+
+    /// The PrivateKeyInfo an encrypted export holds: `to_pkcs8_der`, with a
+    /// verify-only SEC1 or traditional DSA key wrapped in PKCS#8 first.
+    pub(crate) fn export_pkcs8_der(&self) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        match self {
+            PrivateKey::VerifyOnly { label, der, .. } if label == "EC PRIVATE KEY" => {
+                sec1_to_pkcs8(der)
+            }
+            PrivateKey::VerifyOnly { label, der, .. } if label == "DSA PRIVATE KEY" => {
+                dsa_to_pkcs8(der)
+            }
+            _ => self.to_pkcs8_der(),
+        }
     }
 
     /// The public key, when known.
