@@ -14,6 +14,7 @@ pub mod name;
 pub mod ocsp;
 pub mod oids;
 pub mod pem;
+pub mod privkey;
 pub mod report;
 pub mod sig;
 pub mod source;

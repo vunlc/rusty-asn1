@@ -33,6 +33,9 @@ hex.workspace = true
 base64ct.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+getrandom.workspace = true
+pkcs8.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
