@@ -118,7 +118,7 @@ fn lost_on_quit(tab: &DocTab) -> bool {
         && (tab.is_dirty() || (tab.path.is_none() && tab.doc.is_some()))
 }
 
-enum ReadFailure {
+pub(crate) enum ReadFailure {
     /// Over the input cap; the size in bytes, as far as it is known.
     TooLarge(usize),
     Io(std::io::Error),
@@ -134,7 +134,7 @@ impl std::fmt::Display for ReadFailure {
 }
 
 /// Read a file, never more than `MAX_INPUT_BYTES` (also safe for files that report a length of 0).
-fn read_capped(path: &Path) -> Result<Vec<u8>, ReadFailure> {
+pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, ReadFailure> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(ReadFailure::Io)?;
     // The size the file reports, when it does; what was read otherwise.

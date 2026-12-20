@@ -306,3 +306,167 @@ fn click_sidebar(h: &mut egui_kittest::Harness<'static, RustyApp>, label: &str) 
         .click();
     h.run();
 }
+
+// ---- Task 17: Validate screen ----
+
+use pki_core::trust::FixedRoots;
+use pki_core::validate::Purpose;
+use rusty_asn1::pki::validate_view;
+use rusty_asn1::state::TrustPref;
+
+fn light(h: &mut egui_kittest::Harness<'static, RustyApp>) {
+    h.run();
+    if h.ctx.global_style().visuals.dark_mode {
+        h.get_by_label("Light mode").click();
+        h.run();
+    }
+}
+
+/// The Validate button of the screen's top bar (the sidebar item of the same name comes first).
+fn click_validate(h: &mut egui_kittest::Harness<'static, RustyApp>) {
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Validate")
+        .last()
+        .unwrap()
+        .click();
+    h.run();
+}
+
+/// The self-issued certificate of a bundle.
+fn root_of(bytes: &[u8]) -> std::sync::Arc<pki_core::cert::Certificate> {
+    let ex = pki_core::source::extract_input(bytes).unwrap();
+    ex.certificates()
+        .find(|c| c.is_self_issued())
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn validate_fixture_chain_valid() {
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let anchor = dir.path().join("root.pem");
+    std::fs::write(&anchor, fixture("root.pem")).unwrap();
+    {
+        let app = h.state_mut();
+        app.settings.validate.trust = TrustPref::AnchorFile;
+        app.settings.validate.anchor_file = Some(anchor);
+        app.settings.validate.purpose = "tls-server".into();
+        app.clock = Some(t("2026-06-01"));
+        validate_view::set_target_from_bytes(app, "bundle.pem".into(), &fixture("bundle.pem"))
+            .unwrap();
+        app.screen = Screen::Validate;
+        app.pki.validate.hostname = "api.example.test".into();
+    }
+    h.run();
+    click_validate(&mut h);
+    for label in [
+        "Valid",
+        "All 3 certificates passed every check. Revocation wasn't checked for 2 of them.",
+        "Signature verified",
+        "api.example.test matches a DNS name in the SAN.",
+    ] {
+        assert!(has(&h, label), "missing {label}");
+    }
+    assert!(h.state().tabs.is_empty());
+}
+
+#[test]
+fn untrusted_root_then_trust_this_root() {
+    let mut h = harness();
+    {
+        let app = h.state_mut();
+        app.settings.validate.purpose = "any".into();
+        validate_view::set_target_from_bytes(
+            app,
+            "PKCS7_Certs.p7b".into(),
+            &sample("PKCS7_Certs.p7b"),
+        )
+        .unwrap();
+        app.screen = Screen::Validate;
+        app.pki.validate.at_now = false;
+        app.pki.validate.at_text = "2019-03-01".into();
+    }
+    h.run();
+    click_validate(&mut h);
+    assert!(
+        h.query_all_by_label_contains("isn't one of your trust anchors")
+            .next()
+            .is_some()
+    );
+    h.get_by_label("Trust this root").click();
+    h.run();
+    assert!(has(&h, "Valid"));
+}
+
+#[test]
+fn expired_chain_reports_and_exports() {
+    let mut h = harness();
+    light(&mut h);
+    let root = root_of(&sample("PKCS7_Certs.p7b"));
+    {
+        let app = h.state_mut();
+        app.pki.roots = std::sync::Arc::new(FixedRoots(vec![root]));
+        app.settings.validate.purpose = "any".into();
+        app.clock = Some(t("2026-12-19"));
+        validate_view::set_target_from_bytes(
+            app,
+            "PKCS7_Certs.p7b".into(),
+            &sample("PKCS7_Certs.p7b"),
+        )
+        .unwrap();
+        app.screen = Screen::Validate;
+    }
+    h.run();
+    click_validate(&mut h);
+    assert!(has(&h, "Validation failed"));
+    assert!(has(&h, "2 of 3 certificates have a problem."));
+    let out = tempfile::tempdir().unwrap().keep().join("report.txt");
+    validate_view::export_report_to(h.state(), &out).unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.starts_with("Rusty ASN.1 validation report\n"));
+    assert!(
+        text.contains("FAIL         Validity: Expired on 2019-06-15 19:39:54 UTC"),
+        "{text}"
+    );
+    h.hover_at(egui::pos2(1000.0, 780.0));
+    h.run();
+    h.snapshot("validate_failed");
+    h.get_by_label("Dark mode").click();
+    h.run();
+    h.hover_at(egui::pos2(1000.0, 780.0));
+    h.run();
+    h.snapshot("validate_failed_dark");
+}
+
+#[test]
+fn drop_on_validate_sets_target_without_tab() {
+    let mut h = harness();
+    #[derive(Debug)]
+    struct Dropped(Vec<u8>);
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("leaf.pem")
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(self.0.clone())
+        }
+    }
+    let file = || -> egui::DroppedFileHandle { std::sync::Arc::new(Dropped(fixture("leaf.pem"))) };
+    h.state_mut().screen = Screen::Validate;
+    rusty_asn1::workbench::open::handle_dropped_files(h.state_mut(), vec![file()]);
+    assert!(h.state().pki.validate.target.is_some());
+    assert!(h.state().tabs.is_empty());
+    h.state_mut().screen = Screen::Workbench;
+    rusty_asn1::workbench::open::handle_dropped_files(h.state_mut(), vec![file()]);
+    assert_eq!(h.state().tabs.len(), 1);
+}
+
+#[test]
+fn no_certificates_to_validate_is_an_error() {
+    let mut h = harness();
+    let err =
+        validate_view::set_target_from_bytes(h.state_mut(), "req.csr".into(), &fixture("req.csr"))
+            .unwrap_err();
+    assert_eq!(err, "\"req.csr\" has no certificates to validate.");
+    let _ = Purpose::Any;
+}

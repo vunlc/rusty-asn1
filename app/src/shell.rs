@@ -25,7 +25,7 @@ pub fn show(app: &mut RustyApp, ui: &mut Ui) {
             Some(i) => document(app, ui, i),
         },
         Screen::Certificates => crate::pki::cert_list::show(ui, app),
-        Screen::Validate => heading(ui, "Validate"),
+        Screen::Validate => crate::pki::validate_view::show(ui, app),
         Screen::Tool(kind) => crate::tools::show_tool(ui, app, kind),
         Screen::Settings => crate::settings_view::show(app, ui),
         Screen::About => crate::about::show(ui),

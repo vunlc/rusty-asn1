@@ -55,16 +55,39 @@ pub fn open_dialog(app: &mut RustyApp) {
 /// Open files dropped on the window, from their path when there is one, else from their bytes.
 pub fn handle_dropped(app: &mut RustyApp, ctx: &egui::Context) {
     let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-    for file in dropped {
+    handle_dropped_files(app, dropped);
+}
+
+/// Files dropped on the Validate screen become its target and open no tab; elsewhere they open as tabs.
+pub fn handle_dropped_files(app: &mut RustyApp, files: Vec<egui::DroppedFileHandle>) {
+    for file in files {
         let path = file.path();
-        if path.is_file() {
-            app.open_path(path);
-            continue;
-        }
         let name = path.file_name().map_or_else(
             || "Dropped file".to_owned(),
             |n| n.to_string_lossy().into_owned(),
         );
+        if app.screen == crate::app::Screen::Validate {
+            let bytes = if path.is_file() {
+                crate::app::read_capped(path).map_err(|e| e.to_string())
+            } else {
+                file.bytes()
+            };
+            match bytes {
+                Ok(bytes) => {
+                    if let Err(e) =
+                        crate::pki::validate_view::set_target_from_bytes(app, name, &bytes)
+                    {
+                        app.toast(e);
+                    }
+                }
+                Err(e) => app.toast(format!("Couldn't open {name}: {e}.")),
+            }
+            continue;
+        }
+        if path.is_file() {
+            app.open_path(path);
+            continue;
+        }
         match file.bytes() {
             Ok(bytes) => app.open_bytes(name, bytes, None),
             Err(e) => app.toast(format!("Couldn't open {name}: {e}.")),

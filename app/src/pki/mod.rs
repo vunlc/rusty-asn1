@@ -180,6 +180,7 @@ pub fn handle_action(app: &mut RustyApp, tab_uid: u64, action: detail::DetailAct
 pub fn status_text(app: &mut RustyApp) -> Option<String> {
     match app.screen {
         crate::app::Screen::Certificates => Some(cert_list::status_text(app)),
+        crate::app::Screen::Validate => validate_view::status_text(app),
         _ => None,
     }
 }
