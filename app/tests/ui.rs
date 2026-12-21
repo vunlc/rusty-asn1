@@ -13,8 +13,7 @@ fn harness() -> egui_kittest::Harness<'static, RustyApp> {
 fn ensure_dark(h: &mut egui_kittest::Harness<'static, RustyApp>, dark: bool) {
     h.run();
     if h.ctx.global_style().visuals.dark_mode != dark {
-        h.get_by_label(if dark { "Dark mode" } else { "Light mode" })
-            .click();
+        h.get_by_label(if dark { "Dark" } else { "Light" }).click();
         h.run();
     }
     h.hover_at(egui::pos2(900.0, 700.0));
@@ -68,10 +67,24 @@ fn theme_toggle_flips_theme() {
     let mut h = harness();
     h.run();
     let before = h.ctx.global_style().visuals.dark_mode;
-    let label = if before { "Light mode" } else { "Dark mode" };
+    let label = if before { "Light" } else { "Dark" };
     h.get_by_label(label).click();
     h.run();
     assert_ne!(h.ctx.global_style().visuals.dark_mode, before);
+}
+
+#[test]
+fn theme_switch_shows_both_choices_and_keeps_the_current_one() {
+    let mut h = harness();
+    h.run();
+    let before = h.ctx.global_style().visuals.dark_mode;
+    h.get_by_label("Light");
+    h.get_by_label("Dark");
+    // Clicking the theme already in use changes nothing.
+    h.get_by_label(if before { "Dark" } else { "Light" })
+        .click();
+    h.run();
+    assert_eq!(h.ctx.global_style().visuals.dark_mode, before);
 }
 
 fn dir_harness(dir: std::path::PathBuf) -> egui_kittest::Harness<'static, RustyApp> {
@@ -159,7 +172,7 @@ fn theme_pref_persists() {
     let mut h = dir_harness(dir.path().to_path_buf());
     h.run();
     let was_dark = h.ctx.global_style().visuals.dark_mode;
-    h.get_by_label(if was_dark { "Light mode" } else { "Dark mode" })
+    h.get_by_label(if was_dark { "Light" } else { "Dark" })
         .click();
     h.run();
     drop(h);
@@ -670,8 +683,9 @@ fn clicking_hex_byte_selects_node_and_reveals_it() {
     h.state_mut().tabs[0].collapse_all();
     h.state_mut().tabs[0].invalidate_rows();
     h.run();
-    // The first row of the hex view; the byte at offset 9 is the version INTEGER's tag.
-    let pos = egui::pos2(958.0, 90.0);
+    // The first row of the hex view, under its title and column headings; the byte at offset 9 is the
+    // version INTEGER's tag.
+    let pos = egui::pos2(958.0, 146.0);
     h.hover_at(pos);
     h.run();
     for pressed in [true, false] {
@@ -1271,7 +1285,11 @@ fn settings_theme_change_is_saved() {
     h.run();
     h.get_by_label("Settings").click();
     h.run();
-    h.get_by_label("Dark").click();
+    // The sidebar has its own Light/Dark switch: use the one in the Settings card, the rightmost.
+    h.get_all_by_label("Dark")
+        .max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
+        .unwrap()
+        .click();
     h.run();
     assert_eq!(h.state().settings.theme, ThemePref::Dark);
     let saved = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
@@ -1784,4 +1802,16 @@ fn restored_typed_text_is_saved_rather_than_the_bytes_under_it() {
     let stored = &session_json(dir.path())[0];
     assert_eq!(stored["unsaved_text"], "30 zz!", "{stored}");
     assert!(stored["unparsed_b64"].is_null(), "{stored}");
+}
+
+#[test]
+fn settings_snapshot() {
+    let mut h = harness();
+    ensure_dark(&mut h, false);
+    h.state_mut().screen = Screen::Settings;
+    // A fixed folder, so the Data section reads the same on every machine.
+    h.state_mut().config_dir = std::path::PathBuf::from("/Users/example/Library/Rusty ASN.1");
+    h.run();
+    h.run();
+    h.snapshot("settings");
 }

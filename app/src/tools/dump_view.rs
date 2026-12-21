@@ -1,6 +1,6 @@
 //! Text dump: the active document as OpenSSL-style or certutil-style text.
 
-use super::{empty_state, header, icon_button};
+use super::{empty_state, icon_button};
 use crate::app::RustyApp;
 use crate::workbench::save::{file_name, write_file_atomic};
 use asn1_core::dump::{dump_certutil, dump_openssl};
@@ -55,7 +55,10 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut DumpState) {
         .map(|t| (t.uid, t.doc_generation, st.format));
     let mut save = false;
     let mut copy = false;
-    header(ui, "Text dump", |ui| {
+    let subtitle = key
+        .and(app.active.and_then(|i| app.tabs.get(i)))
+        .map(|t| format!("of {}", t.name));
+    super::header_with(ui, "Text dump", subtitle.as_deref(), |ui| {
         if key.is_some() {
             save = ui.add(icon_button(ui, "save-as", "Save as…")).clicked();
             copy = ui.add(icon_button(ui, "copy", "Copy")).clicked();

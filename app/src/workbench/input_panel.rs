@@ -6,7 +6,7 @@ use asn1_core::convert::{BinaryFormat, encode_as};
 use asn1_core::document::Document;
 use asn1_core::input::{InputFormat, decode_text};
 use asn1_core::schema::SchemaSet;
-use egui::{Button, FontId, RichText, TextEdit, Ui};
+use egui::{Button, FontId, TextEdit, Ui};
 
 /// Re-parse this long after the last keystroke.
 const DEBOUNCE_SECONDS: f64 = 0.3;
@@ -181,12 +181,12 @@ pub fn show_input(ui: &mut Ui, tab: &mut DocTab, now: f64, schemas: &SchemaSet) 
     }
 
     if let Some(error) = &tab.input_error {
-        let color = ui.visuals().error_fg_color;
-        egui::Panel::bottom("input_error")
+        // Above the text, where it is seen first, as a banner like the other errors.
+        egui::Panel::top("input_error")
             .show_separator_line(false)
             .show(ui, |ui| {
+                crate::shell::error_banner(ui, error);
                 ui.add_space(4.0);
-                ui.label(RichText::new(error).color(color));
             });
     }
     let rows = ((ui.available_height() / 17.0) as usize).max(4);

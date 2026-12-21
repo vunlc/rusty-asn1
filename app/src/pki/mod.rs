@@ -226,6 +226,8 @@ pub fn handle_action(app: &mut RustyApp, tab_uid: u64, action: detail::DetailAct
             validate_target(app, set);
         }
         detail::DetailAction::Resign => open_resign(app, tab_uid),
+        // Only the workspace Requests and CRLs screens show these buttons.
+        detail::DetailAction::File(_) => {}
         detail::DetailAction::ImportIntoWorkspace => {
             let tab = app.tabs.iter().find(|t| t.uid == tab_uid);
             if let Some((name, bytes)) =
@@ -267,7 +269,9 @@ pub fn handle_workspace_action(app: &mut RustyApp, id: ItemId, action: detail::D
                 validate_target(app, set);
             }
         }
-        detail::DetailAction::ImportIntoWorkspace | detail::DetailAction::Resign => {}
+        detail::DetailAction::ImportIntoWorkspace
+        | detail::DetailAction::Resign
+        | detail::DetailAction::File(_) => {}
         detail::DetailAction::Workspace { id, action } => {
             cert_list::workspace_action(app, id, action);
         }
@@ -444,7 +448,7 @@ pub fn show_resign(ctx: &egui::Context, app: &mut RustyApp) {
     let (mut chosen, mut cancel) = (None, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("resign")).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.label(detail::semibold(title, 16.0));
+        detail::dialog_title(ui, title);
         ui.add_space(4.0);
         ui.add(
             egui::Label::new(format!(

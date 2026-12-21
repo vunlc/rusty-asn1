@@ -8,7 +8,7 @@ use super::transfer;
 use crate::app::RustyApp;
 use crate::icons;
 use crate::pki::detail::{
-    DetailAction, DetailCtx, icon, icon_button, primary_button, show_item, weak,
+    DetailAction, DetailCtx, FileAction, icon, icon_button, primary_button, show_item, weak,
 };
 use egui::{Align, Label, Layout, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -207,50 +207,53 @@ fn table(
     actions: &mut Vec<Action>,
 ) {
     super::tint_selection(ui);
-    TableBuilder::new(ui)
-        .striped(false)
-        .sense(Sense::click())
-        .column(Column::exact(180.0).clip(true))
-        .column(Column::remainder().at_least(120.0).clip(true))
-        .column(Column::exact(50.0))
-        .column(Column::exact(60.0))
-        .header(24.0, |mut header| {
-            for (title, key) in [
-                ("Name", Some(super::SortKey::Name)),
-                ("Subject", None),
-                ("Key", None),
-                ("Signed", None),
-            ] {
-                header.col(|ui| super::sort_header(ui, title, sort, key));
-            }
-        })
-        .body(|body| {
-            body.rows(ROW_HEIGHT, shown.len(), |mut row| {
-                let data = &shown[row.index()];
-                row.set_selected(selected == Some(data.id));
-                row.col(|ui| {
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(icon(icons::entity(ui.ctx(), "csr"), 18.0));
-                        ui.add(Label::new(&data.name).truncate());
-                    });
-                });
-                row.col(|ui| {
-                    ui.add(Label::new(&data.subject).truncate());
-                });
-                for yes in [data.has_key, data.signed] {
+    super::table_scroll(ui, "requests", |ui| {
+        TableBuilder::new(ui)
+            .striped(false)
+            .cell_layout(super::cell_layout())
+            .sense(Sense::click())
+            .column(Column::exact(180.0).clip(true))
+            .column(Column::remainder().at_least(120.0).clip(true))
+            .column(Column::exact(50.0))
+            .column(Column::exact(60.0))
+            .header(24.0, |mut header| {
+                for (title, key) in [
+                    ("Name", Some(super::SortKey::Name)),
+                    ("Subject", None),
+                    ("Key", None),
+                    ("Signed", None),
+                ] {
+                    header.col(|ui| super::sort_header(ui, title, sort, key));
+                }
+            })
+            .body(|body| {
+                body.rows(ROW_HEIGHT, shown.len(), |mut row| {
+                    let data = &shown[row.index()];
+                    row.set_selected(selected == Some(data.id));
                     row.col(|ui| {
-                        if yes {
-                            ui.label("yes");
-                        } else {
-                            ui.label(weak(ui, NONE));
-                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(icon(icons::entity(ui.ctx(), "csr"), 18.0));
+                            ui.add(Label::new(&data.name).truncate());
+                        });
                     });
-                }
-                if row.response().clicked() {
-                    actions.push(Action::Select(data.id));
-                }
+                    row.col(|ui| {
+                        ui.add(Label::new(&data.subject).truncate());
+                    });
+                    for yes in [data.has_key, data.signed] {
+                        row.col(|ui| {
+                            if yes {
+                                ui.label("yes");
+                            } else {
+                                ui.label(weak(ui, NONE));
+                            }
+                        });
+                    }
+                    if row.response().clicked() {
+                        actions.push(Action::Select(data.id));
+                    }
+                });
             });
-        });
+    });
 }
 
 fn detail(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
@@ -263,24 +266,18 @@ fn detail(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
     let Some(w) = ws.csr(&id) else {
         return;
     };
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        if ui.add(primary_button("sign", "Sign…")).clicked() {
-            actions.push(Action::Sign(id));
-        }
-        if ui.add(icon_button(ui, "export", "Export…")).clicked() {
-            actions.push(Action::Export(id));
-        }
-        if ui.add(super::delete_button("Delete…")).clicked() {
-            actions.push(Action::Delete(id));
-        }
-    });
-    ui.add_space(4.0);
     let item = item_of(w);
     let mut ctx = DetailCtx::new(app.now(), &app.oids);
     ctx.workspace = Some(ws);
     ctx.workspace_item = Some(id);
+    ctx.file_buttons = Some(true);
+    ui.add_space(8.0);
     for action in show_item(ui, &item, 0, &ctx) {
-        actions.push(Action::Detail(id, action));
+        actions.push(match action {
+            DetailAction::File(FileAction::Sign) => Action::Sign(id),
+            DetailAction::File(FileAction::Export) => Action::Export(id),
+            DetailAction::File(FileAction::Delete) => Action::Delete(id),
+            action => Action::Detail(id, action),
+        });
     }
 }

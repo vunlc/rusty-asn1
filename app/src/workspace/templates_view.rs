@@ -8,10 +8,9 @@ use super::forms::{
     ExtText, extensions_editor, field_label, key_usage_label, subject_rows, validity_editor,
 };
 use crate::app::RustyApp;
-use crate::fonts;
 use crate::icons;
 use crate::pki::detail::{card, icon, icon_button, primary_button, row, semibold, weak};
-use egui::{Align, Button, Label, Layout, RichText, TextEdit, Ui, vec2};
+use egui::{Align, Label, Layout, RichText, TextEdit, Ui, vec2};
 use pki_core::escape_text;
 use pki_core::spec::extensions::BasicConstraintsSpec;
 use pki_core::spec::template::{
@@ -20,6 +19,8 @@ use pki_core::spec::template::{
 use std::path::PathBuf;
 
 const DETAIL_WIDTH: f32 = 480.0;
+/// The height of a list row, as in the other workspace tables.
+const ROW_HEIGHT: f32 = 30.0;
 
 /// A template in the list: one of the built-ins, by name, or one of the workspace's, by its file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,24 +341,52 @@ fn list(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
         });
 }
 
-/// One row of the list: the template icon, the name and, for a built-in, a `built-in` pill.
+/// One row of the list: the template icon, the name and, for a built-in, a `built-in` pill. The whole row
+/// is clickable and the selected one has the light steel tint of the other workspace tables.
 fn entry(ui: &mut Ui, name: &str, built_in: bool, selected: bool, on_click: impl FnOnce()) {
-    ui.horizontal(|ui| {
-        ui.add(icon(icons::entity(ui.ctx(), "template"), 18.0));
-        if ui.selectable_label(selected, name).clicked() {
-            on_click();
-        }
-        if built_in {
-            let fill = ui.visuals().widgets.inactive.weak_bg_fill;
-            egui::Frame::new()
-                .fill(fill)
-                .corner_radius(10.0)
-                .inner_margin(egui::Margin::symmetric(8, 1))
-                .show(ui, |ui| {
-                    ui.label(weak(ui, "built-in"));
-                });
-        }
-    });
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
+    let steel = crate::theme::Palette::PATINA.steel;
+    if selected {
+        ui.painter()
+            .rect_filled(rect, 4.0, steel.gamma_multiply(0.18));
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let inner = rect.shrink2(vec2(4.0, 0.0));
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.add(icon(icons::entity(row.ctx(), "template"), 18.0));
+    // The name is painted, not a label: the row itself is the one widget named by it, a selectable
+    // button as before.
+    let room = (row.available_width() - if built_in { 80.0 } else { 0.0 }).max(20.0);
+    let galley = egui::WidgetText::from(name).into_galley(
+        &row,
+        Some(egui::TextWrapMode::Truncate),
+        room,
+        egui::TextStyle::Body,
+    );
+    let (text_rect, _) = row.allocate_exact_size(galley.size(), egui::Sense::hover());
+    let color = row.visuals().text_color();
+    row.painter().galley(text_rect.min, galley, color);
+    if built_in {
+        let fill = row.visuals().widgets.inactive.weak_bg_fill;
+        egui::Frame::new()
+            .fill(fill)
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(8, 1))
+            .show(&mut row, |ui| {
+                ui.add(Label::new(weak(ui, "built-in")).selectable(false));
+            });
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
+    if response.clicked() {
+        on_click();
+    }
 }
 
 fn detail(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
@@ -509,12 +538,7 @@ fn delete_modal(ctx: &egui::Context, app: &mut RustyApp) {
     let (mut delete, mut cancel) = (false, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("delete_template")).show(ctx, |ui| {
         ui.set_width(420.0);
-        let color = ui.visuals().strong_text_color();
-        ui.label(
-            RichText::new(format!("Delete {name}?"))
-                .font(egui::FontId::new(16.0, fonts::semibold()))
-                .color(color),
-        );
+        crate::pki::detail::dialog_title(ui, format!("Delete {name}?"));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -523,12 +547,12 @@ fn delete_modal(ctx: &egui::Context, app: &mut RustyApp) {
             ui.label(" will be deleted. This can't be undone.");
         });
         ui.add_space(12.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let crimson = crate::theme::Palette::PATINA.crimson;
-            let button = Button::new(RichText::new("Delete").color(crimson))
-                .stroke(egui::Stroke::new(1.0, crimson))
-                .min_size(vec2(80.0, 0.0));
-            if ui.add(button).clicked() {
+        // The confirm button first, then Cancel, as in every dialog.
+        ui.horizontal(|ui| {
+            if ui
+                .add(crate::pki::detail::danger_button("Delete"))
+                .clicked()
+            {
                 delete = true;
             }
             if ui.button("Cancel").clicked() {
@@ -562,16 +586,11 @@ fn pending_modal(ctx: &egui::Context, app: &mut RustyApp) {
     let (mut save, mut discard, mut cancel) = (false, false, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("template_unsaved")).show(ctx, |ui| {
         ui.set_width(420.0);
-        let color = ui.visuals().strong_text_color();
-        ui.label(
-            RichText::new(format!("Save changes to {name}?"))
-                .font(egui::FontId::new(16.0, fonts::semibold()))
-                .color(color),
-        );
+        crate::pki::detail::dialog_title(ui, format!("Save changes to {name}?"));
         ui.add_space(4.0);
         ui.label("Your changes will be lost if you don't save them.");
         ui.add_space(12.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.horizontal(|ui| {
             if ui.add(primary_button("save", "Save")).clicked() {
                 save = true;
             }

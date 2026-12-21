@@ -45,6 +45,16 @@ fn format_name(format: InputFormat) -> &'static str {
     }
 }
 
+/// The status bar text on the tool screens: the format and size of the document the tools work on.
+pub fn document_text(tab: &DocTab) -> Option<String> {
+    let doc = tab.doc.as_ref()?;
+    Some(format!(
+        "{} · {} bytes",
+        format_name(tab.format),
+        doc.bytes().len()
+    ))
+}
+
 /// The status bar text for the tab's selection.
 pub fn status_text(tab: &DocTab) -> String {
     let format = format_name(tab.format);
@@ -112,6 +122,75 @@ fn row_strings(chunk: &[u8]) -> (String, String) {
 }
 
 /// Draw the hex view. Returns true when a click changed the selection.
+/// The legend (which tint is the tag, the length and the value) and, when the rows fit the pane without
+/// scrolling sideways, the column headings: Offset, the byte numbers 0 to F, and ASCII.
+#[allow(clippy::too_many_arguments)]
+fn header(
+    ui: &mut Ui,
+    font: &FontId,
+    cw: f32,
+    row_h: f32,
+    hex_x: f32,
+    ascii_x: f32,
+    width: f32,
+    tints: &[Color32; 3],
+) {
+    let weak = ui.visuals().weak_text_color();
+    // The first line: the pane's title, and the legend at the right edge.
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h + 6.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let ty = rect.center().y;
+    let strong = ui.visuals().strong_text_color();
+    painter.text(
+        pos2(rect.min.x + PAD, ty),
+        Align2::LEFT_CENTER,
+        "Hex",
+        FontId::new(13.0, crate::fonts::semibold()),
+        strong,
+    );
+    let body = FontId::proportional(12.5);
+    let mut x = rect.right() - PAD;
+    for (label, tint) in [("Value", tints[2]), ("Length", tints[1]), ("Tag", tints[0])] {
+        let galley = painter.layout_no_wrap(label.to_owned(), body.clone(), weak);
+        x -= galley.size().x;
+        painter.galley(pos2(x, ty - galley.size().y / 2.0), galley, weak);
+        x -= 16.0;
+        let swatch = egui::Rect::from_min_size(pos2(x, ty - 5.0), vec2(10.0, 10.0));
+        painter.rect_filled(swatch, 2.0, tint.gamma_multiply(2.0));
+        x -= 12.0;
+    }
+    // The second line, when the rows fit without scrolling sideways (else the headings would not stay
+    // over their columns): Offset, the byte numbers 0 to F, and ASCII.
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+    if rect.width() >= width {
+        let painter = ui.painter_at(rect);
+        let (x0, ty) = (rect.min.x, rect.center().y);
+        painter.text(
+            pos2(x0 + PAD, ty),
+            Align2::LEFT_CENTER,
+            "Offset",
+            font.clone(),
+            weak,
+        );
+        for i in 0..BYTES_PER_ROW {
+            painter.text(
+                pos2(x0 + hex_x + hex_char(i) as f32 * cw + cw / 2.0, ty),
+                Align2::LEFT_CENTER,
+                format!("{i:X}"),
+                font.clone(),
+                weak,
+            );
+        }
+        painter.text(
+            pos2(x0 + ascii_x, ty),
+            Align2::LEFT_CENTER,
+            "ASCII",
+            font.clone(),
+            weak,
+        );
+    }
+}
+
 pub fn show_hex(ui: &mut Ui, tab: &mut DocTab) -> bool {
     let Some(doc) = &tab.doc else { return false };
     let total = doc.bytes().len();
@@ -129,6 +208,8 @@ pub fn show_hex(ui: &mut Ui, tab: &mut DocTab) -> bool {
     let weak = ui.visuals().weak_text_color();
     let divider = ui.visuals().widgets.noninteractive.bg_stroke;
     let selected = tab.selected_id();
+
+    header(ui, &font, cw, row_h, hex_x, ascii_x, width, &tints);
 
     let mut area = egui::ScrollArea::both()
         .id_salt("hex")

@@ -20,7 +20,8 @@ use pki_core::sig::SigOutcome;
 use pki_core::source::{Item, PkiObject};
 use pki_core::workspace::ItemId;
 
-const LABEL_WIDTH: f32 = 92.0;
+/// Wide enough for the longest label of a detail card ("Basic constraints", "Key purposes").
+const LABEL_WIDTH: f32 = 120.0;
 const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S UTC";
 
 /// What a click in a detail view asks the app to do.
@@ -41,6 +42,16 @@ pub enum DetailAction {
         id: ItemId,
         action: WorkspaceAction,
     },
+    /// One of the buttons of a workspace request or CRL (`DetailCtx::file_buttons`).
+    File(FileAction),
+}
+
+/// The buttons of a workspace request or CRL, shown with the detail's other actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAction {
+    Sign,
+    Export,
+    Delete,
 }
 
 /// What the detail of a workspace certificate asks for besides M2's actions.
@@ -94,6 +105,9 @@ pub struct DetailCtx<'a> {
     pub can_resign: bool,
     /// The workspace extras of the certificate shown (Task 13).
     pub workspace_cert: Option<&'a WorkspaceCert>,
+    /// The detail is of a workspace request or CRL: it offers Export… and Delete…, and Sign… when
+    /// this is true.
+    pub file_buttons: Option<bool>,
 }
 
 impl<'a> DetailCtx<'a> {
@@ -106,6 +120,7 @@ impl<'a> DetailCtx<'a> {
             workspace_item: None,
             can_resign: false,
             workspace_cert: None,
+            file_buttons: None,
         }
     }
 }
@@ -169,15 +184,18 @@ pub fn validity_fraction(cert: &Certificate, now: DateTime<Utc>) -> f32 {
 pub fn status_color(icon: &str) -> Color32 {
     let p = Palette::PATINA;
     match icon {
-        "valid" => p.verdigris,
-        "expired" | "not-yet-valid" | "warning" => p.brass,
+        "valid" | "trusted" => p.verdigris,
+        "expired" | "not-yet-valid" | "warning" | "untrusted" => p.brass,
         "invalid" | "revoked" => p.crimson,
         _ => p.slate,
     }
 }
 
+/// Heading text: semibold, in the strong text colour unless a colour is set on it.
 pub(crate) fn semibold(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text.into()).font(FontId::new(size, fonts::semibold()))
+    RichText::new(text.into())
+        .font(FontId::new(size, fonts::semibold()))
+        .strong()
 }
 
 pub(crate) fn mono(text: impl Into<String>) -> RichText {
@@ -200,6 +218,31 @@ pub fn primary_button<'a>(icon_name: &str, label: &'a str) -> Button<'a> {
         RichText::new(label).color(white),
     ))
     .fill(Palette::PATINA.rust)
+}
+
+/// A destructive confirm button: white on crimson. The Delete, Revoke and Remove buttons of the
+/// confirmation dialogs all use it.
+pub fn danger_button<'a>(label: &'a str) -> Button<'a> {
+    Button::new(RichText::new(label).color(Color32::WHITE)).fill(Palette::PATINA.crimson)
+}
+
+/// The title of a dialog: semibold 16 pt in the strong text colour, the same in every dialog.
+pub fn dialog_title(ui: &mut Ui, text: impl Into<String>) {
+    let color = ui.visuals().strong_text_color();
+    ui.add(Label::new(semibold(text, 16.0).color(color)).wrap());
+}
+
+/// A row of buttons laid out from the right edge, wrapping to a new line when the pane is too narrow
+/// (the first button added is the rightmost).
+pub(crate) fn button_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    // One row high to begin with (a scroll area offers unbounded height, which a centred layout would
+    // fill); the row grows when the buttons wrap.
+    let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(
+        size,
+        Layout::right_to_left(Align::Center).with_main_wrap(true),
+        add,
+    );
 }
 
 /// A plain button with a UI icon.
@@ -226,7 +269,8 @@ fn header(
                 }
                 if let Some(extra) = extra {
                     ui.add_space(12.0);
-                    ui.label(weak(ui, &extra));
+                    // Cut, not clipped and not widening the pane, when the pane is narrow.
+                    ui.add(Label::new(weak(ui, &extra)).truncate());
                 }
             });
         });
@@ -399,7 +443,7 @@ fn extension_rows(ui: &mut Ui, extensions: &[Extension], key: (usize, &str), oid
                             .corner_radius(9.0)
                             .inner_margin(vec2(8.0, 1.0))
                             .show(ui, |ui| {
-                                ui.label(RichText::new("critical").color(p.crimson).small());
+                                ui.label(RichText::new("critical").color(p.crimson).size(12.0));
                             });
                     }
                 },
@@ -452,8 +496,7 @@ fn action_buttons(
     resign: bool,
 ) -> Vec<DetailAction> {
     let mut actions = Vec::new();
-    let size = vec2(ui.available_width(), 30.0);
-    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+    button_row(ui, |ui| {
         if resign
             && ui
                 .add(icon_button(ui, "sign", "Re-sign with workspace key…"))
@@ -526,10 +569,13 @@ fn show_certificate(
         text_row(ui, "Subject", &cert.subject.display());
         text_row(ui, "Issuer", &cert.issuer.display());
         row(ui, "Key", |ui| {
-            ui.label(cert.spki.describe());
-            ui.add_space(24.0);
-            ui.label(weak(ui, "Signature"));
-            ui.label(signature_algorithm_name(&cert.signature_alg));
+            // The signature goes under the key when the pane is narrow.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(cert.spki.describe());
+                ui.add_space(24.0);
+                ui.label(weak(ui, "Signature"));
+                ui.label(signature_algorithm_name(&cert.signature_alg));
+            });
         });
         mono_row(ui, "Serial", &cert.serial_hex());
         validity_bar(ui, cert, now);
@@ -608,19 +654,31 @@ fn saved_field(ui: &mut Ui, salt: (&str, ItemId), label: &str, current: &str) ->
 }
 
 /// Export, Renew, Revoke or Unrevoke, and Delete, under M2's buttons.
+/// Sign…, Export… and Delete… of a workspace request or CRL, in a row under the other actions like the
+/// buttons of a workspace certificate.
+fn file_buttons(ui: &mut Ui, sign: bool, actions: &mut Vec<DetailAction>) {
+    let mut chosen = None;
+    button_row(ui, |ui| {
+        if ui.add(crate::workspace::delete_button("Delete…")).clicked() {
+            chosen = Some(FileAction::Delete);
+        }
+        if ui.add(icon_button(ui, "export", "Export…")).clicked() {
+            chosen = Some(FileAction::Export);
+        }
+        if sign && ui.add(primary_button("sign", "Sign…")).clicked() {
+            chosen = Some(FileAction::Sign);
+        }
+    });
+    if let Some(action) = chosen {
+        actions.push(DetailAction::File(action));
+    }
+}
+
 fn workspace_buttons(ui: &mut Ui, w: &WorkspaceCert, actions: &mut Vec<DetailAction>) {
     let id = w.id;
     let mut chosen = None;
-    let size = vec2(ui.available_width(), 30.0);
-    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-        let crimson = Palette::PATINA.crimson;
-        let delete = Button::image_and_text(
-            icon(icons::ui_colored("delete", crimson), 16.0),
-            RichText::new("Delete…").color(crimson),
-        )
-        .fill(Color32::TRANSPARENT)
-        .stroke(egui::Stroke::new(1.0, crimson));
-        if ui.add(delete).clicked() {
+    button_row(ui, |ui| {
+        if ui.add(crate::workspace::delete_button("Delete…")).clicked() {
             chosen = Some(WorkspaceAction::Delete);
         }
         let (label, action) = if w.revoked.is_some() {
@@ -632,7 +690,8 @@ fn workspace_buttons(ui: &mut Ui, w: &WorkspaceCert, actions: &mut Vec<DetailAct
         if revoke.clicked() {
             chosen = Some(action);
         }
-        revoke.on_disabled_hover_text("The CA that issued this certificate isn't in this workspace.");
+        revoke
+            .on_disabled_hover_text("The CA that issued this certificate isn't in this workspace.");
         let renew = ui.add_enabled(w.can_renew, icon_button(ui, "renew", "Renew…"));
         if renew.clicked() {
             chosen = Some(WorkspaceAction::Renew);
@@ -665,7 +724,10 @@ fn show_csr(
     };
     header(ui, "csr", title, Some(status), None);
     ui.add_space(8.0);
-    let actions = action_buttons(ui, offset, None, ctx.can_resign);
+    let mut actions = action_buttons(ui, offset, None, ctx.can_resign);
+    if let Some(sign) = ctx.file_buttons {
+        file_buttons(ui, sign, &mut actions);
+    }
     ui.add_space(8.0);
     card(ui, |ui| {
         text_row(ui, "Subject", &csr.subject.display());
@@ -757,7 +819,10 @@ fn show_crl(
     let status = crl_status_line(crl, now);
     header(ui, "crl", &format!("CRL from {issuer}"), Some(status), None);
     ui.add_space(8.0);
-    let actions = action_buttons(ui, offset, None, ctx.can_resign);
+    let mut actions = action_buttons(ui, offset, None, ctx.can_resign);
+    if let Some(sign) = ctx.file_buttons {
+        file_buttons(ui, sign, &mut actions);
+    }
     ui.add_space(8.0);
     card(ui, |ui| {
         text_row(ui, "Issuer", &crl.issuer.display());
@@ -794,16 +859,19 @@ fn show_crl(
         ui.add_space(8.0);
         ui.push_id(("crl-table", index), |ui| {
             use egui_extras::{Column, TableBuilder};
+            // The serial takes what the other two columns leave, cut short with "…" (in full on hover),
+            // so the table never grows wider than the detail pane.
             TableBuilder::new(ui)
                 .striped(true)
+                .cell_layout(Layout::left_to_right(Align::Center))
                 .max_scroll_height(320.0)
-                .column(Column::auto().at_least(260.0))
-                .column(Column::auto().at_least(170.0))
-                .column(Column::remainder())
+                .column(Column::remainder().at_least(120.0).clip(true))
+                .column(Column::exact(176.0).clip(true))
+                .column(Column::exact(120.0).clip(true))
                 .header(22.0, |mut header| {
                     for title in ["Serial", "Revoked on", "Reason"] {
                         header.col(|ui| {
-                            ui.label(semibold(title, 13.0));
+                            ui.label(RichText::new(title).weak());
                         });
                     }
                 })
@@ -811,13 +879,15 @@ fn show_crl(
                     body.rows(20.0, crl.entries.len(), |mut row| {
                         let entry = &crl.entries[row.index()];
                         row.col(|ui| {
-                            ui.label(mono(colon_hex(&entry.serial)));
+                            let serial = colon_hex(&entry.serial);
+                            ui.add(Label::new(mono(serial.clone())).truncate())
+                                .on_hover_text(serial);
                         });
                         row.col(|ui| {
                             ui.label(entry.revocation_date.format(TIME_FORMAT).to_string());
                         });
                         row.col(|ui| {
-                            ui.label(entry.reason().map_or("", |r| r.label()));
+                            ui.add(Label::new(entry.reason().map_or("", |r| r.label())).truncate());
                         });
                     });
                 });

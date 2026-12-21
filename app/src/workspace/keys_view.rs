@@ -314,14 +314,14 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
         } else {
             DETAIL_WIDTH
         };
-        egui::Panel::right("keys_detail")
-            .exact_size(width)
-            .resizable(false)
-            .show(ui, |ui| {
-                if !panel_open {
-                    detail(ui, app, &mut actions);
-                }
-            });
+        if panel_open {
+            super::reserve_side_panel(ui, app, "new_key", width);
+        } else {
+            egui::Panel::right("keys_detail")
+                .exact_size(width)
+                .resizable(false)
+                .show(ui, |ui| detail(ui, app, &mut actions));
+        }
     }
     egui::CentralPanel::default().show(ui, |ui| list(ui, app, &mut actions));
     if panel_open {
@@ -443,7 +443,7 @@ fn list(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
 fn empty_list(ui: &mut Ui, actions: &mut Vec<Action>) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.5 - 100.0).max(0.0));
-        ui.label(semibold("No keys yet", 20.0));
+        super::empty_title(ui, "No keys yet");
         ui.add_space(4.0);
         ui.label("Generate a key, or import one from a PEM, DER or PKCS#12 file.");
         ui.add_space(12.0);
@@ -475,50 +475,53 @@ fn table(
     actions: &mut Vec<Action>,
 ) {
     super::tint_selection(ui);
-    TableBuilder::new(ui)
-        .striped(false)
-        .sense(Sense::click())
-        .column(Column::remainder().at_least(160.0).clip(true))
-        .column(Column::exact(70.0))
-        .column(Column::exact(70.0))
-        .column(Column::exact(190.0))
-        .column(Column::exact(90.0))
-        .header(24.0, |mut header| {
-            for (title, key) in [
-                ("Name", Some(super::SortKey::Name)),
-                ("Type", None),
-                ("Size", None),
-                ("Used by", None),
-                ("Created", Some(super::SortKey::Date)),
-            ] {
-                header.col(|ui| super::sort_header(ui, title, sort, key));
-            }
-        })
-        .body(|body| {
-            body.rows(ROW_HEIGHT, shown.len(), |mut row| {
-                let data = &shown[row.index()];
-                row.set_selected(selected == Some(data.id));
-                row.col(|ui| {
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(icon(icons::entity(ui.ctx(), "key-private"), 18.0));
-                        ui.add(Label::new(&data.name).truncate());
-                    });
-                });
-                row.col(|ui| {
-                    ui.label(&data.kind);
-                });
-                row.col(|ui| {
-                    ui.label(mono(&data.size));
-                });
-                row.col(|ui| used_cell(ui, data));
-                row.col(|ui| {
-                    ui.label(mono(&data.created));
-                });
-                if row.response().clicked() {
-                    actions.push(Action::Select(data.id));
+    super::table_scroll(ui, "keys", |ui| {
+        TableBuilder::new(ui)
+            .striped(false)
+            .cell_layout(super::cell_layout())
+            .sense(Sense::click())
+            .column(Column::remainder().at_least(160.0).clip(true))
+            .column(Column::exact(70.0))
+            .column(Column::exact(70.0))
+            .column(Column::exact(190.0))
+            .column(Column::exact(90.0))
+            .header(24.0, |mut header| {
+                for (title, key) in [
+                    ("Name", Some(super::SortKey::Name)),
+                    ("Type", None),
+                    ("Size", None),
+                    ("Used by", None),
+                    ("Created", Some(super::SortKey::Date)),
+                ] {
+                    header.col(|ui| super::sort_header(ui, title, sort, key));
                 }
+            })
+            .body(|body| {
+                body.rows(ROW_HEIGHT, shown.len(), |mut row| {
+                    let data = &shown[row.index()];
+                    row.set_selected(selected == Some(data.id));
+                    row.col(|ui| {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(icon(icons::entity(ui.ctx(), "key-private"), 18.0));
+                            ui.add(Label::new(&data.name).truncate());
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.label(&data.kind);
+                    });
+                    row.col(|ui| {
+                        ui.label(mono(&data.size));
+                    });
+                    row.col(|ui| used_cell(ui, data));
+                    row.col(|ui| {
+                        ui.label(mono(&data.created));
+                    });
+                    if row.response().clicked() {
+                        actions.push(Action::Select(data.id));
+                    }
+                });
             });
-        });
+    });
 }
 
 fn used_cell(ui: &mut Ui, data: &RowData) {
@@ -788,10 +791,10 @@ fn new_key_panel(ctx: &egui::Context, app: &mut RustyApp, actions: &mut Vec<Acti
     };
     let running = app.ws.keys.generating.is_some();
     super::side_panel(ctx, app, "new_key", PANEL_WIDTH, |ui| {
-        ui.add_space(4.0);
-        ui.label(semibold("New key", 18.0));
-        ui.add_space(12.0);
-        ui.label("Name");
+        if super::panel_header(ui, "New key") {
+            actions.push(Action::CancelNewKey);
+        }
+        let label = super::forms::field_label(ui, "Name");
         let field = ui
             .add_enabled(
                 !running,
@@ -799,12 +802,12 @@ fn new_key_panel(ctx: &egui::Context, app: &mut RustyApp, actions: &mut Vec<Acti
                     .hint_text("api.example.com")
                     .desired_width(f32::INFINITY),
             )
-            .accessible_name("Name");
+            .labelled_by(label.id);
         if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             actions.push(Action::Generate);
         }
         ui.add_space(8.0);
-        ui.label("Type");
+        let label = super::forms::field_label(ui, "Type");
         ui.add_enabled_ui(!running, |ui| {
             egui::ComboBox::from_id_salt("new_key_type")
                 .selected_text(form.algorithm.label())
@@ -815,20 +818,21 @@ fn new_key_panel(ctx: &egui::Context, app: &mut RustyApp, actions: &mut Vec<Acti
                     }
                 })
                 .response
-                .accessible_name("Type");
+                .labelled_by(label.id);
         });
         if form.algorithm == KeyAlgorithm::Rsa(4096) {
             ui.add_space(4.0);
             ui.add(Label::new(weak(ui, "RSA 4096 can take several seconds to generate.")).wrap());
         }
         ui.add_space(16.0);
+        // The primary action first, then Cancel, as in the other side panels and the dialogs.
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                actions.push(Action::CancelNewKey);
-            }
             let generate = primary_button("generate-key", "Generate");
             if ui.add_enabled(!running, generate).clicked() {
                 actions.push(Action::Generate);
+            }
+            if ui.button("Cancel").clicked() {
+                actions.push(Action::CancelNewKey);
             }
         });
         if running {
@@ -862,7 +866,7 @@ fn unlock_modal(ctx: &egui::Context, app: &mut RustyApp) {
     let (mut submit, mut cancel) = (false, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("unlock_key")).show(ctx, |ui| {
         ui.set_width(380.0);
-        ui.label(semibold(format!("Unlock {shown}"), 16.0));
+        crate::pki::detail::dialog_title(ui, format!("Unlock {shown}"));
         ui.add_space(4.0);
         ui.label(
             "Enter the password of this key. It stays unlocked until you close the workspace.",
@@ -893,7 +897,10 @@ fn unlock_modal(ctx: &egui::Context, app: &mut RustyApp) {
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(!running, Button::new("Unlock")).clicked() {
+            if ui
+                .add_enabled(!running, primary_button("unlock", "Unlock"))
+                .clicked()
+            {
                 submit = true;
             }
             if ui.button("Cancel").clicked() {

@@ -71,65 +71,79 @@ pub fn show(ui: &mut Ui) {
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(24.0);
-                ui.add(
-                    Image::new(egui::include_image!(
-                        "../../assets/brand/generated/app-icon-512.png"
-                    ))
-                    .fit_to_exact_size(vec2(96.0, 96.0)),
-                );
-                ui.add_space(8.0);
-                heading(ui, "Rusty ASN.1");
-                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                ui.label("An ASN.1 workbench written in Rust.");
-                ui.add_space(16.0);
-            });
-            ui.separator();
-            ui.add_space(8.0);
-            for (index, block) in parse(NOTICE).into_iter().enumerate() {
-                match block {
-                    Block::Heading(text) => {
-                        ui.label(RichText::new(text).strong().size(16.0));
-                    }
-                    Block::Paragraph(text) => {
-                        ui.label(text);
-                    }
-                    Block::Table(rows) => {
-                        // Room for the cells: the width minus the two gaps between three columns and the scrollbar.
-                        let width = (ui.available_width() - 2.0 * 16.0 - 16.0).max(300.0);
-                        let (first, second) = (width * 0.2, width * 0.27);
-                        let last = width - first - second;
-                        // One id per table: two grids with the same id clash.
-                        Grid::new(("notice_table", index))
-                            .striped(true)
-                            .spacing(vec2(16.0, 6.0))
-                            .show(ui, |ui| {
-                                for (r, row) in rows.iter().enumerate() {
-                                    for (c, cell) in row.iter().enumerate() {
-                                        let text = if r == 0 {
-                                            RichText::new(cell).strong()
-                                        } else {
-                                            RichText::new(cell)
-                                        };
-                                        let max = match c {
-                                            0 => first,
-                                            1 => second,
-                                            _ => last,
-                                        };
-                                        ui.scope(|ui| {
-                                            ui.set_max_width(max);
-                                            ui.add(egui::Label::new(text).wrap());
-                                        });
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    }
-                }
-                ui.add_space(8.0);
-            }
+            // The same left margin as the other screens.
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(8, 0))
+                .show(ui, contents);
         });
+}
+
+fn contents(ui: &mut Ui) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(24.0);
+        ui.add(
+            Image::new(egui::include_image!(
+                "../../assets/brand/generated/app-icon-512.png"
+            ))
+            .fit_to_exact_size(vec2(96.0, 96.0)),
+        );
+        ui.add_space(8.0);
+        heading(ui, "Rusty ASN.1");
+        ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+        ui.label("An ASN.1 workbench written in Rust.");
+        ui.add_space(16.0);
+    });
+    ui.separator();
+    ui.add_space(8.0);
+    for (index, block) in parse(NOTICE).into_iter().enumerate() {
+        match block {
+            Block::Heading(text) => {
+                let color = ui.visuals().strong_text_color();
+                ui.label(
+                    RichText::new(text)
+                        .font(egui::FontId::new(16.0, crate::fonts::semibold()))
+                        .color(color),
+                );
+            }
+            Block::Paragraph(text) => {
+                ui.label(text);
+            }
+            Block::Table(rows) => {
+                // Room for the cells: the width minus the two gaps between three columns and the scrollbar.
+                let width = (ui.available_width() - 2.0 * 16.0 - 16.0).max(300.0);
+                let (first, second) = (width * 0.2, width * 0.27);
+                let last = width - first - second;
+                // One id per table: two grids with the same id clash.
+                Grid::new(("notice_table", index))
+                    .striped(true)
+                    .spacing(vec2(16.0, 6.0))
+                    .show(ui, |ui| {
+                        for (r, row) in rows.iter().enumerate() {
+                            for (c, cell) in row.iter().enumerate() {
+                                let text = if r == 0 {
+                                    RichText::new(cell)
+                                        .font(egui::FontId::new(13.0, crate::fonts::semibold()))
+                                        .color(ui.visuals().weak_text_color())
+                                } else {
+                                    RichText::new(cell)
+                                };
+                                let max = match c {
+                                    0 => first,
+                                    1 => second,
+                                    _ => last,
+                                };
+                                ui.scope(|ui| {
+                                    ui.set_max_width(max);
+                                    ui.add(egui::Label::new(text).wrap());
+                                });
+                            }
+                            ui.end_row();
+                        }
+                    });
+            }
+        }
+        ui.add_space(8.0);
+    }
 }
 
 #[cfg(test)]

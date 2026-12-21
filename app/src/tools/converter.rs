@@ -251,10 +251,10 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut ConverterState) {
                 let edit = TextEdit::multiline(&mut shown)
                     .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY)
-                    .desired_rows(rows);
-                egui::Frame::canvas(ui.style()).show(ui, |ui| {
-                    ui.add(edit).accessible_name("Converter output");
-                });
+                    .desired_rows(rows)
+                    // A read-only box takes no fill from the theme: give it the input's.
+                    .background_color(ui.visuals().text_edit_bg_color());
+                ui.add(edit).accessible_name("Converter output");
             });
     });
     if changed || st.dirty {

@@ -125,10 +125,11 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut CompareState) {
     }
     let Some(cache) = &st.cache else { return };
     ui.horizontal(|ui| {
+        let color = ui.visuals().strong_text_color();
         ui.label(
             RichText::new(summary(cache.differences))
-                .strong()
-                .size(16.0),
+                .font(egui::FontId::new(16.0, crate::fonts::semibold()))
+                .color(color),
         );
         ui.add_space(12.0);
         for (kind, text) in [
@@ -208,8 +209,22 @@ fn paint_node(
     let painter = ui.painter_at(rect);
     let mut x = rect.left() + 6.0 + f32::from(depth.min(30)) * INDENT;
     let y = rect.center().y;
+    // The node's type chip, as in the tree view.
+    let chip = egui::Rect::from_center_size(egui::pos2(x + 8.0, y), vec2(16.0, 16.0));
+    egui::Image::new(crate::icons::node(node.family()))
+        .fit_to_exact_size(vec2(16.0, 16.0))
+        .paint_at(ui, chip);
+    x += 16.0 + 6.0;
+    // Each part is cut short with "…" where the half ends, rather than running under its edge.
     let mut put = |text: String, style: TextStyle, color: Color32| {
-        let galley = painter.layout_no_wrap(text, style.resolve(ui.style()), color);
+        let room = rect.right() - 6.0 - x;
+        if room <= 8.0 {
+            return;
+        }
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(text, style.resolve(ui.style()), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        let galley = painter.layout_job(job);
         painter.galley(
             egui::pos2(x, y - galley.size().y / 2.0),
             galley.clone(),

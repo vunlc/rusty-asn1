@@ -194,8 +194,7 @@ fn milestone_smoke() {
 
     // 8. Toggle the theme.
     let dark = h.ctx.global_style().visuals.dark_mode;
-    h.get_by_label(if dark { "Light mode" } else { "Dark mode" })
-        .click();
+    h.get_by_label(if dark { "Light" } else { "Dark" }).click();
     h.run();
     assert_ne!(h.ctx.global_style().visuals.dark_mode, dark);
 

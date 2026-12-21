@@ -565,8 +565,9 @@ pub fn validity_editor(ui: &mut Ui, v: &mut ValiditySpec, start_text: Option<&mu
             let from = ui.label("from");
             changed |= ui
                 .add(
+                    // Wide enough for a date and a time ("2026-06-01 00:00", as Renew fills it in).
                     TextEdit::singleline(start)
-                        .desired_width(120.0)
+                        .desired_width(140.0)
                         .font(egui::TextStyle::Monospace)
                         .hint_text("YYYY-MM-DD"),
                 )

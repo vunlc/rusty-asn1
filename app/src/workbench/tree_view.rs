@@ -240,6 +240,22 @@ pub fn show_tree(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> TreeOutput {
     toolbar(ui, tab, ctx, &mut out);
     ui.add_space(2.0);
     ui.separator();
+    let broken = tab.doc.as_ref().map_or(0, |doc| {
+        let tree = doc.tree();
+        (0..tree.count())
+            .filter(|&id| tree.node(id).error.is_some())
+            .count()
+    });
+    if broken > 0 {
+        let text = if broken == 1 {
+            "1 element could not be decoded. Everything else is shown as parsed.".to_string()
+        } else {
+            format!("{broken} elements could not be decoded. Everything else is shown as parsed.")
+        };
+        ui.add_space(4.0);
+        crate::shell::warning_banner(ui, &text);
+        ui.add_space(4.0);
+    }
     if !ctx.modal_open {
         handle_keys(ui, tab, &mut out);
     }
@@ -283,11 +299,28 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
         }
         ui.add_space(4.0);
         ui.add(icon(icons::ui(&egui_ctx, "search"), 16.0));
+        // The field takes the room the rest of the bar leaves: the match count, the type pill and
+        // the three view buttons at the right.
+        let pill = tab.labels.as_ref().map_or(0.0, |labels| {
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(labels.type_name.clone(), body, egui::Color32::WHITE);
+            galley.size().x + 16.0 + ui.spacing().item_spacing.x
+        });
+        let count = if tab.search.is_empty() { 0.0 } else { 80.0 };
+        let width = (ui.available_width() - 100.0 - pill - count).clamp(90.0, 360.0);
+        // The long hint only where it fits uncut.
+        let hint = if width >= 200.0 {
+            "Search tags, values, OIDs"
+        } else {
+            "Search"
+        };
         let field = ui
             .add(
                 TextEdit::singleline(&mut tab.search)
-                    .hint_text("Search")
-                    .desired_width((ui.available_width() - 230.0).clamp(90.0, 220.0)),
+                    .hint_text(hint)
+                    .desired_width(width),
             )
             .accessible_name("Search");
         if std::mem::take(&mut tab.focus_search) {
@@ -330,13 +363,15 @@ fn toolbar(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx, out: &mut TreeOutput) {
             view_menu(ui, ctx, out);
             let collapse = Button::image(
                 icon(icons::ui(&egui_ctx, "collapse-all"), 16.0).alt_text("Collapse all"),
-            );
+            )
+            .frame(false);
             if ui.add(collapse).on_hover_text("Collapse all").clicked() {
                 tab.collapse_all();
             }
             let expand = Button::image(
                 icon(icons::ui(&egui_ctx, "expand-all"), 16.0).alt_text("Expand all"),
-            );
+            )
+            .frame(false);
             let response = ui.add_enabled(!big, expand);
             if response
                 .on_hover_text("Expand all")
@@ -364,22 +399,23 @@ fn view_menu(ui: &mut Ui, ctx: &ViewCtx, out: &mut TreeOutput) {
     let image = icon(icons::ui(ui.ctx(), "filter"), 16.0).alt_text("View options");
     let config = egui::containers::menu::MenuConfig::new()
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    let (response, _) = egui::containers::menu::MenuButton::from_button(Button::image(image))
-        .config(config)
-        .ui(ui, |ui| {
-            let mut v = *ctx.toggles;
-            ui.checkbox(&mut v.show_offset, "Show offset");
-            ui.checkbox(&mut v.show_length, "Show length");
-            ui.checkbox(&mut v.show_tag_number, "Show tag number");
-            ui.checkbox(&mut v.show_path, "Show path");
-            ui.separator();
-            ui.checkbox(&mut v.integer_as_hex, "Show integers as hex");
-            ui.checkbox(&mut v.iso_dates, "Show dates as ISO 8601");
-            ui.checkbox(&mut v.raw_hex, "Show values as raw hex");
-            if v != *ctx.toggles {
-                out.toggles = Some(v);
-            }
-        });
+    let (response, _) =
+        egui::containers::menu::MenuButton::from_button(Button::image(image).frame(false))
+            .config(config)
+            .ui(ui, |ui| {
+                let mut v = *ctx.toggles;
+                ui.checkbox(&mut v.show_offset, "Show offset");
+                ui.checkbox(&mut v.show_length, "Show length");
+                ui.checkbox(&mut v.show_tag_number, "Show tag number");
+                ui.checkbox(&mut v.show_path, "Show path");
+                ui.separator();
+                ui.checkbox(&mut v.integer_as_hex, "Show integers as hex");
+                ui.checkbox(&mut v.iso_dates, "Show dates as ISO 8601");
+                ui.checkbox(&mut v.raw_hex, "Show values as raw hex");
+                if v != *ctx.toggles {
+                    out.toggles = Some(v);
+                }
+            });
     response.on_hover_text("View options");
 }
 

@@ -206,6 +206,16 @@ fn dump_shows_text_and_empty_state() {
 }
 
 #[test]
+fn tool_status_bar_shows_the_active_document() {
+    let mut h = harness();
+    tool(&mut h, ToolKind::Dump);
+    assert!(h.query_by_label("DER · 5 bytes").is_none());
+    open(&mut h, "small.der", &SMALL);
+    tool(&mut h, ToolKind::Dump);
+    h.get_by_label("DER · 5 bytes");
+}
+
+#[test]
 fn modules_apply_failure_toasts() {
     let mut h = harness();
     open(&mut h, "t", &SMALL);
@@ -263,6 +273,29 @@ fn modules_columns_are_clickable() {
     );
     h.get_by_label("certificationRequestInfo");
     h.snapshot("schema_modules");
+}
+
+#[test]
+fn modules_without_types_say_so() {
+    // NIST-SHA2 only declares object identifier values, so its Types column explains that.
+    let mut h = harness();
+    tool(&mut h, ToolKind::Modules);
+    h.get_by_label("NIST-SHA2").click();
+    h.run();
+    h.get_by_label("This module defines no types.");
+}
+
+#[test]
+fn module_names_stay_on_one_line() {
+    // The longest bundled module name used to wrap mid-word; every entry is one line high.
+    let mut h = harness();
+    tool(&mut h, ToolKind::Modules);
+    let short = h.get_by_label("PKCS-10").rect().height();
+    let long = h
+        .get_by_label("CryptographicMessageSyntax2004")
+        .rect()
+        .height();
+    assert_eq!(long, short, "the long module name wrapped");
 }
 
 fn select_type(h: &mut Harness, name: &str) {
@@ -430,4 +463,43 @@ fn applying_a_type_keeps_a_private_key_private() {
         "AlgorithmIdentifier"
     );
     assert!(h.state().tabs[0].holds_private_key());
+}
+
+fn sample_doc(h: &mut Harness) {
+    let (_, bytes) = rusty_asn1::workbench::open::SAMPLES
+        .iter()
+        .find(|(n, _)| *n == "X509.cer")
+        .unwrap();
+    open(h, "X509.cer", bytes);
+}
+
+#[test]
+fn tool_dump_snapshot() {
+    let mut h = harness();
+    sample_doc(&mut h);
+    tool(&mut h, ToolKind::Dump);
+    h.run();
+    h.snapshot("tool_dump");
+}
+
+#[test]
+fn tool_hashes_snapshot() {
+    let mut h = harness();
+    sample_doc(&mut h);
+    h.state_mut().tabs[0].selected = Some(NodePath(vec![0, 1]));
+    tool(&mut h, ToolKind::Hashes);
+    h.run();
+    h.snapshot("tool_hashes");
+}
+
+#[test]
+fn tool_oids_snapshot() {
+    let mut h = harness();
+    tool(&mut h, ToolKind::OidDictionary);
+    h.get_by_label("Search OIDs").focus();
+    h.run();
+    h.get_by_label("Search OIDs").type_text("sha256");
+    h.run();
+    h.run();
+    h.snapshot("tool_oids");
 }

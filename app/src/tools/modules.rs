@@ -50,6 +50,27 @@ fn children(ty: &Type) -> &[Field] {
     }
 }
 
+/// One entry of the Modules or Types list. A name too long for the column is cut short with "…" rather
+/// than wrapped mid-word, and shows in full on hover.
+fn list_entry(ui: &mut Ui, selected: bool, name: &str) -> egui::Response {
+    let full_width = egui::WidgetText::from(name)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        )
+        .size()
+        .x
+        + 2.0 * ui.spacing().button_padding.x;
+    let response = ui.add(egui::Button::selectable(selected, name).truncate());
+    if full_width > ui.available_width() {
+        response.on_hover_text(name)
+    } else {
+        response
+    }
+}
+
 fn field_rows(ui: &mut Ui, field: &Field, depth: usize) {
     ui.horizontal(|ui| {
         ui.add_space(depth as f32 * 16.0);
@@ -98,16 +119,15 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut ModulesState) {
     let column = egui::Layout::top_down(egui::Align::Min);
     ui.horizontal_top(|ui| {
         // A child of horizontal_top would inherit its left-to-right layout, so each column says top-down.
-        ui.allocate_ui_with_layout(egui::vec2(220.0, height), column, |ui| {
+        // Wide enough for every bundled module name on one line.
+        ui.allocate_ui_with_layout(egui::vec2(250.0, height), column, |ui| {
             ui.label(RichText::new("Modules").weak());
             egui::ScrollArea::vertical()
                 .id_salt("modules_list")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (i, module) in app.schemas.modules.iter().enumerate() {
-                        if ui
-                            .selectable_label(st.module == Some(i), &module.name)
-                            .clicked()
+                        if list_entry(ui, st.module == Some(i), &module.name).clicked()
                             && st.module != Some(i)
                         {
                             st.module = Some(i);
@@ -124,8 +144,12 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut ModulesState) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if let Some(module) = st.module.and_then(|m| app.schemas.modules.get(m)) {
+                        if module.types.is_empty() {
+                            // Some modules, such as NIST-SHA2, only declare values like object identifiers.
+                            ui.label(RichText::new("This module defines no types.").weak());
+                        }
                         for (i, (name, _)) in module.types.iter().enumerate() {
-                            if ui.selectable_label(st.ty == Some(i), name).clicked() {
+                            if list_entry(ui, st.ty == Some(i), name).clicked() {
                                 st.ty = Some(i);
                             }
                         }

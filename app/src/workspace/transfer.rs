@@ -10,7 +10,7 @@ use crate::pki::{Job, spawn};
 use crate::theme::Palette;
 use crate::workbench::save::{file_name, write_file_atomic};
 use egui::text::LayoutJob;
-use egui::{Align, Button, Color32, FontSelection, Key, RichText, TextEdit, Ui};
+use egui::{Align, FontSelection, Key, RichText, TextEdit, Ui};
 use pki_core::escape_text;
 use pki_core::import::{self, ImportOutcome};
 use pki_core::privkey::KeyError;
@@ -631,7 +631,8 @@ fn password_modal(ctx: &egui::Context, app: &mut RustyApp) {
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(!running, Button::new("Import")).clicked() {
+            let import = crate::pki::detail::primary_button("import", "Import");
+            if ui.add_enabled(!running, import).clicked() {
                 submit = true;
             }
             if ui.button("Cancel").clicked() {
@@ -689,9 +690,10 @@ fn delete_modal(ctx: &egui::Context, app: &mut RustyApp) {
         ui.add(egui::Label::new(job).wrap());
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            let button = Button::new(RichText::new("Delete").color(Color32::WHITE))
-                .fill(Palette::PATINA.crimson);
-            if ui.add(button).clicked() {
+            if ui
+                .add(crate::pki::detail::danger_button("Delete"))
+                .clicked()
+            {
                 delete = true;
             }
             if ui.button("Cancel").clicked() {
@@ -722,8 +724,7 @@ fn export_panel(ctx: &egui::Context, app: &mut RustyApp) {
     let running = app.ws.transfer.exporting.is_some();
     let (mut save, mut close) = (false, false);
     super::side_panel(ctx, app, "export", PANEL_WIDTH, |ui| {
-        title(ui, format!("Export {}", escape_text(&name)));
-        ui.add_space(8.0);
+        close = super::panel_header(ui, &format!("Export {}", escape_text(&name)));
         for format in &formats {
             ui.radio_value(&mut panel.format, *format, format.label());
         }
@@ -745,7 +746,7 @@ fn export_panel(ctx: &egui::Context, app: &mut RustyApp) {
         }
         if panel.format.needs_password() {
             ui.add_space(8.0);
-            ui.label("Password");
+            super::forms::field_label(ui, "Password");
             ui.add(
                 TextEdit::singleline(&mut *panel.password)
                     .password(true)
@@ -753,7 +754,7 @@ fn export_panel(ctx: &egui::Context, app: &mut RustyApp) {
                     .desired_width(f32::INFINITY),
             )
             .accessible_name("Password");
-            ui.label("Confirm password");
+            super::forms::field_label(ui, "Confirm password");
             ui.add(
                 TextEdit::singleline(&mut *panel.confirm)
                     .password(true)

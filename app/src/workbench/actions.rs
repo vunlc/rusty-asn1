@@ -15,7 +15,7 @@ use asn1_core::input::{InputFormat, decode_text};
 use asn1_core::schema::SchemaSet;
 use asn1_core::tag::Tag;
 use asn1_core::tree::{NodeId, NodePath};
-use egui::{Button, Key, RichText, TextEdit};
+use egui::{Key, RichText, TextEdit};
 use std::path::Path;
 
 /// Why Save refuses while the input view shows text that doesn't parse.
@@ -595,16 +595,15 @@ fn close_prompt(app: &mut RustyApp, ctx: &egui::Context, uid: u64) {
     let mut choice = None;
     let modal = egui::Modal::new(egui::Id::NULL.with("close_prompt")).show(ctx, |ui| {
         ui.set_width(360.0);
-        ui.label(
-            RichText::new(format!("Save changes to {name}?"))
-                .strong()
-                .size(15.0),
-        );
+        crate::pki::detail::dialog_title(ui, format!("Save changes to {name}?"));
         ui.add_space(4.0);
         ui.label("Your changes will be lost if you don't save them.");
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
+            if ui
+                .add(crate::pki::detail::primary_button("save", "Save"))
+                .clicked()
+            {
                 choice = Some(Choice::Save);
             }
             if ui.button("Don't save").clicked() {
@@ -638,7 +637,7 @@ fn save_dialog(app: &mut RustyApp, ctx: &egui::Context) {
     let (mut go, mut cancel) = (false, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("save_dialog")).show(ctx, |ui| {
         ui.set_width(360.0);
-        ui.label(RichText::new(title).strong().size(15.0));
+        crate::pki::detail::dialog_title(ui, title);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label("Format");
@@ -667,7 +666,10 @@ fn save_dialog(app: &mut RustyApp, ctx: &egui::Context) {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             go = ui
-                .add_enabled(dialog.label_ok(), Button::new("Save…"))
+                .add_enabled(
+                    dialog.label_ok(),
+                    crate::pki::detail::primary_button("save-as", "Save…"),
+                )
                 .clicked()
                 || (dialog.label_ok() && ui.input(|i| i.key_pressed(Key::Enter)));
             cancel = ui.button("Cancel").clicked();

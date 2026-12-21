@@ -147,7 +147,7 @@ fn certificate_view_in_workbench() {
     h.run();
     h.run();
     if h.ctx.global_style().visuals.dark_mode {
-        h.get_by_label("Light mode").click();
+        h.get_by_label("Light").click();
         h.run();
     }
     click_segment(&mut h, "Certificate");
@@ -257,7 +257,7 @@ fn certificates_screen_lists_open_certs() {
     h.run();
     click_sidebar(&mut h, "Certificates");
     if h.ctx.global_style().visuals.dark_mode {
-        h.get_by_label("Light mode").click();
+        h.get_by_label("Light").click();
         h.run();
     }
     h.get_by_label("4 certificates in 2 open files");
@@ -323,7 +323,7 @@ use rusty_asn1::state::TrustPref;
 fn light(h: &mut egui_kittest::Harness<'static, RustyApp>) {
     h.run();
     if h.ctx.global_style().visuals.dark_mode {
-        h.get_by_label("Light mode").click();
+        h.get_by_label("Light").click();
         h.run();
     }
 }
@@ -437,7 +437,7 @@ fn expired_chain_reports_and_exports() {
     h.hover_at(egui::pos2(1000.0, 780.0));
     h.run();
     h.snapshot("validate_failed");
-    h.get_by_label("Dark mode").click();
+    h.get_by_label("Dark").click();
     h.run();
     h.hover_at(egui::pos2(1000.0, 780.0));
     h.run();

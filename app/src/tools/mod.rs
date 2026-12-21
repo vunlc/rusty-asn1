@@ -116,8 +116,21 @@ fn tool_list(app: &mut RustyApp, ui: &mut Ui, current: ToolKind) {
 
 /// The tool's title, with `actions` laid out at the right.
 pub(crate) fn header(ui: &mut Ui, title: &str, actions: impl FnOnce(&mut Ui)) {
+    header_with(ui, title, None, actions);
+}
+
+/// The tool's title and a weak subtitle after it ("of X509.cer"), with `actions` laid out at the right.
+pub(crate) fn header_with(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    actions: impl FnOnce(&mut Ui),
+) {
     ui.horizontal(|ui| {
         shell::heading(ui, title);
+        if let Some(subtitle) = subtitle {
+            ui.add(egui::Label::new(RichText::new(subtitle).weak()).truncate());
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), actions);
     });
     ui.separator();

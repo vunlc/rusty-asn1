@@ -401,3 +401,17 @@ fn enter_on_the_unchanged_name_saves_nothing() {
     assert_eq!(std::fs::read(dir.join("workspace.json")).ok(), json);
     assert!(validate_view::has_result(h.state()), "the verdict stays");
 }
+
+#[test]
+fn new_key_panel_snapshot() {
+    let mut h = harness();
+    with_workspace(&mut h);
+    light(&mut h);
+    add_fixture_key(&mut h, "api.example.com", "m3/p256.key");
+    click_sidebar(&mut h, "Keys");
+    clear_toasts(&mut h);
+    click_last(&mut h, "New key");
+    h.hover_at(egui::pos2(500.0, 700.0));
+    h.run();
+    h.snapshot("new_key_panel");
+}

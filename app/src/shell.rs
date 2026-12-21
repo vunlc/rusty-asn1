@@ -6,7 +6,7 @@ use crate::workbench::TabView;
 use crate::workbench::tree_view::{self, ViewCtx};
 use crate::workbench::{actions, details, hex_view, input_panel, open};
 use crate::{fonts, icons, workspace};
-use egui::{Align, Atom, Button, Image, Layout, RichText, Sense, Ui, vec2};
+use egui::{Align, Atom, Button, Image, Layout, RichText, Ui, vec2};
 
 const SIDEBAR_WIDTH: f32 = 200.0;
 
@@ -101,6 +101,34 @@ pub(crate) fn heading(ui: &mut Ui, text: &str) {
     strong_text(ui, text, 20.0);
 }
 
+/// An error banner: a light crimson box with the error icon and the message, wrapped to the width. The
+/// message is shown as it is (callers pass display-ready text).
+pub(crate) fn error_banner(ui: &mut Ui, text: &str) {
+    banner(ui, crate::theme::Palette::PATINA.crimson, "error", text);
+}
+
+/// A warning: the same banner in brass.
+pub(crate) fn warning_banner(ui: &mut Ui, text: &str) {
+    banner(ui, crate::theme::Palette::PATINA.brass, "warning", text);
+}
+
+fn banner(ui: &mut Ui, color: egui::Color32, icon_name: &str, text: &str) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.10))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.45)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(icon(icons::ui_colored(icon_name, color), 18.0));
+                ui.add(
+                    egui::Label::new(RichText::new(text).color(ui.visuals().text_color())).wrap(),
+                );
+            });
+        });
+}
+
 fn icon<'a>(source: egui::ImageSource<'a>, size: f32) -> Image<'a> {
     Image::new(source).fit_to_exact_size(vec2(size, size))
 }
@@ -141,18 +169,49 @@ fn sidebar(app: &mut RustyApp, ui: &mut Ui) {
             }
 
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.add_space(8.0);
+                if let Some(pref) = theme_switch(ui) {
+                    app.set_theme(&ctx, pref);
+                }
                 ui.add_space(4.0);
-                let dark = ctx.global_style().visuals.dark_mode;
-                let (icon_name, label, next) = if dark {
-                    ("theme-light", "Light mode", ThemePref::Light)
-                } else {
-                    ("theme-dark", "Dark mode", ThemePref::Dark)
-                };
-                if nav_item(ui, icon_name, label, false).clicked() {
-                    app.set_theme(&ctx, next);
+                ui.separator();
+            });
+        });
+}
+
+/// The Light/Dark switch at the foot of the sidebar, as in the design. Returns the theme clicked.
+fn theme_switch(ui: &mut Ui) -> Option<ThemePref> {
+    let dark = ui.visuals().dark_mode;
+    let mut chosen = None;
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(8.0)
+        .inner_margin(3.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let width = (ui.available_width() - 2.0) / 2.0;
+                for (icon_name, label, pref, selected) in [
+                    ("theme-light", "Light", ThemePref::Light, !dark),
+                    ("theme-dark", "Dark", ThemePref::Dark, dark),
+                ] {
+                    let mut button =
+                        Button::new((icon(icons::ui(ui.ctx(), icon_name), 16.0), label))
+                            .min_size(vec2(width, 26.0))
+                            .frame_when_inactive(selected);
+                    if selected {
+                        button = button
+                            .fill(ui.visuals().extreme_bg_color)
+                            .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
+                    }
+                    if ui.add(button).clicked() && !selected {
+                        chosen = Some(pref);
+                    }
                 }
             });
         });
+    chosen
 }
 
 fn nav_item(ui: &mut Ui, icon_name: &str, label: &str, selected: bool) -> egui::Response {
@@ -174,6 +233,7 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
     let mut close = None;
     let mut add = false;
     let mut open_file = false;
+    let mut palette = false;
     ui.horizontal(|ui| {
         ui.add_space(2.0);
         for (i, tab) in app.tabs.iter().enumerate() {
@@ -216,8 +276,20 @@ fn tab_bar(app: &mut RustyApp, ui: &mut Ui) {
             let image = icon(icons::ui(&ctx, "samples"), 16.0).alt_text("Samples");
             open::samples_menu(app, ui, Button::image(image).frame(false));
         }
+        // The command palette's button, at the right end of the bar.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(6.0);
+            let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
+            let button = Button::new((icon(icons::ui(&ctx, "search"), 14.0), "Commands"))
+                .shortcut_text(ctx.format_shortcut(&shortcut));
+            if ui.add(button).clicked() {
+                palette = true;
+            }
+        });
     });
-    if open_file {
+    if palette {
+        crate::commands::run(app, "palette");
+    } else if open_file {
         open::open_dialog(app);
     } else if add {
         app.new_input_tab();
@@ -234,17 +306,22 @@ fn status_bar(app: &mut RustyApp, ui: &mut Ui) {
         Some(tab) if app.screen == Screen::Workbench && tab.doc.is_some() => {
             Some(hex_view::status_text(tab))
         }
+        // The tools work on the active document: its format and size, as in the design.
+        Some(tab) if matches!(app.screen, Screen::Tool(_)) => hex_view::document_text(tab),
         _ if workspace::is_workspace_screen(app.screen) => workspace::status_text(app),
         _ => crate::pki::status_text(app),
     };
-    match text {
-        Some(text) => {
-            ui.label(text);
-        }
-        None => {
-            ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-        }
-    }
+    // The status sits at the right end of the bar, as in the design.
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 18.0),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.add_space(4.0);
+            if let Some(text) = text {
+                ui.add(egui::Label::new(text).truncate());
+            }
+        },
+    );
 }
 
 fn empty_state(app: &mut RustyApp, ui: &mut Ui) {

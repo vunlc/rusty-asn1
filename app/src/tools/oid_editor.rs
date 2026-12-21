@@ -22,12 +22,43 @@ pub struct OidState {
     stale: bool,
 }
 
+/// The source of an entry as a pill: `built-in` in grey, `yours` in verdigris.
 fn badge(ui: &mut Ui, source: OidSource) {
-    let (text, color) = match source {
-        OidSource::Builtin => ("built-in", ui.visuals().weak_text_color()),
-        OidSource::User => ("yours", crate::theme::Palette::PATINA.verdigris),
+    let verdigris = crate::theme::Palette::PATINA.verdigris;
+    let (text, color, fill) = match source {
+        OidSource::Builtin => (
+            "built-in",
+            ui.visuals().weak_text_color(),
+            ui.visuals().widgets.inactive.weak_bg_fill,
+        ),
+        OidSource::User => ("yours", verdigris, verdigris.gamma_multiply(0.15)),
     };
-    ui.label(RichText::new(text).small().color(color));
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(8, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.0).color(color));
+        });
+}
+
+/// The widths of the table's columns: OID, Name (what the others leave), Source, and the edit and delete
+/// buttons.
+const OID_WIDTH: f32 = 220.0;
+const SOURCE_WIDTH: f32 = 80.0;
+const TOOLS_WIDTH: f32 = 140.0;
+
+/// A table cell `width` wide, its contents left-aligned and centred vertically.
+fn cell<R>(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(
+        vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            add(ui)
+        },
+    )
+    .inner
 }
 
 /// Write the user entries; open tabs redraw their previews.
@@ -61,13 +92,16 @@ fn add(app: &mut RustyApp, st: &mut OidState, oid: &str, name: &str) -> bool {
 pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut OidState) {
     let mut open_add = false;
     header(ui, "OID dictionary", |ui| {
-        open_add = ui.add(super::icon_button(ui, "plus", "Add OID")).clicked();
+        open_add = ui
+            .add(crate::pki::detail::primary_button("plus", "Add OID"))
+            .clicked();
     });
     if open_add && st.adding.is_none() {
         st.adding = Some((String::new(), String::new()));
         st.error = None;
     }
     ui.horizontal(|ui| {
+        ui.add(Image::new(icons::ui(ui.ctx(), "search")).fit_to_exact_size(vec2(16.0, 16.0)));
         let search = TextEdit::singleline(&mut st.query)
             .hint_text("Search OIDs or names")
             .desired_width(320.0);
@@ -115,10 +149,33 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut OidState) {
         st.rows_for = Some(st.query.clone());
         st.stale = false;
     }
+    // The OID column gives up some room first when the window is narrow, so the four columns fit.
+    let oid_width = (ui.available_width() * 0.3).clamp(150.0, OID_WIDTH);
+    let name_width = (ui.available_width()
+        - oid_width
+        - SOURCE_WIDTH
+        - TOOLS_WIDTH
+        - 3.0 * ui.spacing().item_spacing.x)
+        .max(120.0);
     ui.horizontal(|ui| {
-        ui.add_sized([210.0, 16.0], Label::new(RichText::new("OID").weak()));
-        ui.add_sized([300.0, 16.0], Label::new(RichText::new("Name").weak()));
-        ui.label(RichText::new("Source").weak());
+        cell(ui, oid_width, 18.0, |ui| {
+            ui.label(RichText::new("OID").weak())
+        });
+        cell(ui, name_width, 18.0, |ui| {
+            ui.label(RichText::new("Name").weak())
+        });
+        cell(ui, SOURCE_WIDTH, 18.0, |ui| {
+            ui.label(RichText::new("Source").weak())
+        });
+        let count = match st.rows.len() {
+            1 => "1 OID".to_owned(),
+            n => format!("{n} OIDs"),
+        };
+        cell(ui, TOOLS_WIDTH, 18.0, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(count).weak());
+            });
+        });
     });
     ui.separator();
     if st.rows.is_empty() {
@@ -136,23 +193,27 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut OidState) {
         .show_rows(ui, row_height, rows.len(), |ui, range| {
             for (oid, name, source) in &rows[range] {
                 ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [210.0, row_height],
-                        Label::new(RichText::new(oid).monospace()).truncate(),
-                    );
+                    cell(ui, oid_width, row_height, |ui| {
+                        ui.add(Label::new(RichText::new(oid).monospace()).truncate());
+                    });
                     let editing = st.editing.as_mut().filter(|(o, _)| o == oid);
                     if let Some((_, text)) = editing {
-                        let edit = ui
-                            .add_sized([300.0, 22.0], TextEdit::singleline(text))
-                            .accessible_name("OID name");
+                        let edit = cell(ui, name_width, row_height, |ui| {
+                            ui.add(TextEdit::singleline(text).desired_width(f32::INFINITY))
+                                .accessible_name("OID name")
+                        });
                         commit |=
                             edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        badge(ui, *source);
-                        commit |= ui.button("Save").clicked();
+                        cell(ui, SOURCE_WIDTH, row_height, |ui| badge(ui, *source));
+                        commit |= ui
+                            .add(crate::pki::detail::primary_button("save", "Save"))
+                            .clicked();
                         cancel_edit |= ui.button("Cancel").clicked();
                     } else {
-                        ui.add_sized([300.0, row_height], Label::new(name).truncate());
-                        badge(ui, *source);
+                        cell(ui, name_width, row_height, |ui| {
+                            ui.add(Label::new(name).truncate());
+                        });
+                        cell(ui, SOURCE_WIDTH, row_height, |ui| badge(ui, *source));
                         if *source == OidSource::User {
                             let tool = |ui: &mut Ui, icon: &str, alt: String| {
                                 let image = Image::new(icons::ui(ui.ctx(), icon))

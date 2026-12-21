@@ -513,31 +513,13 @@ pub fn show(ctx: &egui::Context, app: &mut RustyApp) {
 }
 
 fn panel(ui: &mut Ui, ws: &Workspace, st: &mut NewItemState, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        let title = match st.mode {
-            NewItemMode::Certificate => "New certificate",
-            NewItemMode::Request => "New request",
-        };
-        let strong = ui.visuals().strong_text_color();
-        ui.label(
-            RichText::new(title)
-                .font(egui::FontId::new(20.0, fonts::semibold()))
-                .color(strong),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let close =
-                Image::new(icons::ui(ui.ctx(), "close")).fit_to_exact_size(vec2(16.0, 16.0));
-            if ui
-                .add(Button::image(close).frame(false))
-                .on_hover_text("Close")
-                .accessible_name("Close")
-                .clicked()
-            {
-                actions.push(Action::Close);
-            }
-        });
-    });
-    ui.add_space(10.0);
+    let title = match st.mode {
+        NewItemMode::Certificate => "New certificate",
+        NewItemMode::Request => "New request",
+    };
+    if super::panel_header(ui, title) {
+        actions.push(Action::Close);
+    }
     steps(ui, st.step, st.last_step());
     ui.add_space(12.0);
     // The step scrolls; the error and the buttons stay at the bottom.

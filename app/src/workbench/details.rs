@@ -153,10 +153,10 @@ pub fn show_details(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> DetailsOutp
     };
     let node = tree.node(id);
 
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add(Image::new(icons::node(node.family())).fit_to_exact_size(vec2(16.0, 16.0)));
-        ui.label(RichText::new(node.tag.display_name()).strong());
+        ui.add(Image::new(icons::node(node.family())).fit_to_exact_size(vec2(18.0, 18.0)));
+        ui.label(crate::pki::detail::semibold(node.tag.display_name(), 16.0));
         let label_path = tab
             .labels
             .as_ref()
@@ -172,6 +172,12 @@ pub fn show_details(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> DetailsOutp
             .weak(),
     );
     ui.separator();
+    // A malformed element says what is wrong with it before anything else.
+    if let Some(error) = &node.error {
+        ui.add_space(2.0);
+        crate::shell::error_banner(ui, error);
+        ui.add_space(4.0);
+    }
 
     if tab
         .add_form
@@ -232,7 +238,15 @@ pub fn show_details(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> DetailsOutp
             let changed = slot.state != slot.original;
             let committed = commit(&slot.state);
             ui.horizontal(|ui| {
-                let apply = ui.add_enabled(changed && committed.is_ok(), Button::new("Apply"));
+                // Apply is the primary action once there is something to apply.
+                let enabled = changed && committed.is_ok();
+                let button = if enabled {
+                    Button::new(egui::RichText::new("Apply").color(egui::Color32::WHITE))
+                        .fill(crate::theme::Palette::PATINA.rust)
+                } else {
+                    Button::new("Apply")
+                };
+                let apply = ui.add_enabled(enabled, button);
                 if apply.clicked()
                     && let Ok(content) = committed
                 {

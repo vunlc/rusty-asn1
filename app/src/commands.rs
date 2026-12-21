@@ -394,11 +394,20 @@ pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
                 ui.set_width(PALETTE_WIDTH);
                 let before = state.query.clone();
                 let field = ui
-                    .add_sized(
-                        vec2(PALETTE_WIDTH, 28.0),
-                        egui::TextEdit::singleline(&mut state.query).hint_text("Type a command"),
-                    )
-                    .accessible_name("Type a command");
+                    .horizontal(|ui| {
+                        ui.add(
+                            Image::new(icons::ui(ui.ctx(), "search"))
+                                .fit_to_exact_size(vec2(16.0, 16.0)),
+                        );
+                        let width = ui.available_width();
+                        ui.add_sized(
+                            vec2(width, 28.0),
+                            egui::TextEdit::singleline(&mut state.query)
+                                .hint_text("Type a command"),
+                        )
+                        .accessible_name("Type a command")
+                    })
+                    .inner;
                 if !ui.memory(|m| m.has_focus(field.id)) {
                     field.request_focus();
                 }
@@ -414,19 +423,37 @@ pub fn show_palette(app: &mut RustyApp, ctx: &egui::Context) {
                 }
                 for (i, command) in shown.into_iter().enumerate() {
                     let on = enabled(app, command.id);
-                    let icon = Image::new(icons::ui(ui.ctx(), command.icon))
-                        .fit_to_exact_size(vec2(16.0, 16.0));
+                    let highlighted = i == state.selected;
+                    // On the highlighted (steel) row the icon and the shortcut take the selection's text
+                    // colour, so they stay readable, as in the sidebar.
+                    let on_steel = ui.visuals().selection.stroke.color;
+                    let source = if highlighted {
+                        icons::ui_colored(command.icon, on_steel)
+                    } else {
+                        icons::ui(ui.ctx(), command.icon)
+                    };
+                    let icon = Image::new(source).fit_to_exact_size(vec2(16.0, 16.0));
                     let mut button = Button::new((icon, command.label, Atom::grow()))
-                        .selected(i == state.selected)
-                        .frame_when_inactive(i == state.selected)
+                        .selected(highlighted)
+                        .frame_when_inactive(highlighted)
                         .min_size(vec2(PALETTE_WIDTH, 28.0));
                     if let Some(shortcut) = &command.shortcut {
-                        button = button.shortcut_text(ui.ctx().format_shortcut(shortcut));
+                        let text = egui::RichText::new(ui.ctx().format_shortcut(shortcut));
+                        button = button.shortcut_text(if highlighted {
+                            text.color(on_steel.gamma_multiply(0.85))
+                        } else {
+                            text
+                        });
                     }
                     if ui.add_enabled(on, button).clicked() {
                         chosen = Some(command.id);
                     }
                 }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Enter runs the highlighted command. Esc closes.")
+                        .color(ui.visuals().weak_text_color()),
+                );
             });
         });
     let outside = ctx.input(|i| i.pointer.primary_pressed())

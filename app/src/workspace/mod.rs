@@ -421,7 +421,7 @@ pub fn empty_list(
 ) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.5 - 100.0).max(0.0));
-        ui.label(crate::pki::detail::semibold(title, 20.0));
+        empty_title(ui, title);
         ui.add_space(4.0);
         ui.label(text);
         ui.add_space(12.0);
@@ -432,6 +432,27 @@ pub fn empty_list(
             add_buttons,
         );
     });
+}
+
+/// The title of an empty state: semibold, in the strong text colour, as on the empty workbench.
+pub fn empty_title(ui: &mut Ui, title: &str) {
+    let color = ui.visuals().strong_text_color();
+    ui.label(crate::pki::detail::semibold(title, 20.0).color(color));
+}
+
+/// The layout of every table cell: left to right, centred vertically, so text, icons and pills of one
+/// row share a baseline.
+pub fn cell_layout() -> egui::Layout {
+    egui::Layout::left_to_right(Align::Center)
+}
+
+/// `add_table` inside a horizontal scroll area: at the smallest window size a table wider than its
+/// pane scrolls rather than running under the detail panel.
+pub fn table_scroll(ui: &mut Ui, id: &str, add_table: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::horizontal()
+        .id_salt(("table_scroll", id))
+        .auto_shrink([false, false])
+        .show(ui, add_table);
 }
 
 /// The size of the buttons of an empty list.
@@ -584,9 +605,7 @@ pub fn empty_state(ui: &mut Ui, app: &mut RustyApp) {
                 .fit_to_exact_size(vec2(240.0, 160.0)),
         );
         ui.add_space(12.0);
-        ui.label(
-            RichText::new("No workspace open").font(egui::FontId::new(20.0, fonts::semibold())),
-        );
+        empty_title(ui, "No workspace open");
         ui.label(
             "A workspace is a folder that holds your keys, certificates, requests, CRLs and \
              templates as files.",
@@ -630,16 +649,19 @@ pub fn key_notice(ui: &mut Ui, app: &mut RustyApp) {
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.add(
-                    Image::new(icons::ui_colored("info", steel))
-                        .fit_to_exact_size(vec2(18.0, 18.0)),
-                );
-                ui.label(KEY_NOTICE);
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Got it").clicked() {
-                        seen = true;
-                    }
+            // The button first, at the right edge, so the sentence wraps in what is left. One row high
+            // to begin with: the row grows with the sentence instead of filling the screen.
+            let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Got it").clicked() {
+                    seen = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        Image::new(icons::ui_colored("info", steel))
+                            .fit_to_exact_size(vec2(18.0, 18.0)),
+                    );
+                    ui.add(egui::Label::new(KEY_NOTICE).wrap());
                 });
             });
         });
@@ -647,6 +669,50 @@ pub fn key_notice(ui: &mut Ui, app: &mut RustyApp) {
         app.settings.workspaces.key_notice_seen = true;
         app.save_settings();
     }
+}
+
+/// The top of a side panel: its title, and a close button at the right. True when the close button was
+/// clicked. Every side panel (New key, New certificate, New request, Generate CRL, Export) starts with it.
+pub fn panel_header(ui: &mut Ui, title: &str) -> bool {
+    let mut close = false;
+    ui.horizontal(|ui| {
+        let strong = ui.visuals().strong_text_color();
+        ui.add(
+            egui::Label::new(
+                RichText::new(title)
+                    .font(egui::FontId::new(20.0, fonts::semibold()))
+                    .color(strong),
+            )
+            .truncate(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let image =
+                Image::new(icons::ui(ui.ctx(), "close")).fit_to_exact_size(vec2(16.0, 16.0));
+            close = ui
+                .add(Button::image(image).frame(false))
+                .on_hover_text("Close")
+                .accessible_name("Close")
+                .clicked();
+        });
+    });
+    ui.add_space(10.0);
+    close
+}
+
+/// Keep the screen's right `width` points free for a side panel drawn over it, so what the screen shows
+/// (its list, its empty state) stays in view beside the panel rather than under it. The reserved strip
+/// ends exactly where the side panel starts.
+pub fn reserve_side_panel(ui: &mut Ui, app: &RustyApp, id: &str, width: f32) {
+    let right = app
+        .ws
+        .screen_rect
+        .map_or(ui.max_rect().right(), |r| r.right());
+    let inset = (right - ui.max_rect().right()).max(0.0);
+    egui::Panel::right(("reserved", id))
+        .exact_size((width - inset).max(0.0))
+        .resizable(false)
+        .show_separator_line(false)
+        .show(ui, |_| {});
 }
 
 /// A panel at the right edge of the screen area, drawn over the screen: the Export panel, and the New

@@ -708,3 +708,66 @@ fn a_same_key_twin_shows_the_same_revocations() {
         );
     }
 }
+
+/// The Requests screen with a request selected: its detail, with Sign…, Export… and Delete… under the
+/// header like the buttons of a certificate.
+fn requests_screen(h: &mut Harness) {
+    with_workspace(h);
+    transfer::import_path(h.state_mut(), &fixture_path("req.csr"));
+    h.state_mut().screen = Screen::Requests;
+    h.run();
+    h.get_by_label("req.example.test").click();
+    h.run();
+    h.state_mut().toasts.clear();
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+}
+
+#[test]
+fn requests_screen_snapshot() {
+    let mut h = harness();
+    light(&mut h);
+    requests_screen(&mut h);
+    h.snapshot("requests_screen");
+}
+
+#[test]
+fn requests_screen_dark_snapshot() {
+    let mut h = harness();
+    h.run();
+    if !h.ctx.global_style().visuals.dark_mode {
+        h.get_by_label("Dark").click();
+        h.run();
+    }
+    requests_screen(&mut h);
+    h.snapshot("requests_screen_dark");
+}
+
+#[test]
+fn crls_screen_snapshot() {
+    let mut h = harness();
+    light(&mut h);
+    with_workspace(&mut h);
+    transfer::import_path(h.state_mut(), &fixture_path("int.crl"));
+    h.state_mut().screen = Screen::Crls;
+    h.run();
+    let id = h.state().ws.open.as_ref().unwrap().crls[0].id;
+    h.state_mut().ws.crls.selected = Some(id);
+    h.state_mut().toasts.clear();
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+    h.snapshot("crls_screen");
+}
+
+#[test]
+fn templates_screen_snapshot() {
+    let mut h = harness();
+    light(&mut h);
+    with_workspace(&mut h);
+    h.state_mut().screen = Screen::Templates;
+    h.run();
+    h.state_mut().ws.templates.selected = Some(TemplateRef::BuiltIn("TLS server".into()));
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+    h.snapshot("templates_screen");
+}

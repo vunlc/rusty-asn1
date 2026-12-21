@@ -974,7 +974,7 @@ fn renew_dialog(ctx: &egui::Context, app: &mut RustyApp) {
     let (mut submit, mut cancel) = (false, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("renew_cert")).show(ctx, |ui| {
         ui.set_width(440.0);
-        ui.label(detail::semibold(format!("Renew {name}"), 16.0));
+        detail::dialog_title(ui, format!("Renew {name}"));
         ui.add_space(4.0);
         ui.add(
             Label::new(
@@ -1020,7 +1020,7 @@ fn revoke_dialog(ctx: &egui::Context, app: &mut RustyApp) {
     let (mut submit, mut cancel) = (false, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("revoke_cert")).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.label(detail::semibold(format!("Revoke {name}"), 16.0));
+        detail::dialog_title(ui, format!("Revoke {name}"));
         ui.add_space(8.0);
         forms::field_label(ui, "Reason");
         egui::ComboBox::from_id_salt("revoke_reason")
@@ -1052,9 +1052,7 @@ fn revoke_dialog(ctx: &egui::Context, app: &mut RustyApp) {
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            let revoke = Button::new(RichText::new("Revoke").color(egui::Color32::WHITE))
-                .fill(Palette::PATINA.crimson);
-            if ui.add(revoke).clicked() {
+            if ui.add(detail::danger_button("Revoke")).clicked() {
                 submit = true;
             }
             if ui.button("Cancel").clicked() {
@@ -1079,13 +1077,10 @@ fn unrevoke_dialog(ctx: &egui::Context, app: &mut RustyApp) {
     let (mut remove, mut cancel) = (false, false);
     let modal = egui::Modal::new(egui::Id::NULL.with("unrevoke_cert")).show(ctx, |ui| {
         ui.set_width(380.0);
-        ui.label(detail::semibold(
-            format!("Remove the revocation of {name}?"),
-            16.0,
-        ));
+        detail::dialog_title(ui, format!("Remove the revocation of {name}?"));
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui.button("Remove").clicked() {
+            if ui.add(detail::danger_button("Remove")).clicked() {
                 remove = true;
             }
             if ui.button("Cancel").clicked() {
@@ -1109,9 +1104,7 @@ fn empty_state(ui: &mut Ui, app: &mut RustyApp, problems: &[String]) {
                 .fit_to_exact_size(vec2(240.0, 160.0)),
         );
         ui.add_space(12.0);
-        ui.label(
-            RichText::new("No certificates open").font(egui::FontId::new(20.0, fonts::semibold())),
-        );
+        crate::workspace::empty_title(ui, "No certificates open");
         ui.label("Open a certificate, bundle or PKCS#7 file to see it here.");
         super::show_problem_lines(ui, problems);
         ui.add_space(12.0);

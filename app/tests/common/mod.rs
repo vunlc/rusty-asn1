@@ -93,7 +93,7 @@ pub fn click_sidebar(h: &mut Harness, label: &str) {
 pub fn light(h: &mut Harness) {
     h.run();
     if h.ctx.global_style().visuals.dark_mode {
-        h.get_by_label("Light mode").click();
+        h.get_by_label("Light").click();
         h.run();
     }
 }

@@ -1,11 +1,11 @@
 //! Hashes of the selected element: the whole element and its value only.
 
-use super::{copy_icon, empty_state, header};
+use super::{copy_icon, empty_state};
 use crate::app::RustyApp;
 use asn1_core::document::Document;
 use asn1_core::hash::{HashAlg, digest_hex};
 use asn1_core::tree::NodePath;
-use egui::{Grid, Label, RichText, Ui};
+use egui::{Label, RichText, Ui};
 
 #[derive(Default)]
 pub struct HashesState {
@@ -71,7 +71,7 @@ fn source(app: &RustyApp) -> Option<Source> {
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut HashesState) {
-    header(ui, "Hashes", |_| {});
+    super::header_with(ui, "Hashes", Some("of the selected element"), |_| {});
     // Cheap check first: only build the element bytes when the cache can't answer.
     let wanted = wanted_key(app);
     let Some(wanted) = wanted else {
@@ -98,35 +98,71 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp, st: &mut HashesState) {
     let Some(cache) = &st.cache else { return };
     ui.label(RichText::new(&cache.title).strong());
     ui.add_space(8.0);
-    let cell_width = ((ui.available_width() - 110.0) / 2.0 - 40.0).max(160.0);
+    // The two digest columns share the width. A digest too long for its column is cut short with "…"
+    // (never wrapped mid-digest) and shows in full on hover; Copy puts the full digest on the clipboard.
+    const NAME_WIDTH: f32 = 80.0;
+    const GAP: f32 = 16.0;
+    let cell_width = ((ui.available_width() - NAME_WIDTH - 2.0 * GAP) / 2.0).max(160.0);
+    let row_height = 26.0;
+    let cell = |ui: &mut Ui, width: f32, add: &mut dyn FnMut(&mut Ui)| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, row_height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(width);
+                add(ui);
+            },
+        );
+    };
     let mut copied = None;
-    Grid::new("hash_table").num_columns(3).spacing([16.0, 10.0]).show(ui, |ui| {
-        ui.label(RichText::new("Algorithm").weak());
-        ui.label(RichText::new("Whole element").weak());
-        ui.label(RichText::new("Value only").weak());
-        ui.end_row();
-        for (name, whole, value) in &cache.rows {
-            ui.label(*name);
-            for (which, hex) in [("whole element", Some(whole)), ("value only", value.as_ref())] {
-                ui.horizontal(|ui| {
-                    ui.set_max_width(cell_width);
+    ui.spacing_mut().item_spacing.x = GAP;
+    ui.horizontal(|ui| {
+        cell(ui, NAME_WIDTH, &mut |ui| {
+            ui.label(RichText::new("Algorithm").weak());
+        });
+        for title in ["Whole element", "Value only"] {
+            cell(ui, cell_width, &mut |ui| {
+                ui.label(RichText::new(title).weak());
+            });
+        }
+    });
+    ui.separator();
+    for (name, whole, value) in &cache.rows {
+        ui.horizontal(|ui| {
+            cell(ui, NAME_WIDTH, &mut |ui| {
+                ui.label(RichText::new(*name).strong());
+            });
+            for (which, hex) in [
+                ("whole element", Some(whole)),
+                ("value only", value.as_ref()),
+            ] {
+                cell(ui, cell_width, &mut |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     match hex {
                         Some(hex) => {
                             if copy_icon(ui, &format!("Copy {name} {which}")) {
                                 copied = Some(hex.clone());
                             }
-                            ui.add(Label::new(RichText::new(hex).monospace().size(12.0)).wrap());
+                            ui.add(
+                                Label::new(RichText::new(hex).monospace().size(12.0)).truncate(),
+                            )
+                            .on_hover_text(hex);
                         }
                         None => {
-                            ui.label("—")
-                                .on_hover_text("This element couldn't be parsed, so its value can't be hashed.");
+                            ui.label("—").on_hover_text(
+                                "This element couldn't be parsed, so its value can't be hashed.",
+                            );
                         }
                     }
                 });
             }
-            ui.end_row();
-        }
-    });
+        });
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Hex digests are lowercase. Copy puts the full digest on the clipboard.")
+            .weak(),
+    );
     if let Some(text) = copied {
         ui.ctx().copy_text(text);
         app.toast("Copied");

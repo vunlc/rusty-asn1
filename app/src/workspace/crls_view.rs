@@ -6,12 +6,11 @@
 use super::forms::field_label;
 use super::transfer;
 use crate::app::{RustyApp, Screen};
-use crate::fonts;
 use crate::icons;
 use crate::pki::detail::{
-    DetailAction, DetailCtx, icon, icon_button, mono, primary_button, show_item, weak,
+    DetailAction, DetailCtx, FileAction, icon, icon_button, mono, primary_button, show_item, weak,
 };
-use egui::{Align, ComboBox, Label, Layout, RichText, Sense, TextEdit, Ui, vec2};
+use egui::{Align, ComboBox, Label, Layout, Sense, TextEdit, Ui};
 use egui_extras::{Column, TableBuilder};
 use pki_core::alg::SigHash;
 use pki_core::cert::Certificate;
@@ -204,7 +203,9 @@ pub fn show(ui: &mut Ui, app: &mut RustyApp) {
     let ctx = ui.ctx().clone();
     let panel_open = app.ws.crls.generate.is_some();
     let mut actions = Vec::new();
-    if app.ws.crls.selected.is_some() && !panel_open {
+    if panel_open {
+        super::reserve_side_panel(ui, app, "generate_crl", PANEL_WIDTH);
+    } else if app.ws.crls.selected.is_some() {
         egui::Panel::right("crls_detail")
             .exact_size(DETAIL_WIDTH)
             .resizable(false)
@@ -291,52 +292,55 @@ fn table(
     actions: &mut Vec<Action>,
 ) {
     super::tint_selection(ui);
-    TableBuilder::new(ui)
-        .striped(false)
-        .sense(Sense::click())
-        .column(Column::remainder().at_least(140.0).clip(true))
-        .column(Column::exact(90.0))
-        .column(Column::exact(90.0))
-        .column(Column::exact(90.0))
-        .column(Column::exact(60.0))
-        .header(24.0, |mut header| {
-            for (title, key) in [
-                ("Name", Some(super::SortKey::Name)),
-                ("CRL number", None),
-                ("This update", None),
-                ("Next update", Some(super::SortKey::Date)),
-                ("Entries", None),
-            ] {
-                header.col(|ui| super::sort_header(ui, title, sort, key));
-            }
-        })
-        .body(|body| {
-            body.rows(ROW_HEIGHT, shown.len(), |mut row| {
-                let data = &shown[row.index()];
-                row.set_selected(selected == Some(data.id));
-                row.col(|ui| {
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(icon(icons::entity(ui.ctx(), "crl"), 18.0));
-                        ui.add(Label::new(&data.name).truncate());
-                    });
-                });
-                row.col(|ui| {
-                    ui.label(mono(&data.number));
-                });
-                row.col(|ui| {
-                    ui.label(mono(&data.this_update));
-                });
-                row.col(|ui| {
-                    ui.label(mono(&data.next_update));
-                });
-                row.col(|ui| {
-                    ui.label(mono(data.entries.to_string()));
-                });
-                if row.response().clicked() {
-                    actions.push(Action::Select(data.id));
+    super::table_scroll(ui, "crls", |ui| {
+        TableBuilder::new(ui)
+            .striped(false)
+            .cell_layout(super::cell_layout())
+            .sense(Sense::click())
+            .column(Column::remainder().at_least(140.0).clip(true))
+            .column(Column::exact(90.0))
+            .column(Column::exact(90.0))
+            .column(Column::exact(90.0))
+            .column(Column::exact(60.0))
+            .header(24.0, |mut header| {
+                for (title, key) in [
+                    ("Name", Some(super::SortKey::Name)),
+                    ("CRL number", None),
+                    ("This update", None),
+                    ("Next update", Some(super::SortKey::Date)),
+                    ("Entries", None),
+                ] {
+                    header.col(|ui| super::sort_header(ui, title, sort, key));
                 }
+            })
+            .body(|body| {
+                body.rows(ROW_HEIGHT, shown.len(), |mut row| {
+                    let data = &shown[row.index()];
+                    row.set_selected(selected == Some(data.id));
+                    row.col(|ui| {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(icon(icons::entity(ui.ctx(), "crl"), 18.0));
+                            ui.add(Label::new(&data.name).truncate());
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.label(mono(&data.number));
+                    });
+                    row.col(|ui| {
+                        ui.label(mono(&data.this_update));
+                    });
+                    row.col(|ui| {
+                        ui.label(mono(&data.next_update));
+                    });
+                    row.col(|ui| {
+                        ui.label(mono(data.entries.to_string()));
+                    });
+                    if row.response().clicked() {
+                        actions.push(Action::Select(data.id));
+                    }
+                });
             });
-        });
+    });
 }
 
 fn detail(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
@@ -349,22 +353,18 @@ fn detail(ui: &mut Ui, app: &mut RustyApp, actions: &mut Vec<Action>) {
     let Some(w) = ws.crl(&id) else {
         return;
     };
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        if ui.add(icon_button(ui, "export", "Export…")).clicked() {
-            actions.push(Action::Export(id));
-        }
-        if ui.add(super::delete_button("Delete…")).clicked() {
-            actions.push(Action::Delete(id));
-        }
-    });
-    ui.add_space(4.0);
     let item = item_of(w);
     let mut ctx = DetailCtx::new(app.now(), &app.oids);
     ctx.workspace = Some(ws);
     ctx.workspace_item = Some(id);
+    ctx.file_buttons = Some(false);
+    ui.add_space(8.0);
     for action in show_item(ui, &item, 0, &ctx) {
-        actions.push(Action::Detail(id, action));
+        actions.push(match action {
+            DetailAction::File(FileAction::Export) => Action::Export(id),
+            DetailAction::File(FileAction::Delete) => Action::Delete(id),
+            action => Action::Detail(id, action),
+        });
     }
 }
 
@@ -382,27 +382,9 @@ fn generate_panel(ctx: &egui::Context, app: &mut RustyApp, actions: &mut Vec<Act
 }
 
 fn panel(ui: &mut Ui, ws: &Workspace, form: &mut GenerateForm, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        let strong = ui.visuals().strong_text_color();
-        ui.label(
-            RichText::new("Generate CRL")
-                .font(egui::FontId::new(20.0, fonts::semibold()))
-                .color(strong),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let close =
-                egui::Image::new(icons::ui(ui.ctx(), "close")).fit_to_exact_size(vec2(16.0, 16.0));
-            if ui
-                .add(egui::Button::image(close).frame(false))
-                .on_hover_text("Close")
-                .accessible_name("Close")
-                .clicked()
-            {
-                actions.push(Action::CloseGenerate);
-            }
-        });
-    });
-    ui.add_space(10.0);
+    if super::panel_header(ui, "Generate CRL") {
+        actions.push(Action::CloseGenerate);
+    }
     let cas = crl_cas(ws);
     if form.ca.is_some_and(|c| !cas.contains(&c)) {
         form.ca = None;
@@ -534,6 +516,7 @@ fn records(ui: &mut Ui, ws: &Workspace, ca: &Certificate) {
         return;
     }
     TableBuilder::new(ui)
+        .cell_layout(super::cell_layout())
         .id_salt("crl_records")
         .striped(true)
         .max_scroll_height(280.0)

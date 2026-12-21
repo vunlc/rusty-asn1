@@ -793,7 +793,9 @@ enum Action {
 }
 
 fn semibold(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text.into()).font(FontId::new(size, fonts::semibold()))
+    RichText::new(text.into())
+        .font(FontId::new(size, fonts::semibold()))
+        .strong()
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustyApp) {
@@ -951,87 +953,8 @@ fn top_bar_row(
 ) {
     ui.horizontal(|ui| {
         ui.set_min_height(44.0);
-        let purpose = Purpose::from_id(&prefs.purpose).unwrap_or(Purpose::TlsServer);
-        let name = ui.label("Purpose");
-        combo(ui, "validate-purpose", name.id, purpose.label(), |ui| {
-            for p in Purpose::ALL {
-                if ui.selectable_label(p == purpose, p.label()).clicked() {
-                    prefs.purpose = p.id().to_string();
-                }
-            }
-        });
-        if purpose == Purpose::TlsServer {
-            ui.label("Hostname");
-            ui.add(
-                TextEdit::singleline(&mut st.hostname)
-                    .hint_text("api.example.com")
-                    .desired_width(160.0),
-            );
-        }
-        let name = ui.label("At");
-        combo(
-            ui,
-            "validate-at",
-            name.id,
-            if st.at_now { "Now" } else { "Date…" },
-            |ui| {
-                if ui.selectable_label(st.at_now, "Now").clicked() {
-                    st.at_now = true;
-                }
-                if ui.selectable_label(!st.at_now, "Date…").clicked() {
-                    st.at_now = false;
-                }
-            },
-        );
-        if !st.at_now {
-            ui.vertical(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut st.at_text)
-                        .hint_text("YYYY-MM-DD")
-                        .desired_width(140.0),
-                );
-                if let Some(error) = &st.at_error {
-                    ui.label(RichText::new(error).color(Palette::PATINA.crimson).small());
-                }
-            });
-        }
-        let trust_name = ui.label("Trust");
-        let trust_label = |t: TrustPref| match t {
-            TrustPref::OsRoots => "OS roots",
-            TrustPref::AnchorFile => "Anchor file",
-            TrustPref::Both => "OS roots + anchor file",
-            TrustPref::Workspace => "Workspace CAs",
-        };
-        combo(
-            ui,
-            "validate-trust",
-            trust_name.id,
-            trust_label(prefs.trust),
-            |ui| {
-                for t in [
-                    TrustPref::OsRoots,
-                    TrustPref::AnchorFile,
-                    TrustPref::Both,
-                    TrustPref::Workspace,
-                ] {
-                    if ui
-                        .selectable_label(prefs.trust == t, trust_label(t))
-                        .clicked()
-                    {
-                        prefs.trust = t;
-                    }
-                }
-            },
-        );
-        if matches!(prefs.trust, TrustPref::AnchorFile | TrustPref::Both) {
-            let text = prefs.anchor_file.as_deref().map_or_else(
-                || "Choose anchor file…".to_string(),
-                |p| shown(&file_name(p)),
-            );
-            if ui.add(Button::new(text)).clicked() {
-                actions.push(Action::ChooseAnchorFile);
-            }
-        }
+        // Validate first, at the right end, so that the settings wrap beside it rather than run
+        // under it when the window is narrow.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let needs_file = prefs.trust == TrustPref::AnchorFile && prefs.anchor_file.is_none();
             let hover = if st.target.is_none() {
@@ -1048,6 +971,94 @@ fn top_bar_row(
             {
                 actions.push(Action::Run);
             }
+            ui.with_layout(
+                Layout::left_to_right(Align::Center).with_main_wrap(true),
+                |ui| {
+                    let purpose = Purpose::from_id(&prefs.purpose).unwrap_or(Purpose::TlsServer);
+                    let name = ui.label("Purpose");
+                    combo(ui, "validate-purpose", name.id, purpose.label(), |ui| {
+                        for p in Purpose::ALL {
+                            if ui.selectable_label(p == purpose, p.label()).clicked() {
+                                prefs.purpose = p.id().to_string();
+                            }
+                        }
+                    });
+                    if purpose == Purpose::TlsServer {
+                        ui.label("Hostname");
+                        ui.add(
+                            TextEdit::singleline(&mut st.hostname)
+                                .hint_text("api.example.com")
+                                .desired_width(160.0),
+                        );
+                    }
+                    let name = ui.label("At");
+                    combo(
+                        ui,
+                        "validate-at",
+                        name.id,
+                        if st.at_now { "Now" } else { "Date…" },
+                        |ui| {
+                            if ui.selectable_label(st.at_now, "Now").clicked() {
+                                st.at_now = true;
+                            }
+                            if ui.selectable_label(!st.at_now, "Date…").clicked() {
+                                st.at_now = false;
+                            }
+                        },
+                    );
+                    if !st.at_now {
+                        ui.vertical(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut st.at_text)
+                                    .hint_text("YYYY-MM-DD")
+                                    .desired_width(140.0),
+                            );
+                            if let Some(error) = &st.at_error {
+                                ui.label(
+                                    RichText::new(error).color(Palette::PATINA.crimson).small(),
+                                );
+                            }
+                        });
+                    }
+                    let trust_name = ui.label("Trust");
+                    let trust_label = |t: TrustPref| match t {
+                        TrustPref::OsRoots => "OS roots",
+                        TrustPref::AnchorFile => "Anchor file",
+                        TrustPref::Both => "OS roots + anchor file",
+                        TrustPref::Workspace => "Workspace CAs",
+                    };
+                    combo(
+                        ui,
+                        "validate-trust",
+                        trust_name.id,
+                        trust_label(prefs.trust),
+                        |ui| {
+                            for t in [
+                                TrustPref::OsRoots,
+                                TrustPref::AnchorFile,
+                                TrustPref::Both,
+                                TrustPref::Workspace,
+                            ] {
+                                if ui
+                                    .selectable_label(prefs.trust == t, trust_label(t))
+                                    .clicked()
+                                {
+                                    prefs.trust = t;
+                                }
+                            }
+                        },
+                    );
+                    if matches!(prefs.trust, TrustPref::AnchorFile | TrustPref::Both) {
+                        let text = prefs.anchor_file.as_deref().map_or_else(
+                            || "Choose anchor file…".to_string(),
+                            |p| shown(&file_name(p)),
+                        );
+                        if ui.add(Button::new(text)).clicked() {
+                            actions.push(Action::ChooseAnchorFile);
+                        }
+                    }
+                },
+            );
         });
     });
 }
@@ -1264,7 +1275,7 @@ fn verdict_block(ui: &mut Ui, result: &ValidationResult, actions: &mut Vec<Actio
         ui.vertical(|ui| {
             ui.label(semibold(result.heading(), 22.0).color(color));
             ui.add(Label::new(result.body()).wrap());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add(icon_button(ui, "export", "Export report")).clicked() {
                     actions.push(Action::Export);
                 }
@@ -1320,46 +1331,55 @@ fn checks_column(ui: &mut Ui, result: &ValidationResult) {
         ui.label(RichText::new(format!("for {}, at {when}", result.purpose.label())).color(weak));
     });
     ui.add_space(6.0);
-    egui::ScrollArea::vertical()
-        .id_salt("validate-checks")
-        .auto_shrink([false, false])
+    // The checks sit in one card, like the chain beside them.
+    egui::Frame::group(ui.style())
+        .inner_margin(8.0)
         .show(ui, |ui| {
-            for report in &result.certs {
-                egui::Frame::new()
-                    .fill(ui.visuals().faint_bg_color)
-                    .inner_margin(vec2(8.0, 6.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_min_height(22.0);
-                        let color = ui.visuals().strong_text_color();
-                        ui.label(semibold(report.cert.display_name(), 15.0).color(color));
-                    });
-                for check in &report.checks {
-                    let (icon, fail) = match check.status {
-                        Status::Pass => ("valid", false),
-                        Status::Fail => ("invalid", true),
-                        Status::Unsupported => ("unsupported", false),
-                        Status::NotChecked => ("info", false),
-                    };
-                    ui.horizontal_top(|ui| {
-                        ui.add(Image::new(icons::status(icon)).fit_to_exact_size(vec2(16.0, 16.0)));
-                        ui.allocate_ui_with_layout(
-                            vec2(150.0, 20.0),
-                            Layout::left_to_right(Align::Min),
-                            |ui| {
-                                ui.set_min_width(150.0);
-                                let mut text = RichText::new(check.kind.label());
-                                if fail {
-                                    text = text.color(Palette::PATINA.crimson);
-                                }
-                                ui.label(text);
-                            },
-                        );
-                        ui.add(Label::new(check.explanation.clone()).wrap());
-                    });
-                }
-                ui.add_space(6.0);
-            }
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt("validate-checks")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for report in &result.certs {
+                        egui::Frame::new()
+                            .fill(ui.visuals().faint_bg_color)
+                            .inner_margin(vec2(8.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.set_min_height(22.0);
+                                let color = ui.visuals().strong_text_color();
+                                ui.label(semibold(report.cert.display_name(), 15.0).color(color));
+                            });
+                        for check in &report.checks {
+                            let (icon, fail) = match check.status {
+                                Status::Pass => ("valid", false),
+                                Status::Fail => ("invalid", true),
+                                Status::Unsupported => ("unsupported", false),
+                                Status::NotChecked => ("info", false),
+                            };
+                            ui.horizontal_top(|ui| {
+                                ui.add(
+                                    Image::new(icons::status(icon))
+                                        .fit_to_exact_size(vec2(16.0, 16.0)),
+                                );
+                                ui.allocate_ui_with_layout(
+                                    vec2(150.0, 20.0),
+                                    Layout::left_to_right(Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(150.0);
+                                        let mut text = RichText::new(check.kind.label());
+                                        if fail {
+                                            text = text.color(Palette::PATINA.crimson);
+                                        }
+                                        ui.label(text);
+                                    },
+                                );
+                                ui.add(Label::new(check.explanation.clone()).wrap());
+                            });
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
         });
 }
 
