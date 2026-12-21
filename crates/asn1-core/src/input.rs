@@ -371,7 +371,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("exceeds")
+                .starts_with("Declares ")
         );
     }
     #[test]

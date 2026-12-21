@@ -1815,3 +1815,54 @@ fn settings_snapshot() {
     h.run();
     h.snapshot("settings");
 }
+
+#[test]
+fn malformed_element_keeps_apply_and_revert_in_view() {
+    // The smallest window, so the details panel is as cramped as it gets.
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(960.0, 600.0))
+        .build_eframe(|cc| {
+            RustyApp::new_for_test(&cc.egui_ctx, tempfile::tempdir().unwrap().keep())
+        });
+    h.run();
+    // An OCTET STRING that declares 16 bytes with only 1 left in its SEQUENCE.
+    let bytes = vec![
+        0x30, 0x0B, 0x02, 0x01, 0x05, 0x06, 0x03, 0x55, 0x04, 0x03, 0x04, 0x10, 0x41,
+    ];
+    h.state_mut().open_bytes("bad.der".into(), bytes, None);
+    h.run();
+    h.get_by_label_contains("OCTET STRING").click();
+    h.run();
+    h.run();
+    // The error reads as a sentence in the details banner.
+    h.get_by_label_contains("Declares 16 bytes, but its parent has 1 left.");
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+    for label in ["Apply", "Revert"] {
+        let rect = h.get_by_label(label).rect();
+        assert!(
+            window.contains_rect(rect),
+            "{label} at {rect:?} is outside the window"
+        );
+        // Clear of the status bar at the bottom.
+        assert!(
+            rect.max.y < 580.0,
+            "{label} at {rect:?} is under the status bar"
+        );
+    }
+}
+
+#[test]
+fn malformed_details_snapshot() {
+    let mut h = harness();
+    ensure_dark(&mut h, false);
+    let bytes = vec![
+        0x30, 0x0B, 0x02, 0x01, 0x05, 0x06, 0x03, 0x55, 0x04, 0x03, 0x04, 0x10, 0x41,
+    ];
+    h.state_mut().open_bytes("bad.der".into(), bytes, None);
+    h.run();
+    h.get_by_label_contains("OCTET STRING").click();
+    h.run();
+    h.hover_at(egui::pos2(900.0, 300.0));
+    h.run();
+    h.snapshot("malformed_details");
+}

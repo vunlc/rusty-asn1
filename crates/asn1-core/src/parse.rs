@@ -181,6 +181,25 @@ enum Added {
     Pushed,
 }
 
+// What is wrong with a malformed element, shown on its own in the tree and the details: whole sentences.
+// `ParseError` messages are different: they are fragments the app puts inside its own sentence.
+const TOO_LONG: &str = "The length field is longer than 4 bytes.";
+const INDEFINITE_PRIMITIVE: &str = "A primitive element can't have an indefinite length.";
+const MISSING_EOC: &str = "The end-of-contents marker is missing.";
+const UNREADABLE_CHILD: &str = "This element's header can't be read.";
+const TRAILING: &str = "The data from here on isn't valid ASN.1.";
+
+/// An element whose declared length runs past its parent, or past the end of the data at the top level.
+fn overflow_message(declared: usize, available: usize, top_level: bool) -> String {
+    let unit = if declared == 1 { "byte" } else { "bytes" };
+    let left = match available {
+        0 => "nothing".to_owned(),
+        n => n.to_string(),
+    };
+    let container = if top_level { "the data" } else { "its parent" };
+    format!("Declares {declared} {unit}, but {container} has {left} left.")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn malformed_node(
     tree: &mut Tree,
@@ -237,11 +256,11 @@ fn add_element(
     };
     let (indefinite, content_end, end, err) = match h.len {
         Len::TooLong => {
-            error("length field is longer than 4 bytes", tree);
+            error(TOO_LONG, tree);
             return Ok(Added::Leaf);
         }
         Len::Indefinite if !tag.constructed => {
-            error("indefinite length on a primitive element", tree);
+            error(INDEFINITE_PRIMITIVE, tree);
             return Ok(Added::Leaf);
         }
         Len::Indefinite => (true, limit, limit, None),
@@ -252,9 +271,7 @@ fn add_element(
                     false,
                     limit,
                     limit,
-                    Some(format!(
-                        "declared length {n} exceeds the {avail} bytes available"
-                    )),
+                    Some(overflow_message(n, avail, parent.is_none())),
                 )
             } else {
                 (false, h.header_end + n, h.header_end + n, None)
@@ -328,7 +345,7 @@ fn parse_subtree(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize) -> Res
                 node.content_end = p;
                 node.end = p + 2;
             } else if indef {
-                node.error = Some("missing end-of-contents marker".to_string());
+                node.error = Some(MISSING_EOC.to_string());
             }
             let end = node.end;
             stack.pop();
@@ -353,16 +370,7 @@ fn parse_subtree(tree: &mut Tree, bytes: &[u8], pos: usize, limit: usize) -> Res
                     constructed: false,
                     number: 0,
                 };
-                malformed_node(
-                    tree,
-                    tag,
-                    p..p,
-                    p,
-                    lim,
-                    Some(id),
-                    depth,
-                    "unreadable element header",
-                );
+                malformed_node(tree, tag, p..p, p, lim, Some(id), depth, UNREADABLE_CHILD);
                 stack.last_mut().unwrap().pos = lim;
             }
         }
@@ -410,7 +418,7 @@ pub fn parse(bytes: &[u8]) -> Result<Tree, ParseError> {
                     bytes.len(),
                     None,
                     0,
-                    "trailing data is not valid ASN.1",
+                    TRAILING,
                 );
                 tree.roots.push(id);
                 break;
@@ -507,7 +515,28 @@ mod tests {
     #[test]
     fn truncated_is_malformed_not_panic() {
         let t = parse(&hex("30 03 02 01")).unwrap();
-        assert!(t.node(0).error.as_deref().unwrap().contains("exceeds"));
+        assert_eq!(
+            t.node(0).error.as_deref(),
+            Some("Declares 3 bytes, but the data has 2 left.")
+        );
+    }
+    #[test]
+    fn missing_end_of_contents_says_so() {
+        let t = parse(&hex("30 80 02 01 05")).unwrap();
+        assert_eq!(t.node(0).error.as_deref(), Some(MISSING_EOC));
+    }
+    #[test]
+    fn overflow_messages_name_the_parent_and_count_bytes() {
+        let t = parse(&hex("30 03 04 05 41")).unwrap();
+        assert_eq!(
+            t.node(1).error.as_deref(),
+            Some("Declares 5 bytes, but its parent has 1 left.")
+        );
+        let t = parse(&hex("30 02 04 01")).unwrap();
+        assert_eq!(
+            t.node(1).error.as_deref(),
+            Some("Declares 1 byte, but its parent has nothing left.")
+        );
     }
     #[test]
     fn trailing_zero_padding_is_ignored() {
@@ -537,31 +566,22 @@ mod tests {
     #[test]
     fn long_length_and_primitive_indefinite_are_malformed() {
         let t = parse(&hex("30 85 01 02 03 04 05")).unwrap();
-        assert_eq!(
-            t.node(0).error.as_deref(),
-            Some("length field is longer than 4 bytes")
-        );
+        assert_eq!(t.node(0).error.as_deref(), Some(TOO_LONG));
         let t = parse(&hex("02 80 01 00 00")).unwrap();
-        assert_eq!(
-            t.node(0).error.as_deref(),
-            Some("indefinite length on a primitive element")
-        );
+        assert_eq!(t.node(0).error.as_deref(), Some(INDEFINITE_PRIMITIVE));
     }
     #[test]
     fn bad_trailing_data_becomes_malformed_root() {
         let t = parse(&hex("02 01 01 30 82")).unwrap();
         assert_eq!(t.roots.len(), 2);
-        assert_eq!(
-            t.node(t.roots[1]).error.as_deref(),
-            Some("trailing data is not valid ASN.1")
-        );
+        assert_eq!(t.node(t.roots[1]).error.as_deref(), Some(TRAILING));
         assert!(parse(&hex("30 82")).is_err());
     }
     #[test]
     fn unreadable_child_header_is_malformed_child() {
         let t = parse(&hex("30 02 02 82")).unwrap();
         let c = t.node(t.node(0).children[0]);
-        assert_eq!(c.error.as_deref(), Some("unreadable element header"));
+        assert_eq!(c.error.as_deref(), Some(UNREADABLE_CHILD));
         assert_eq!(c.end, 4);
     }
     #[test]
@@ -601,7 +621,10 @@ mod tests {
     fn truncated_constructed_keeps_children() {
         let t = parse(&hex("30 06 02 01 01 02")).unwrap();
         let r = t.node(0);
-        assert!(r.error.as_deref().unwrap().contains("exceeds"));
+        assert_eq!(
+            r.error.as_deref(),
+            Some("Declares 6 bytes, but the data has 4 left.")
+        );
         assert_eq!(r.children.len(), 2);
         assert!(t.node(r.children[0]).error.is_none());
         assert!(t.node(r.children[1]).error.is_some());
@@ -616,7 +639,7 @@ mod tests {
         assert_eq!(d.format, crate::input::InputFormat::Der);
         let t = parse(&d.bytes).unwrap();
         let r = t.node(t.roots[0]);
-        assert!(r.error.as_deref().unwrap().contains("exceeds"));
+        assert!(r.error.as_deref().unwrap().starts_with("Declares "));
         assert!(!r.children.is_empty());
         assert!(!t.node(r.children[0]).children.is_empty());
     }

@@ -221,9 +221,18 @@ pub fn show_details(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> DetailsOutp
     let Some(slot) = &mut tab.editor else {
         return out;
     };
+    let editable = slot.state.is_editable();
+    // Apply and Revert always stay in view: the value scrolls in what is left above them, so a small panel
+    // or a malformed element's error never pushes them out of sight.
+    let actions_height = if editable {
+        ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 6.0
+    } else {
+        0.0
+    };
     egui::ScrollArea::vertical()
         .id_salt(("editor", ctx.tab_id))
-        .auto_shrink([false, false])
+        .max_height((ui.available_height() - actions_height).max(0.0))
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.push_id(("value", &slot.key.1), |ui| {
                 show_editor(ui, &mut slot.state, ctx.oids);
@@ -231,36 +240,36 @@ pub fn show_details(ui: &mut Ui, tab: &mut DocTab, ctx: &ViewCtx) -> DetailsOutp
             if let Some(error) = slot.state.error() {
                 ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
             }
-            if !slot.state.is_editable() {
-                return;
-            }
-            ui.add_space(4.0);
-            let changed = slot.state != slot.original;
-            let committed = commit(&slot.state);
-            ui.horizontal(|ui| {
-                // Apply is the primary action once there is something to apply.
-                let enabled = changed && committed.is_ok();
-                let button = if enabled {
-                    Button::new(egui::RichText::new("Apply").color(egui::Color32::WHITE))
-                        .fill(crate::theme::Palette::PATINA.rust)
-                } else {
-                    Button::new("Apply")
-                };
-                let apply = ui.add_enabled(enabled, button);
-                if apply.clicked()
-                    && let Ok(content) = committed
-                {
-                    out.actions.push(NodeAction::Apply {
-                        path: path.clone(),
-                        tag: retag(&slot.state),
-                        content,
-                    });
-                }
-                if ui.add_enabled(changed, Button::new("Revert")).clicked() {
-                    slot.state = slot.original.clone();
-                }
-            });
         });
+    if !editable {
+        return out;
+    }
+    ui.add_space(6.0);
+    let changed = slot.state != slot.original;
+    let committed = commit(&slot.state);
+    ui.horizontal(|ui| {
+        // Apply is the primary action once there is something to apply.
+        let enabled = changed && committed.is_ok();
+        let button = if enabled {
+            Button::new(egui::RichText::new("Apply").color(egui::Color32::WHITE))
+                .fill(crate::theme::Palette::PATINA.rust)
+        } else {
+            Button::new("Apply")
+        };
+        let apply = ui.add_enabled(enabled, button);
+        if apply.clicked()
+            && let Ok(content) = committed
+        {
+            out.actions.push(NodeAction::Apply {
+                path: path.clone(),
+                tag: retag(&slot.state),
+                content,
+            });
+        }
+        if ui.add_enabled(changed, Button::new("Revert")).clicked() {
+            slot.state = slot.original.clone();
+        }
+    });
     out
 }
 
