@@ -16,7 +16,7 @@ use crate::build::{
     BuildLimit, BuildOptions, DEFAULT_MAX_DEPTH, DEFAULT_MAX_PATHS, DEFAULT_MAX_STEPS,
     DEFAULT_MAX_VERIFICATIONS, build_paths_with,
 };
-use crate::cert::Certificate;
+use crate::cert::{Certificate, Extension};
 use crate::crl::{Crl, RevocationReason};
 use crate::ext::{GeneralName, Idp, ext_name};
 use crate::key::{DsaParams, Spki};
@@ -819,13 +819,22 @@ fn usability(crl: &Crl, signer: &SigningContext) -> Result<(), Problem> {
     }
 }
 
+/// Whether a CRL's extension is critical and not understood, so the CRL can't be used.
+fn blocks_crl(e: &Extension) -> bool {
+    e.critical && !UNDERSTOOD_CRL_EXTENSIONS.contains(&e.oid)
+}
+
+/// Why the critical flag of a CRL's extension is a problem, as a display-ready
+/// sentence; `None` when it isn't one.
+pub fn critical_problem(e: &Extension) -> Option<&'static str> {
+    blocks_crl(e).then_some(
+        "Rusty ASN.1 doesn't understand this critical extension, so it doesn't use this CRL to check revocation.",
+    )
+}
+
 /// The CRL's own checks, before any signature.
 fn crl_checks(crl: &Crl, signer: &SigningContext) -> Result<(), String> {
-    if let Some(e) = crl
-        .extensions
-        .iter()
-        .find(|e| e.critical && !UNDERSTOOD_CRL_EXTENSIONS.contains(&e.oid))
-    {
+    if let Some(e) = crl.extensions.iter().find(|e| blocks_crl(e)) {
         let name = ext_name(&e.oid).map_or_else(|| e.oid.to_string(), str::to_string);
         return Err(format!(
             "it has a critical {name} extension Rusty ASN.1 doesn't understand"
@@ -1077,7 +1086,6 @@ fn find_separate_signer(crl: &Crl, s: &SigningContext, anchor: &Arc<Certificate>
 mod tests {
     use super::*;
     use crate::alg::AlgorithmId;
-    use crate::cert::Extension;
     use crate::crl::Crl;
     use crate::ocsp::OcspStatus;
     use crate::oids;

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 
 use crate::alg::signature_algorithm_name;
 use crate::build::CandidatePath;
-use crate::cert::Certificate;
+use crate::cert::{Certificate, Extension};
 use crate::ext::{self, eku_text, ext_name};
 use crate::key::{DsaParams, KeyKind, Spki, dsa_params};
 use crate::name::{Name, sanitize_text};
@@ -488,7 +488,7 @@ fn validity_check(c: &Certificate, at: DateTime<Utc>) -> Check {
 
 /// Whether a processed extension decodes. A malformed SKI or AKI is never
 /// treated as processed.
-fn readable(c: &Certificate, e: &crate::cert::Extension) -> bool {
+fn readable(c: &Certificate, e: &Extension) -> bool {
     let oid = e.oid;
     if oid == oids::BASIC_CONSTRAINTS {
         c.basic_constraints().is_ok()
@@ -512,6 +512,29 @@ fn readable(c: &Certificate, e: &crate::cert::Extension) -> bool {
         c.subject_key_id().is_some()
     } else {
         ext::describe(e).error.is_none()
+    }
+}
+
+/// Why the critical flag of a certificate's extension is a problem for the
+/// validator, as a display-ready sentence; `None` when it isn't critical or the
+/// validator enforces it. Agrees with `extension_checks`.
+pub fn critical_problem(e: &Extension) -> Option<&'static str> {
+    if !e.critical {
+        None
+    } else if NEVER_CRITICAL.contains(&e.oid) {
+        Some(
+            "RFC 5280 doesn't allow this extension to be critical, so a certificate with it fails validation.",
+        )
+    } else if NOT_ENFORCED.contains(&e.oid) || UNSUPPORTED_POLICY.contains(&e.oid) {
+        Some(
+            "Rusty ASN.1 doesn't check this critical extension, so a certificate with it can't be fully checked.",
+        )
+    } else if ENFORCED.contains(&e.oid) {
+        None
+    } else {
+        Some(
+            "Rusty ASN.1 doesn't understand this critical extension, so a certificate with it fails validation.",
+        )
     }
 }
 

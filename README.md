@@ -56,7 +56,7 @@ This writes `target/bundle/macos/Rusty ASN.1.app`, ad-hoc signed, so it runs on 
 ## Certificates
 
 **Certificate view**
-- A tab holding certificates, CRLs or certificate requests gets a third view, after Structure and Input text. It shows the subject and issuer, validity, public key, signature, fingerprints and every extension in plain language, and Open in ASN.1 workbench jumps to the matching element in the tree.
+- A tab holding certificates, CRLs or certificate requests gets a third view, after Structure and Input text. It shows the subject and issuer, validity, public key, signature, fingerprints and every extension in plain language (a critical extension Rusty ASN.1 can't check is marked in amber, with the reason), and Open in ASN.1 workbench jumps to the matching element in the tree.
 - Files with several items (a PEM bundle, a PKCS#7 `.p7b` file) show a list on the left. Certificates, CRLs and requests (CSR) are supported. A PKCS#12 file's certificates aren't listed here, because it is password-protected; with a workspace open, Import into workspace… reads it into the workspace.
 - An item that can't be read is never skipped in silence: the Certificate view, the Certificates screen and the Validate screen say which file it is in and why.
 - The validity line says when a certificate expires ("Expires in 120 days"), when it expired, or when it becomes valid. It is about the dates only: whether a certificate can be trusted is what the Validate screen answers.

@@ -1209,7 +1209,37 @@ fn an_expanded_critical_extension_says_what_critical_means() {
     let text =
         "Critical: software that doesn't support this extension must reject the certificate.";
     assert!(has(&h, text));
+    // An extension Rusty ASN.1 checks: nothing to warn about.
+    assert!(!shows(&h, "Rusty ASN.1 doesn't"));
     h.hover_at(egui::pos2(900.0, 700.0));
     h.run();
     h.snapshot("cert_extension_expanded");
+}
+
+#[test]
+fn a_critical_extension_the_app_doesnt_understand_is_a_warning() {
+    let mut h = harness();
+    light(&mut h);
+    h.state_mut().clock = Some(t("2026-06-01"));
+    h.state_mut().open_bytes(
+        "leaf.pem".into(),
+        fixture("leaf-critical-unknown.pem"),
+        None,
+    );
+    h.run();
+    click_segment(&mut h, "Certificate");
+    let name = "1.3.6.1.4.1.55555.2";
+    h.get_by_label(name).scroll_to_me();
+    h.run();
+    h.get_by_label(name).click();
+    h.run();
+    h.get_by_label(&format!("OID {name}")).scroll_to_me();
+    h.run();
+    assert!(has(
+        &h,
+        "Rusty ASN.1 doesn't understand this critical extension, so a certificate with it fails validation."
+    ));
+    h.hover_at(egui::pos2(900.0, 300.0));
+    h.run();
+    h.snapshot("cert_extension_unknown_critical");
 }

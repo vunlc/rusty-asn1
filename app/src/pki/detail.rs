@@ -18,6 +18,7 @@ use pki_core::ext::{self, ExtDisplay};
 use pki_core::oids;
 use pki_core::sig::SigOutcome;
 use pki_core::source::{Item, PkiObject};
+use pki_core::validate::{path, revocation};
 use pki_core::workspace::ItemId;
 
 /// Wide enough for the longest label of a detail card ("Basic constraints", "Key purposes").
@@ -411,11 +412,20 @@ fn critical_meaning(kind: &str) -> &'static str {
     }
 }
 
+/// Why the critical flag is a problem for Rusty ASN.1, if it is one.
+fn critical_problem(extension: &Extension, kind: &str) -> Option<&'static str> {
+    match kind {
+        "crl" => revocation::critical_problem(extension),
+        _ => path::critical_problem(extension),
+    }
+}
+
 /// One collapsible row per extension.
 fn extension_rows(ui: &mut Ui, extensions: &[Extension], key: (usize, &str), oids: &OidRegistry) {
     let p = Palette::PATINA;
     for (i, extension) in extensions.iter().enumerate() {
         let display = ext::describe(extension);
+        let problem = critical_problem(extension, key.1);
         let id = ui.make_persistent_id(("pki-ext", key.0, key.1, i));
         let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         let mut toggle = false;
@@ -446,15 +456,18 @@ fn extension_rows(ui: &mut Ui, extensions: &[Extension], key: (usize, &str), oid
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     if display.critical {
-                        // A property of the extension, not a problem: no warning or error colour.
-                        let color = ui.visuals().text_color();
+                        // Critical alone is no problem; an extension Rusty ASN.1 can't honour is.
+                        let color = match problem {
+                            Some(_) => p.brass,
+                            None => ui.visuals().text_color(),
+                        };
                         egui::Frame::new()
                             .fill(color.gamma_multiply(0.12))
                             .corner_radius(9.0)
                             .inner_margin(vec2(8.0, 1.0))
                             .show(ui, |ui| {
                                 ui.label(RichText::new("critical").color(color).size(12.0))
-                                    .on_hover_text(critical_meaning(key.1));
+                                    .on_hover_text(problem.unwrap_or(critical_meaning(key.1)));
                             });
                     }
                 },
@@ -480,6 +493,9 @@ fn extension_rows(ui: &mut Ui, extensions: &[Extension], key: (usize, &str), oid
                             ui.end_row();
                         }
                     });
+                if let Some(problem) = problem {
+                    ui.add(Label::new(RichText::new(problem).color(p.brass)).wrap());
+                }
                 if display.critical {
                     ui.add(Label::new(weak(ui, critical_meaning(key.1))).wrap());
                 }

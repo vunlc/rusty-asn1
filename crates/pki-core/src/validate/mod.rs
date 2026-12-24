@@ -1704,6 +1704,79 @@ mod tests {
         );
     }
 
+    /// What the certificate view says about a critical extension must match what validation does.
+    #[test]
+    fn critical_problem_agrees_with_the_verdict() {
+        let dn = [0x30, 0x0e, 0x82, 0x0c].iter().copied();
+        let ian: Vec<u8> = dn.chain(*b"example.test").collect();
+        let unknown = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.55555.2");
+        let base = leaf();
+        let value = |oid| base.extension(&oid).unwrap().value.clone();
+        for (oid, value, verdict, words) in [
+            (
+                oids::KEY_USAGE,
+                value(oids::KEY_USAGE),
+                Verdict::Valid,
+                None,
+            ),
+            (
+                oids::CERTIFICATE_POLICIES,
+                value(oids::CERTIFICATE_POLICIES),
+                Verdict::Valid,
+                None,
+            ),
+            (
+                oids::SUBJECT_KEY_IDENTIFIER,
+                value(oids::SUBJECT_KEY_IDENTIFIER),
+                Verdict::Invalid,
+                Some("fails validation"),
+            ),
+            (
+                unknown,
+                vec![5, 0],
+                Verdict::Invalid,
+                Some("fails validation"),
+            ),
+            (
+                oids::ISSUER_ALT_NAME,
+                ian,
+                Verdict::Unsupported,
+                Some("can't be fully checked"),
+            ),
+            (
+                oids::INHIBIT_ANY_POLICY,
+                vec![2, 1, 0],
+                Verdict::Unsupported,
+                Some("can't be fully checked"),
+            ),
+        ] {
+            let mut c = leaf();
+            c.extensions.retain(|e| e.oid != oid);
+            let mut e = ext(oid, true, &value);
+            c.extensions.push(e.clone());
+            assert_eq!(
+                run_cert(c, vec![cert("root.pem")]).verdict,
+                verdict,
+                "{oid}"
+            );
+            let problem = path::critical_problem(&e);
+            match words {
+                Some(w) => assert!(problem.is_some_and(|p| p.contains(w)), "{oid}: {problem:?}"),
+                None => assert_eq!(problem, None, "{oid}"),
+            }
+            e.critical = false;
+            assert_eq!(path::critical_problem(&e), None, "{oid}");
+        }
+        // CRLs have their own list.
+        let e = ext(oids::ISSUING_DISTRIBUTION_POINT, true, &[]);
+        assert_eq!(revocation::critical_problem(&e), None);
+        assert!(revocation::critical_problem(&ext(unknown, true, &[])).is_some());
+        assert_eq!(
+            revocation::critical_problem(&ext(unknown, false, &[])),
+            None
+        );
+    }
+
     #[test]
     fn critical_freshest_crl_is_unsupported() {
         let mut c = leaf();
