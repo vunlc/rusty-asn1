@@ -950,6 +950,15 @@ fn cn_name(cn: Option<&str>) -> Vec<u8> {
 /// A v3 certificate with the given subject CN and SAN dNSName; its signature is garbage (never
 /// checked here except by validation, which fails it).
 fn hostile_cert(cn: Option<&str>, dns: Option<&[u8]>) -> Vec<u8> {
+    let san = dns.map(|dns| {
+        let san = tlv(0x30, &tlv(0x82, dns));
+        tlv(0x30, &[tlv(6, &[0x55, 0x1d, 0x11]), tlv(4, &san)].concat())
+    });
+    cert_with_extension(cn, san)
+}
+
+/// `hostile_cert` with any one extension, given as its whole DER element.
+fn cert_with_extension(cn: Option<&str>, extension: Option<Vec<u8>>) -> Vec<u8> {
     let spki = pki_core::source::extract_input(&fixture("leaf.pem"))
         .unwrap()
         .certificates()
@@ -976,9 +985,7 @@ fn hostile_cert(cn: Option<&str>, dns: Option<&[u8]>) -> Vec<u8> {
         spki,
     ]
     .concat();
-    if let Some(dns) = dns {
-        let san = tlv(0x30, &tlv(0x82, dns));
-        let ext = tlv(0x30, &[tlv(6, &[0x55, 0x1d, 0x11]), tlv(4, &san)].concat());
+    if let Some(ext) = extension {
         tbs.extend(tlv(0xa3, &tlv(0x30, &ext)));
     }
     tlv(
@@ -1147,4 +1154,62 @@ fn a_stale_crl_offers_fetch_online() {
     assert_eq!(verdict(&h), Some(Verdict::Valid));
     // The stale int.crl again, and the leaf's OCSP responder (404 here); root.crl is current.
     assert_eq!(h.state().pki.validate.fetched.requests(), 2);
+}
+
+// ---- Expanded extension rows ----
+
+const NOTICE: &str = "Certificates are issued under this policy to a CA under the example \
+                      hierarchy, to support the CA in issuing certificates to subordinate entities";
+
+/// A certificate whose only extension is a critical certificate policies one with a long user notice.
+fn policy_cert() -> Vec<u8> {
+    let notice = tlv(0x30, &tlv(12, NOTICE.as_bytes()));
+    let id_qt_unotice = tlv(6, &[0x2b, 6, 1, 5, 5, 7, 2, 2]);
+    let qualifiers = tlv(0x30, &tlv(0x30, &[id_qt_unotice, notice].concat()));
+    let policy = tlv(0x30, &[tlv(6, &[0x2a, 3, 4, 5]), qualifiers].concat());
+    let extension = [
+        tlv(6, &[0x55, 0x1d, 0x20]),
+        tlv(1, &[0xff]),
+        tlv(4, &tlv(0x30, &policy)),
+    ]
+    .concat();
+    cert_with_extension(Some("Policy CA"), Some(tlv(0x30, &extension)))
+}
+
+fn expanded_policy(size: egui::Vec2) -> egui_kittest::Harness<'static, RustyApp> {
+    let mut h = harness();
+    h.set_size(size);
+    light(&mut h);
+    h.state_mut().clock = Some(t("2026-06-01"));
+    h.state_mut()
+        .open_bytes("policy.der".into(), policy_cert(), None);
+    h.run();
+    click_segment(&mut h, "Certificate");
+    h.get_by_label("Certificate policies").click();
+    h.run();
+    h.get_by_label("OID 2.5.29.32").scroll_to_me();
+    h.run();
+    h
+}
+
+#[test]
+fn an_expanded_extension_gives_its_values_the_pane_width() {
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(960.0, 600.0)] {
+        let h = expanded_policy(size);
+        let rect = h.get_by_label(&format!("Notice: {NOTICE}")).rect();
+        assert!(rect.width() > 300.0, "{size}: {rect}");
+        assert!(rect.height() < 80.0, "{size}: {rect}");
+        assert!(rect.right() <= size.x, "{size}: {rect}");
+    }
+}
+
+#[test]
+fn an_expanded_critical_extension_says_what_critical_means() {
+    let mut h = expanded_policy(egui::vec2(1280.0, 800.0));
+    let text =
+        "Critical: software that doesn't support this extension must reject the certificate.";
+    assert!(has(&h, text));
+    h.hover_at(egui::pos2(900.0, 700.0));
+    h.run();
+    h.snapshot("cert_extension_expanded");
 }

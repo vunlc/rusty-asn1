@@ -403,6 +403,14 @@ fn extension_name(display: &ExtDisplay, oids: &OidRegistry) -> String {
     }
 }
 
+/// What the critical flag means, for the extensions of a CRL or of anything else.
+fn critical_meaning(kind: &str) -> &'static str {
+    match kind {
+        "crl" => "Critical: software that doesn't support this extension must not use this CRL.",
+        _ => "Critical: software that doesn't support this extension must reject the certificate.",
+    }
+}
+
 /// One collapsible row per extension.
 fn extension_rows(ui: &mut Ui, extensions: &[Extension], key: (usize, &str), oids: &OidRegistry) {
     let p = Palette::PATINA;
@@ -438,12 +446,15 @@ fn extension_rows(ui: &mut Ui, extensions: &[Extension], key: (usize, &str), oid
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     if display.critical {
+                        // A property of the extension, not a problem: no warning or error colour.
+                        let color = ui.visuals().text_color();
                         egui::Frame::new()
-                            .fill(p.crimson.gamma_multiply(0.12))
+                            .fill(color.gamma_multiply(0.12))
                             .corner_radius(9.0)
                             .inner_margin(vec2(8.0, 1.0))
                             .show(ui, |ui| {
-                                ui.label(RichText::new("critical").color(p.crimson).size(12.0));
+                                ui.label(RichText::new("critical").color(color).size(12.0))
+                                    .on_hover_text(critical_meaning(key.1));
                             });
                     }
                 },
@@ -459,13 +470,19 @@ fn extension_rows(ui: &mut Ui, extensions: &[Extension], key: (usize, &str), oid
                 if let Some(error) = &display.error {
                     ui.label(RichText::new(error).color(p.crimson));
                 }
-                egui::Grid::new(id.with("grid")).show(ui, |ui| {
-                    for (name, value) in &display.details {
-                        ui.label(weak(ui, name));
-                        ui.add(Label::new(value.clone()).wrap());
-                        ui.end_row();
-                    }
-                });
+                // Without the column count, the values wrap at the grid's minimum cell width.
+                egui::Grid::new(id.with("grid"))
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (name, value) in &display.details {
+                            ui.label(weak(ui, name));
+                            ui.add(Label::new(value.clone()).wrap());
+                            ui.end_row();
+                        }
+                    });
+                if display.critical {
+                    ui.add(Label::new(weak(ui, critical_meaning(key.1))).wrap());
+                }
                 ui.label(weak(ui, &format!("OID {}", display.oid)));
             });
         }
