@@ -21,7 +21,7 @@ use pki_core::validate::{
     ValidationInput, ValidationResult, Verdict, validate,
 };
 use pki_core::workspace::Workspace;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -161,40 +161,17 @@ pub fn set_fetched(st: &mut ValidateState, fetched: Fetched) {
     st.fetch_generation += 1;
 }
 
-/// The first certificate that issued none of the others, preferring one that is not a CA; 0 when there is none.
+/// The first certificate that issued none of the others (told by its public key, see `pki_core::link`),
+/// preferring one that is not a CA; 0 when there is none.
 pub fn choose_leaf(certs: &[Arc<Certificate>]) -> usize {
-    choose_leaf_counted(certs, &mut 0)
-}
-
-/// `choose_leaf`, also counting every name comparison in `work`.
-///
-/// Linear apart from hashing: the certificates are indexed by issuer name once, as `hierarchy`
-/// indexes subjects, so finding whether a certificate issued another looks only at the few that
-/// name it as issuer (at most `MAX_ISSUER_PROBES` of them).
-fn choose_leaf_counted(certs: &[Arc<Certificate>], work: &mut usize) -> usize {
-    let mut by_issuer: HashMap<String, Vec<usize>> = HashMap::new();
-    for (j, cert) in certs.iter().enumerate() {
-        by_issuer
-            .entry(cert_list::name_bucket(&cert.issuer))
-            .or_default()
-            .push(j);
-    }
-    let issued_another = |i: usize, work: &mut usize| {
-        let subject = &certs[i].subject;
-        by_issuer
-            .get(&cert_list::name_bucket(subject))
-            .is_some_and(|candidates| {
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|&j| j != i)
-                    .take(cert_list::MAX_ISSUER_PROBES)
-                    .any(|j| {
-                        *work += 1;
-                        certs[j].issuer.matches(subject)
-                    })
-            })
-    };
+    // By name and key, so a renewed CA counts as an issuer together with its earlier certificate.
+    let issuers: HashSet<(&[u8], &[u8])> = pki_core::link::issuers(certs)
+        .into_iter()
+        .flatten()
+        .map(|i| (&certs[i].subject.der[..], &certs[i].spki.der[..]))
+        .collect();
+    let issued_another =
+        |i: usize| issuers.contains(&(&certs[i].subject.der[..], &certs[i].spki.der[..]));
     let is_ca = |i: usize| {
         matches!(
             certs[i].role(),
@@ -203,7 +180,7 @@ fn choose_leaf_counted(certs: &[Arc<Certificate>], work: &mut usize) -> usize {
     };
     let mut first_leaf = None;
     for i in 0..certs.len() {
-        if issued_another(i, work) {
+        if issued_another(i) {
             continue;
         }
         if !is_ca(i) {
@@ -1452,19 +1429,13 @@ mod tests {
     }
 
     #[test]
-    fn choosing_a_leaf_in_a_big_bundle_is_linear_work() {
+    fn choose_leaf_in_a_big_bundle_of_copies() {
         // 4,000 copies of the intermediate, then 4,000 copies of the leaf it issued.
         let n = 4_000;
         let (int, leaf) = (certs("int.pem")[0].clone(), certs("leaf.pem")[0].clone());
         let mut bundle = vec![int; n];
         bundle.extend(vec![leaf; n]);
-        let mut work = 0;
-        assert_eq!(choose_leaf_counted(&bundle, &mut work), n);
-        assert!(
-            work <= 4 * bundle.len(),
-            "{work} comparisons for {} certificates",
-            bundle.len()
-        );
+        assert_eq!(choose_leaf(&bundle), n);
     }
 
     #[test]

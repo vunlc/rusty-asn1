@@ -62,7 +62,7 @@ This writes `target/bundle/macos/Rusty ASN.1.app`, ad-hoc signed, so it runs on 
 - The validity line says when a certificate expires ("Expires in 120 days"), when it expired, or when it becomes valid. It is about the dates only: whether a certificate can be trusted is what the Validate screen answers.
 
 **Certificates screen**
-- Every certificate in every open file in one list, without duplicates, with its role (root, intermediate, end-entity). Choosing one shows its details, and it can be sent to the Validate screen. With a workspace open, the workspace's certificates are listed too, nested under their issuers.
+- Every certificate in every open file in one list, without duplicates, with its role (root, intermediate, end-entity). Choosing one shows its details, and it can be sent to the Validate screen. With a workspace open, the workspace's certificates are listed too. Each certificate is nested under the one whose public key issued it, matched by key identifier or, without one, by checking the signature; a CA that only shares the issuer's name doesn't count.
 
 ## Validating certificates
 

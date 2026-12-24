@@ -13,6 +13,7 @@ pub mod ext;
 pub mod fetch;
 pub mod import;
 pub mod key;
+pub mod link;
 pub mod name;
 pub mod ocsp;
 pub mod oids;

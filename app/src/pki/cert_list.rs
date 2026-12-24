@@ -16,10 +16,11 @@ use egui::{Align, Button, Image, Label, Layout, RichText, Sense, TextEdit, Ui, v
 use pki_core::cert::Certificate;
 use pki_core::crl::RevocationReason;
 use pki_core::escape_text;
+use pki_core::link;
 use pki_core::source::{Item, PkiObject};
 use pki_core::spec::template::{ValiditySpec, ValidityUnit};
 use pki_core::workspace::{ItemId, KeyState, SignedData, Workspace};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -247,81 +248,16 @@ fn row_flags(ws: Option<&Workspace>, listed: &[ListedCert]) -> Vec<RowFlags> {
         .collect()
 }
 
-/// Certificates nested under the listed certificate that issued them.
+/// Certificates nested under the listed certificate that issued them, found by its public key
+/// (`pki_core::link`), not by name.
 ///
-/// Built without recursion, in linear time apart from the sorting: parents come from a subject index, a
-/// parent chain that loops is cut open (the certificate where it was entered becomes a root), and
-/// a certificate that would nest deeper than `MAX_DEPTH` levels is shown as a root instead.
+/// Built without recursion, in linear time apart from the sorting: a parent chain that loops is cut open
+/// (the certificate where it was entered becomes a root), and a certificate that would nest deeper than
+/// `MAX_DEPTH` levels is shown as a root instead.
 pub fn hierarchy(certs: &[ListedCert], sort: CertSort) -> Vec<CertNode> {
-    hierarchy_counted(certs, sort, &mut 0)
-}
-
-/// How many certificates sharing a name bucket are looked at, at most, to find one certificate's issuer.
-pub(crate) const MAX_ISSUER_PROBES: usize = 16;
-
-/// A coarse, case- and spacing-insensitive form of a name. Names that `matches` always get the same key;
-/// names that share one are then compared with `matches`.
-pub(crate) fn name_bucket(name: &pki_core::name::Name) -> String {
-    let mut out = format!("{}:", name.rdns.len());
-    for rdn in &name.rdns {
-        let mut parts: Vec<String> = rdn
-            .0
-            .iter()
-            .filter_map(|atv| atv.text())
-            .map(|t| {
-                // Lowercase the whole string first: some non-ASCII letters (the Kelvin sign) fold to ASCII.
-                t.to_lowercase()
-                    .chars()
-                    .filter(char::is_ascii_alphanumeric)
-                    .collect()
-            })
-            .collect();
-        parts.sort();
-        out.push_str(&parts.join(","));
-        out.push('/');
-    }
-    out
-}
-
-/// `hierarchy`, also counting every issuer comparison and index probe in `work`.
-fn hierarchy_counted(certs: &[ListedCert], sort: CertSort, work: &mut usize) -> Vec<CertNode> {
     let n = certs.len();
-    // Subject index, built once: name bucket -> certificates, and (bucket, subject key id) -> first one.
-    let mut by_bucket: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut by_ski: HashMap<(String, Vec<u8>), usize> = HashMap::new();
-    for (i, listed) in certs.iter().enumerate() {
-        let bucket = name_bucket(&listed.cert.subject);
-        if let Some(ski) = listed.cert.subject_key_id() {
-            by_ski.entry((bucket.clone(), ski)).or_insert(i);
-        }
-        by_bucket.entry(bucket).or_default().push(i);
-    }
-    let mut parent: Vec<Option<usize>> = vec![None; n];
-    for (i, listed) in certs.iter().enumerate() {
-        let cert = &listed.cert;
-        if cert.is_self_issued() {
-            continue;
-        }
-        let bucket = name_bucket(&cert.issuer);
-        let issues_it = |j: usize, work: &mut usize| {
-            *work += 1;
-            j != i && certs[j].cert.subject.matches(&cert.issuer)
-        };
-        // The certificate whose key id is the authority key id, else the first one that matches the name.
-        let by_key = cert.authority_key_id().and_then(|aki| {
-            *work += 1;
-            by_ski.get(&(bucket.clone(), aki)).copied()
-        });
-        parent[i] = by_key.filter(|&j| issues_it(j, work)).or_else(|| {
-            by_bucket.get(&bucket).and_then(|candidates| {
-                candidates
-                    .iter()
-                    .copied()
-                    .take(MAX_ISSUER_PROBES)
-                    .find(|&j| issues_it(j, work))
-            })
-        });
-    }
+    let listed: Vec<Arc<Certificate>> = certs.iter().map(|l| l.cert.clone()).collect();
+    let mut parent = link::issuers(&listed);
 
     // Cut loops: walk each chain; meeting a node of the chain being walked closes a loop.
     let mut state = vec![0u8; n]; // 0 new, 1 on the current walk, 2 done
@@ -1392,6 +1328,62 @@ mod tests {
         assert_eq!(name(&l, &sub.children[0]), "deep.example.test");
     }
 
+    /// `cert` changed by `change`, as another certificate. Its signature still covers the original bytes.
+    fn altered(file: &str, id: u8, change: impl FnOnce(&mut Certificate)) -> ListedCert {
+        let mut l = listed(&[file]).remove(0);
+        let mut c = (*l.cert).clone();
+        change(&mut c);
+        l.fingerprint[0] ^= id;
+        l.name = c.display_name();
+        l.cert = Arc::new(c);
+        l
+    }
+
+    /// The index of the certificate each one is nested under.
+    fn parents(tree: &[CertNode], n: usize) -> Vec<Option<usize>> {
+        let mut out = vec![None; n];
+        let mut stack: Vec<&CertNode> = tree.iter().collect();
+        while let Some(node) = stack.pop() {
+            for child in &node.children {
+                out[child.index] = Some(node.index);
+                stack.push(child);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_ca_with_the_issuers_name_but_another_key_is_not_the_parent() {
+        let int = cert("int.pem");
+        let impostor = altered("int2.pem", 1, |c| c.subject = int.subject.clone());
+        let l = vec![impostor, listed(&["leaf.pem"]).remove(0)];
+        assert_eq!(parents(&hierarchy(&l, CertSort::Name), 2), [None, None]);
+    }
+
+    #[test]
+    fn a_certificate_without_key_ids_nests_under_the_key_that_signed_it() {
+        // As some CAs issue them: no authority key identifier to look the issuer up by.
+        let int = cert("int.pem");
+        let impostor = altered("int2.pem", 1, |c| c.subject = int.subject.clone());
+        let leaf = altered("leaf.pem", 1, |c| {
+            c.extensions
+                .retain(|e| e.oid != pki_core::oids::AUTHORITY_KEY_IDENTIFIER)
+        });
+        let l = vec![impostor, listed(&["int.pem"]).remove(0), leaf];
+        assert_eq!(parents(&hierarchy(&l, CertSort::Name), 3)[2], Some(1));
+    }
+
+    #[test]
+    fn a_renewed_ca_does_not_take_what_the_old_one_issued() {
+        // Same name and key, but not valid yet when the leaf was issued.
+        let leaf = cert("leaf.pem");
+        let renewed = altered("int.pem", 1, |c| {
+            c.not_before = leaf.not_before + chrono::Duration::days(30)
+        });
+        let l = [vec![renewed], listed(&["int.pem", "leaf.pem"])].concat();
+        assert_eq!(parents(&hierarchy(&l, CertSort::Name), 3)[2], Some(1));
+    }
+
     #[test]
     fn filter_matches_serial_with_or_without_colons() {
         let leaf = cert("leaf.pem");
@@ -1401,7 +1393,7 @@ mod tests {
         assert!(matches_filter(&leaf, ""));
     }
 
-    // ---- synthetic certificates: a name, an issuer and nothing checked ----
+    // ---- synthetic certificates: a name, an issuer, a key id for each, and nothing checked ----
 
     fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
@@ -1419,7 +1411,16 @@ mod tests {
         tlv(0x30, &tlv(0x31, &tlv(0x30, &atv)))
     }
 
-    /// A certificate issued by `issuer`; its signature is never checked here.
+    /// The subject (14) or authority (35) key identifier extension; the name stands in for the key's hash.
+    fn key_id_ext(arc: u8, name: &str) -> Vec<u8> {
+        let value = match arc {
+            14 => tlv(4, name.as_bytes()),
+            _ => tlv(0x30, &tlv(0x80, name.as_bytes())),
+        };
+        tlv(0x30, &[tlv(6, &[0x55, 0x1d, arc]), tlv(4, &value)].concat())
+    }
+
+    /// A certificate issued by `issuer`, which its authority key id names; its signature is junk.
     fn fake(serial: u32, subject: &str, issuer: &str) -> ListedCert {
         let spki = cert("leaf.pem").spki.der;
         let alg = tlv(
@@ -1433,12 +1434,20 @@ mod tests {
         let tbs = tlv(
             0x30,
             &[
+                tlv(0xa0, &tlv(2, &[2])),
                 tlv(2, &serial.to_be_bytes()),
                 alg.clone(),
                 name_der(issuer),
                 validity,
                 name_der(subject),
                 spki,
+                tlv(
+                    0xa3,
+                    &tlv(
+                        0x30,
+                        &[key_id_ext(14, subject), key_id_ext(35, issuer)].concat(),
+                    ),
+                ),
             ]
             .concat(),
         );
@@ -1523,18 +1532,17 @@ mod tests {
     }
 
     #[test]
-    fn many_certificates_sharing_a_name_cost_linear_work() {
+    fn many_certificates_sharing_a_name_nest_under_the_first() {
         // One root, 5,000 CAs that all share one subject, and 5,000 leaves that each name that CA as issuer.
         let ca_count = 5_000;
         let mut certs = vec![fake(0, "ROOT", "ROOT")];
         certs.extend((0..ca_count).map(|i| fake(1 + i as u32, "CA", "ROOT")));
         certs.extend((0..ca_count).map(|i| fake(10_000 + i as u32, &format!("leaf{i}"), "CA")));
-        let mut work = 0;
-        let tree = hierarchy_counted(&certs, CertSort::Name, &mut work);
+        let tree = hierarchy(&certs, CertSort::Name);
         assert_eq!(count(&tree), certs.len());
         assert_eq!(tree.len(), 1);
         assert_eq!(tree[0].children.len(), ca_count);
-        // Every leaf hangs under the first CA in the list: none scans the other 4,999.
+        // Every leaf hangs under the first CA in the list.
         let loaded: Vec<usize> = tree[0]
             .children
             .iter()
@@ -1542,21 +1550,5 @@ mod tests {
             .filter(|&k| k > 0)
             .collect();
         assert_eq!(loaded, [ca_count]);
-        assert!(
-            work <= 4 * certs.len(),
-            "{work} comparisons for {} certificates",
-            certs.len()
-        );
-    }
-
-    #[test]
-    fn names_that_differ_only_by_a_folded_letter_share_a_bucket() {
-        let sign = fake(1, "\u{212A}ey", "ROOT");
-        let plain = fake(2, "key", "ROOT");
-        assert!(sign.cert.subject.matches(&plain.cert.subject));
-        assert_eq!(
-            name_bucket(&sign.cert.subject),
-            name_bucket(&plain.cert.subject)
-        );
     }
 }
